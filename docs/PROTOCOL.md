@@ -47,6 +47,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "put": { "max": 67108864 },                                       // this host answers `put`, `write` and `commit`; `max` is the most bytes one put may declare; `null` over the hub, where the three are refused; an older host has no such field
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
+  "listing": true,                                                  // `done` and `mount`'s answer carry the session folder's `listing` (see "The session folder's listing"); false over the hub; an older host has no such field, and the worker lists with `list`
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
   "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
@@ -521,7 +522,8 @@ mount   args:  { "session": "chat-7f", "path": "/Users/sb/work/proj", "mode": "r
                  "create": true }                             // optional: make that folder (a new session)
         value: { "id": "m4", "path": "/Users/sb/work/proj", "root": "/Users/sb/work", "mode": "rw",
                  "uploads": "window-ml-files/2026-11-20-q3-sales-7c41e2",
-                 "tilde": { "path": "~/work/proj", "root": "~/work" } }  // display only; see "A mount's life"
+                 "tilde": { "path": "~/work/proj", "root": "~/work" },   // display only; see "A mount's life"
+                 "listing": { "entries": [ … ], "truncated": false } }  // with `uploads` only; see "The session folder's listing"
 unmount args:  { "session": "chat-7f", "mount": "m4" }        value: {}
 stat    args:  { "session": "chat-7f", "mount": "m4", "path": "src/a.rs" }                  // "" is the mount itself
         value: { "mount": "m4", "path": "src/a.rs", "inMount": true, "mode": "rw", "secret": false, "protected": false,
@@ -586,6 +588,35 @@ those places is `MountRefused`, and nothing is made through it. The sessions fol
   a writable regular file of at most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
   `info/exclude` in an existing `info/` is created (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0644). A remount never writes the
   line, even after the person removed it.
+
+**The session folder's listing** (window-ml's FILE_ATTACHMENTS.md, H14). `mount`'s answer carries `listing` when
+`uploads` was given, and a `done` carries it when the call's `files` named a mount with a session's folder, walked after
+the program exited and before `done` is sent. No other call or event carries it.
+
+```jsonc
+"listing": { "entries": [{ "path": "attached/h1/q3.csv", "kind": "file", "size": 912,
+                           "mtimeNs": 1760000000123456789, "dev": 16777234, "ino": 8812345 }],
+             "truncated": false }                    // or true, with "truncatedBy": "entries" | "bytes"
+"listing": { "error": { "code": "FolderGone", "message": "…" } }    // the folder could not be opened
+```
+
+- `path` is relative to the session's folder, with `/` separators; `attached/`, `agent/` and everything under them are
+  included. `kind` is `"file"`, `"dir"`, `"symlink"` or `"other"`, from `lstat`; `size`, `mtimeNs`, `dev` and `ino`
+  are a `fetch` basis's fields, from the same `lstat`.
+- The walk starts from the mount's held descriptor: `window-ml-files/` and the session's folder are each opened with
+  `O_NOFOLLOW` and must still be the device and inode `mount` held, else `FolderGone`. Each directory below is opened
+  with `openat` and `O_NOFOLLOW` from its parent's descriptor and must still be the one `lstat` saw. A symlink or a
+  non-regular entry is listed by kind and never followed.
+- Depth first, each directory's names in byte order, so two walks of an unchanged folder answer the same bytes. An
+  entry gone between the directory read and its `lstat` is left out.
+- Listed but not descended: `.git` (that exact name, at any depth, one `"dir"` entry); a directory whose name is not
+  UTF-8 (listed lossily with `lossy: true`, as `list` does; the worker never takes such an entry); and a directory
+  that cannot be opened or read, with `unreadable: true`, which includes one past the process's open-descriptor limit
+  in a very deep tree.
+- **A stated limit:** the walk stops at 20 000 entries looked at (`truncatedBy: "entries"`) or at 768 KiB of encoded
+  entries, each counted with one comma (`truncatedBy: "bytes"`), whichever comes first. Chrome refuses a host message
+  over 1 MiB and the host's `MAX_OUT` is 1 MiB; the other 256 KiB is for the rest of `done`. That is about 6 000 to
+  8 000 entries, by path length. Per-directory `list` on a truncated listing is the later option, not built.
 
 **What `mount` refuses**, whatever a policy would say (`MountRefused`, the message naming the path it ran into). Every
 check is on the realpath, and "overlaps" means at, under or above:
@@ -857,7 +888,8 @@ An `offset` past the end returns zero bytes with `eof: true`. Bytes, not text: o
   "stdout": { "ptr": "out:…", "size": 812, "sha256": "…", "truncated": false },   // { "piped": true } for a non-last `pipe` stage
   "stderr": { "ptr": "out:…", "size": 0, "sha256": "…", "truncated": false },
   "diff": { "ptr": "out:…", "size": 412, "sha256": "…", "truncated": false,                  // null outside a repository (below)
-            "summary": "edited a.py (+3 −1); deleted old.log", "fromHead": false } }
+            "summary": "edited a.py (+3 −1); deleted old.log", "fromHead": false },
+  "listing": { "entries": [ … ], "truncated": false } }     // with `files` naming a session's folder; see "The session folder's listing"
 ```
 
 A non-last stage of a `pipe` has `"stdout": { "piped": true }`: its output went to the next stage and nothing of it is
@@ -913,8 +945,9 @@ If more than 1000 paths would be left out of the patch (withheld, or reconciled 
 whole, and both the body and `summary` end with `the patch is left out: N paths would be left out of it, more than 1000`.
 
 A message past the 1 MiB native limit is never dropped. An answer becomes `{ "seq", "error": { "code": "TooLarge" } }`.
-A `done` keeps its `event` and `id`: it first loses `protectedChanged` (absent: unknown), and if it is still too large it
-is `{ "event": "done", "id", "ok": false, "error": { "code": "TooLarge" } }`.
+A `done` keeps its `event` and `id`: it first loses `protectedChanged` (absent: unknown), then its `listing` becomes
+`{ "entries": [], "truncated": true, "truncatedBy": "bytes" }`, and if it is still too large it is
+`{ "event": "done", "id", "ok": false, "error": { "code": "TooLarge" } }`.
 
 `{ code, ok, stdout, stderr }` is the result shape `ml.sh.run` returns, with `stdout`/`stderr` as pointers. `truncated`
 means the stream passed the output cap: the host kept the first `outputCap` bytes and drained the rest so the program was
@@ -980,7 +1013,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
 | `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
 | `Exists` | `commit` without `replace`: a file is at the target now; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
-| `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing |
+| `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
 | `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs |

@@ -119,6 +119,9 @@ impl OwnerLoss {
     }
 }
 
+/// What `map_files` did: the mappings as the facts list them, the uploads folder, and the mount `files` named.
+type FilesMapped = (Vec<Value>, Option<PathBuf>, Option<Arc<Mount>>);
+
 /// A spawned call waiting for its verdict.
 struct Pending {
     created: Instant,
@@ -148,6 +151,8 @@ struct Pending {
     hides: sandbox::Hides,
     /// The uploads folder `files` named, which the snapshot lists though git ignores it (H11).
     uploads: Option<PathBuf>,
+    /// The mount `files` named, whose session folder `done` lists (H14).
+    files_mount: Option<Arc<Mount>>,
 }
 
 /// A call's first snapshot (H13), shared by a pipe's stages; `Err` is a null diff's reason.
@@ -518,6 +523,8 @@ impl Session {
             // `mount`'s `create` and the session folder's one shape, `window-ml-files/<name>` (FILE_ATTACHMENTS.md
             // H16): a mount's, so native-only.
             "sessionFolders": matches!(self.host.transport, Transport::Native),
+            // H14: `done` and `mount`'s answer carry the session folder's `listing`.
+            "listing": matches!(self.host.transport, Transport::Native),
             // A store's commit may restore bytes of the file it replaces, at or under `max` (SECRET_HANDLES.md, ruling
             // 100): a mount's, so native-only.
             "splice": if matches!(self.host.transport, Transport::Native) { json!({ "max": mounts::DIFF_CAP }) } else { Value::Null },
@@ -681,7 +688,7 @@ impl Session {
         }
         // `/files` (window-ml FILE_ATTACHMENTS.md H9) becomes the uploads folder of the mount `files` names, in the
         // arguments the worker marks as paths and in the cwd, here for the same reason `~` is.
-        let (files, files_dir) = self.map_files(a, &mut argv, &mut cwd_arg)?;
+        let (files, files_dir, files_mount) = self.map_files(a, &mut argv, &mut cwd_arg)?;
         let hide_list = hide_entries(a.get("hideList"), files_dir.as_deref())?;
         match a.get("mode").and_then(Value::as_str).unwrap_or("host") {
             "host" => {}
@@ -867,6 +874,7 @@ impl Session {
                 repo,
                 hides,
                 uploads: files_dir,
+                files_mount,
             },
         );
         Ok(facts)
@@ -881,8 +889,8 @@ impl Session {
         a: &Map<String, Value>,
         argv: &mut [String],
         cwd: &mut Option<String>,
-    ) -> Result<(Vec<Value>, Option<PathBuf>), Fail> {
-        let Some(f) = a.get("files") else { return Ok((vec![], None)) };
+    ) -> Result<FilesMapped, Fail> {
+        let Some(f) = a.get("files") else { return Ok((vec![], None, None)) };
         let Value::Object(f) = f else { return fail("BadRequest", "files is {mount, session}") };
         let m = self.mount_of(f)?;
         let Some(dir) = m.uploads_dir()? else {
@@ -914,7 +922,7 @@ impl Session {
             out.push(json!({ "index": "cwd", "from": c.clone(), "to": to }));
             *c = to;
         }
-        Ok((out, Some(dir)))
+        Ok((out, Some(dir), Some(m)))
     }
 
     /// H9 (H6 for a process): a path the program WRITES (`role: "write"`, from the manifest's operand roles) that
@@ -1585,6 +1593,7 @@ impl Session {
         let envelope = p.envelope.unwrap_or_else(Envelope::today);
         let hosts = p.credential.as_ref().map(|g| g.hosts.clone());
         let cap = p.config.output_cap;
+        let files_mount = p.files_mount.clone();
         tokio::spawn(async move {
             let o = runner::finish(running, store.clone(), cancel, limits, meter, lives).await;
             {
@@ -1604,6 +1613,12 @@ impl Session {
             if let Some(h) = hosts {
                 // What the call's proxy admitted, beside its profile.
                 done["envelope"]["hosts"] = json!(h);
+            }
+            // H14: the session's folder as the program left it, walked after it exited and before `done` is sent.
+            if let Some(m) = files_mount {
+                done["listing"] = tokio::task::spawn_blocking(move || m.listing()).await.unwrap_or_else(
+                    |e| json!({ "error": { "code": "Failed", "message": format!("the listing failed: {e}") } }),
+                );
             }
             s.send(done);
         });
@@ -1813,7 +1828,11 @@ impl Session {
         };
         let other_paths: Vec<&Path> = others.iter().map(|m| m.path.as_path()).collect();
         let (m, made) = Mount::open(id.clone(), session, path, writable, uploads, create, &limits, &other_paths)?;
-        let v = m.json();
+        let mut v = m.json();
+        // H14: the session's folder as the mount found it.
+        if uploads.is_some() {
+            v["listing"] = m.listing();
+        }
         let mut st = self.state.lock().unwrap();
         // Checked again under the lock: two mounts may have raced. A refusal here removes the folder the call made.
         if st.mounts.len() >= mounts::MAX_MOUNTS {
@@ -2069,8 +2088,8 @@ async fn diff_of(snap: CallSnap, cap: u64, store: &Store) -> (Value, Option<Stri
 
 /// What is sent instead of a message past the 1 MiB native limit. An answer becomes a `TooLarge` error for its `seq`
 /// (one echoing a huge argv). An event keeps its shape, so the client still matches it by `id`: a `done` first drops
-/// `protectedChanged` (the one list that grows with the disk, then absent: unknown), and if it is still too large,
-/// keeps only its identity and says `TooLarge`.
+/// `protectedChanged` (the one list that grows with the disk, then absent: unknown), then empties `listing` with
+/// `truncatedBy: "bytes"`, and if it is still too large, keeps only its identity and says `TooLarge`.
 fn too_large(msg: &Value) -> Value {
     let err = |what: &str| json!({ "code": "TooLarge", "message": format!("the {what} exceeds the 1 MiB native message limit") });
     if msg.get("event").is_none() {
@@ -2081,8 +2100,16 @@ fn too_large(msg: &Value) -> Value {
         o.remove("protectedChanged");
         o.remove("protectedChangedTruncated");
     }
-    if serde_json::to_vec(&slim).map_or(usize::MAX, |b| b.len()) <= MAX_OUT {
+    let fits = |v: &Value| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()) <= MAX_OUT;
+    if fits(&slim) {
         return slim;
+    }
+    // Then the session folder's listing (H14) is cut to nothing, which the worker reads as a listing too large to sync.
+    if let Some(l) = slim.get_mut("listing").filter(|l| l.get("entries").is_some()) {
+        *l = json!({ "entries": [], "truncated": true, "truncatedBy": "bytes" });
+        if fits(&slim) {
+            return slim;
+        }
     }
     json!({ "event": msg["event"], "id": msg["id"], "ok": false, "error": err("event") })
 }
@@ -2472,6 +2499,22 @@ mod tests {
         );
         // An answer is still an error for its seq.
         assert_eq!(too_large(&json!({ "seq": 4, "value": "x" }))["seq"], json!(4));
+    }
+
+    #[test]
+    fn an_oversized_done_empties_its_listing_before_it_loses_everything_else() {
+        let pad = "x".repeat(MAX_OUT / 2);
+        let listing = json!({ "entries": [{ "path": pad }], "truncated": false });
+        let done = json!({ "event": "done", "id": "c9", "code": 0, "ok": true, "stdout": { "error": pad },
+                           "protectedChanged": [], "listing": listing });
+        assert!(serde_json::to_vec(&done).unwrap().len() > MAX_OUT);
+        let slim = too_large(&done);
+        assert_eq!(slim["listing"], json!({ "entries": [], "truncated": true, "truncatedBy": "bytes" }));
+        assert_eq!((&slim["id"], &slim["code"], &slim["ok"]), (&json!("c9"), &json!(0), &json!(true)));
+        // A listing that is an error is left as it is; the done is then too large and keeps only its identity.
+        let mut gone = done.clone();
+        gone["listing"] = json!({ "error": { "code": "FolderGone", "message": pad } });
+        assert_eq!(too_large(&gone)["error"]["code"], json!("TooLarge"));
     }
 
     // --- what counts as the sandbox refusing to start the program ---

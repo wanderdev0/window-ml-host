@@ -849,10 +849,13 @@ mod tests {
 
     // --- a manifest path that holds something other than a regular file ---
 
-    /// The three things the refusal is for, each with the words the refusal names it by.
-    const NON_REGULAR: [(&str, &str); 3] = [("symlink", "a symbolic link"), ("fifo", "a FIFO"), ("dir", "a directory")];
+    /// The things the refusal is for, each with the words the refusal names it by. "dangling" is a symlink to a missing
+    /// path: a check that follows the link sees nothing there and writes through it, creating the target.
+    const NON_REGULAR: [(&str, &str); 4] =
+        [("symlink", "a symbolic link"), ("dangling", "a symbolic link"), ("fifo", "a FIFO"), ("dir", "a directory")];
 
-    /// Puts `kind` at `path` (its folder made first); a symlink points at a manifest elsewhere under `home`.
+    /// Puts `kind` at `path` (its folder made first); a symlink points at a file elsewhere under `home`, a dangling one at
+    /// a missing path there.
     fn plant(kind: &str, path: &Path, home: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         match kind {
@@ -861,17 +864,20 @@ mod tests {
                 std::fs::write(&target, "target bytes").unwrap();
                 std::os::unix::fs::symlink(&target, path).unwrap();
             }
+            "dangling" => std::os::unix::fs::symlink(home.join("missing"), path).unwrap(),
             "fifo" => assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success()),
             "dir" => std::fs::create_dir(path).unwrap(),
             _ => unreachable!(),
         }
     }
 
-    /// Whether `kind` is still what sits at `path`, and a symlink's target still holds its bytes.
+    /// Whether `kind` is still what sits at `path`: a symlink's target still holds its bytes, a dangling link's target
+    /// was not created.
     fn still(kind: &str, path: &Path) -> bool {
         let ft = std::fs::symlink_metadata(path).unwrap().file_type();
         match kind {
             "symlink" => ft.is_symlink() && std::fs::read_to_string(path).unwrap() == "target bytes",
+            "dangling" => ft.is_symlink() && std::fs::symlink_metadata(std::fs::read_link(path).unwrap()).is_err(),
             "fifo" => std::os::unix::fs::FileTypeExt::is_fifo(&ft),
             "dir" => ft.is_dir() && std::fs::read_dir(path).unwrap().next().is_none(),
             _ => unreachable!(),

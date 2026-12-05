@@ -104,6 +104,9 @@ pub const KEPT: &str =
 /// How `install` opens each line naming a manifest path that holds something other than a regular file.
 pub const REFUSED_AT: &str = "refused";
 
+/// How `uninstall` opens the line naming a directory at a manifest path, which it leaves and exits 1 for.
+pub const UNINSTALL_SKIPPED: &str = "skipped";
+
 /// The line after the refusals: what to do, and that nothing was written.
 pub const REFUSED_FIX: &str = "a manifest is written only as a regular file; nothing was written. Remove what is at that path and run install again";
 
@@ -368,9 +371,17 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
             let browsers = expand(&browser);
             // Chrome's folder reached only through Brave on macOS (manifest_dirs): Chrome loses its registration too.
             let chrome_by_brave = (!browsers.contains(&Browser::Chrome)).then(|| manifest_dir(Browser::Chrome, home));
+            let mut skipped = false;
             for dir in dirs_for(&browsers, home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
-                if file.exists() {
+                // Decided on the path itself, never its target: a symlink there, live or dangling, is the entry that
+                // registers the host, so the link is removed and what it points at is left alone. A directory is
+                // named and skipped, and the later folders are still done.
+                let at = std::fs::symlink_metadata(&file).ok().map(|md| md.file_type());
+                if at.is_some_and(|ft| ft.is_dir()) {
+                    lines.push(format!("{UNINSTALL_SKIPPED} {}: a directory", file.display()));
+                    skipped = true;
+                } else if at.is_some() {
                     if dry_run {
                         lines.push(format!("would remove {}", file.display()));
                     } else {
@@ -382,6 +393,9 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                     }
                 }
                 remove_old(&dir, dry_run, &mut lines)?;
+            }
+            if skipped {
+                return Err(lines.join("\n"));
             }
         }
     }
@@ -1050,5 +1064,59 @@ mod tests {
     #[test]
     fn bad_arguments_are_a_parse_error() {
         assert_eq!(main(&sv(&["install"])), 2);
+    }
+
+    // --- uninstall decides on the manifest path itself, never its target ---
+
+    #[test]
+    fn uninstall_removes_a_live_symlink_and_leaves_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        plant("symlink", &chrome, tmp.path());
+        let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(lines.contains(&format!("removed {}", chrome.display())), "{lines:?}");
+        assert!(std::fs::symlink_metadata(&chrome).is_err(), "the link is still there");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("target")).unwrap(), "target bytes");
+    }
+
+    #[test]
+    fn uninstall_removes_a_dangling_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        plant("dangling", &chrome, tmp.path());
+        let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
+        assert!(lines.contains(&format!("removed {}", chrome.display())), "{lines:?}");
+        assert!(std::fs::symlink_metadata(&chrome).is_err(), "the link is still there");
+        assert!(!tmp.path().join("missing").exists());
+    }
+
+    /// A directory at Chrome's path is named and left; Edge's folder, later in order, is still uninstalled; exit 1.
+    #[test]
+    fn uninstall_skips_a_directory_does_the_later_folders_and_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_as(ID, &["edge"], tmp.path());
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        let edge = file_for(Browser::Edge, tmp.path());
+        plant("dir", &chrome, tmp.path());
+        let err = run(&sv(&["uninstall", "--browser", "chrome", "--browser", "edge"]), tmp.path()).unwrap_err();
+        assert!(err.contains(&format!("{UNINSTALL_SKIPPED} {}: a directory", chrome.display())), "{err}");
+        assert!(err.contains(&format!("removed {}", edge.display())), "{err}");
+        assert!(!edge.exists(), "Edge's manifest is still there");
+        assert!(still("dir", &chrome));
+    }
+
+    #[test]
+    fn uninstall_dry_run_names_a_directory_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_as(ID, &["edge"], tmp.path());
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        let edge = file_for(Browser::Edge, tmp.path());
+        plant("dir", &chrome, tmp.path());
+        let err =
+            run(&sv(&["uninstall", "--browser", "chrome", "--browser", "edge", "--dry-run"]), tmp.path()).unwrap_err();
+        assert!(err.contains(&format!("{UNINSTALL_SKIPPED} {}: a directory", chrome.display())), "{err}");
+        assert!(err.contains(&format!("would remove {}", edge.display())), "{err}");
+        assert!(edge.is_file());
+        assert!(still("dir", &chrome));
     }
 }

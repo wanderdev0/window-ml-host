@@ -162,7 +162,16 @@ fn held(file: &Path) -> Held {
     };
     let origins: Option<Vec<String>> =
         list.iter().map(|o| o.as_str().filter(|o| is_origin(o)).map(str::to_string)).collect();
-    origins.map_or(Held::Unreadable, Held::Origins)
+    // Each origin once, in the order held.
+    origins.map_or(Held::Unreadable, |list| {
+        let mut once: Vec<String> = Vec::new();
+        for o in list {
+            if !once.contains(&o) {
+                once.push(o);
+            }
+        }
+        Held::Origins(once)
+    })
 }
 
 /// The manifest JSON for `binary`, allowing `origins` in that order.
@@ -742,6 +751,16 @@ mod tests {
             format!(r#"{{"name":"com.example.other","allowed_origins":["{}"]}}"#, origin_of(ID2)),
             format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}","https://example.com/"]}}"#, origin_of(ID2)),
             format!(r#"{{"name":"{HOST_NAME}","allowed_origins":"{}"}}"#, origin_of(ID2)),
+            // origins of another shape: a path after the id, a letter past p, upper case
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}x"]}}"#, origin_of(ID2)),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"]}}"#, origin_of(&ID2.replacen('p', "q", 1))),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"]}}"#, origin_of(&ID2.to_uppercase())),
+            // a current-name manifest allowing ID2, padded past 64 KiB
+            format!(
+                r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"],"pad":"{}"}}"#,
+                origin_of(ID2),
+                "x".repeat(70_000)
+            ),
         ];
         for body in bad {
             let tmp = tempfile::tempdir().unwrap();
@@ -756,6 +775,39 @@ mod tests {
             } else {
                 assert_eq!(std::fs::read_to_string(&chrome).unwrap(), body);
             }
+        }
+    }
+
+    /// A symlink at Chrome's manifest path is not read, even when it points at a manifest that would be kept.
+    #[test]
+    fn brave_does_not_keep_origins_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, manifest_json(Path::new("/abs/wmlhost"), ID2).unwrap()).unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &chrome).unwrap();
+        let lines = install_as(ID, &["brave"], tmp.path());
+        if cfg!(target_os = "macos") {
+            let said = format!("replacing {}: not a manifest this installer can read", chrome.display());
+            assert!(lines.contains(&said), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
+            // The write itself still follows the link (as `--browser chrome` does): a later PR refuses it.
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID)]);
+        }
+    }
+
+    #[test]
+    fn a_held_origin_listed_twice_is_kept_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        let o = origin_of(ID2);
+        std::fs::write(&chrome, format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{o}","{o}"]}}"#)).unwrap();
+        let lines = install_as(ID, &["brave"], tmp.path());
+        if cfg!(target_os = "macos") {
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID2), origin_of(ID)]);
+            assert!(lines.contains(&format!("keeping {o} in {}: {KEPT}", chrome.display())), "{lines:?}");
         }
     }
 

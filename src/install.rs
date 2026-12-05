@@ -82,6 +82,32 @@ pub fn manifest_dir(browser: Browser, home: &Path) -> PathBuf {
     home.join(rel).join("NativeMessagingHosts")
 }
 
+/// Every per-user directory a browser may read host manifests from, its own first. Brave on macOS is given Chrome's
+/// as well: Brave 1.100.62 on macOS 26 answered "Specified native messaging host not found" with a valid manifest in
+/// its own folder, after a full restart, and found the same file in Chrome's (2026-12-05). Writing both covers a Brave
+/// that reads either.
+pub fn manifest_dirs(browser: Browser, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![manifest_dir(browser, home)];
+    if cfg!(target_os = "macos") && browser == Browser::Brave {
+        dirs.push(manifest_dir(Browser::Chrome, home));
+    }
+    dirs
+}
+
+/// The directories for `browsers`, each once, in first-seen order: `--browser chrome --browser brave` on macOS
+/// writes Chrome's folder once.
+fn dirs_for(browsers: &[Browser], home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for b in browsers {
+        for d in manifest_dirs(*b, home) {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// The manifest JSON for `binary`, allowing only `extension_id`. Refuses an id that is not 32 letters a-p.
 pub fn manifest_json(binary: &Path, extension_id: &str) -> Result<String, String> {
     if extension_id.len() != 32 || !extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
@@ -182,8 +208,7 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                     .map_err(|e| format!("cannot resolve this executable: {e}"))?,
             };
             let json = manifest_json(&binary, &extension_id)?;
-            for b in expand(&browser) {
-                let dir = manifest_dir(b, home);
+            for dir in dirs_for(&expand(&browser), home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
                 if dry_run {
                     lines.push(format!("would write {}", file.display()));
@@ -204,8 +229,7 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
             }
         }
         Cmd::Uninstall { browser, dry_run } => {
-            for b in expand(&browser) {
-                let dir = manifest_dir(b, home);
+            for dir in dirs_for(&expand(&browser), home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
                 if file.exists() {
                     if dry_run {
@@ -496,6 +520,61 @@ mod tests {
         let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
         assert!(lines.iter().any(|l| l.starts_with(&left)), "the dangling link is not named: {lines:?}");
         assert!(std::fs::symlink_metadata(&old).is_ok());
+    }
+
+    // --- Brave on macOS also gets Chrome's folder ---
+    fn install_brave(home: &Path) -> Vec<String> {
+        run(&sv(&["install", "--extension-id", ID, "--browser", "brave", "--binary", "/abs/wmlhost"]), home).unwrap()
+    }
+
+    #[test]
+    fn brave_alone_writes_its_folder_and_on_macos_chromes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = install_brave(tmp.path());
+        let expected = manifest_json(Path::new("/abs/wmlhost"), ID).unwrap();
+        let mut want = vec![file_for(Browser::Brave, tmp.path())];
+        if cfg!(target_os = "macos") {
+            want.push(file_for(Browser::Chrome, tmp.path()));
+        }
+        assert_eq!(lines, want.iter().map(|f| format!("wrote {}", f.display())).collect::<Vec<_>>());
+        for f in &want {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), expected);
+        }
+        if !cfg!(target_os = "macos") {
+            assert!(!file_for(Browser::Chrome, tmp.path()).exists(), "Brave off macOS wrote Chrome's folder");
+        }
+    }
+
+    #[test]
+    fn brave_uninstall_removes_what_brave_install_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_brave(tmp.path());
+        let lines = run(&sv(&["uninstall", "--browser", "brave"]), tmp.path()).unwrap();
+        assert_eq!(lines.len(), if cfg!(target_os = "macos") { 2 } else { 1 }, "{lines:?}");
+        assert!(!file_for(Browser::Brave, tmp.path()).exists());
+        assert!(!file_for(Browser::Chrome, tmp.path()).exists());
+    }
+
+    #[test]
+    fn brave_install_removes_an_old_manifest_from_chromes_folder_on_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        install_brave(tmp.path());
+        assert_eq!(old.exists(), !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn manifest_dirs_add_chromes_folder_only_for_brave_on_macos() {
+        let home = Path::new("/h");
+        for b in [Browser::Chrome, Browser::ChromeBeta, Browser::Chromium, Browser::Edge] {
+            assert_eq!(manifest_dirs(b, home), vec![manifest_dir(b, home)]);
+        }
+        let brave = manifest_dirs(Browser::Brave, home);
+        if cfg!(target_os = "macos") {
+            assert_eq!(brave, vec![manifest_dir(Browser::Brave, home), manifest_dir(Browser::Chrome, home)]);
+        } else {
+            assert_eq!(brave, vec![manifest_dir(Browser::Brave, home)]);
+        }
     }
 
     #[test]

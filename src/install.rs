@@ -82,11 +82,100 @@ pub fn manifest_dir(browser: Browser, home: &Path) -> PathBuf {
     home.join(rel).join("NativeMessagingHosts")
 }
 
+/// Every per-user directory a browser may read host manifests from, its own first. Brave on macOS is given Chrome's
+/// as well: Brave 1.100.62 on macOS 26 answered "Specified native messaging host not found" with a valid manifest in
+/// its own folder, after a full restart, and found the same file in Chrome's (2026-12-05). Writing both covers a Brave
+/// that reads either.
+pub fn manifest_dirs(browser: Browser, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![manifest_dir(browser, home)];
+    if cfg!(target_os = "macos") && browser == Browser::Brave {
+        dirs.push(manifest_dir(Browser::Chrome, home));
+    }
+    dirs
+}
+
+/// What `uninstall --browser brave` on macOS prints after removing Chrome's copy: Chrome reads that file too.
+pub const CHROME_TOO: &str = "Chrome reads that folder too, so Chrome no longer finds the host; to keep it in Chrome, run `wmlhost install --browser chrome --extension-id <id>` again";
+
+/// Why `install --browser brave` on macOS keeps the origins Chrome's manifest already allows.
+pub const KEPT: &str =
+    "Chrome reads that file too, so it allows both; `wmlhost uninstall --browser chrome` removes it, every id with it";
+
+/// The directories for `browsers`, each once, in first-seen order: `--browser chrome --browser brave` on macOS
+/// writes Chrome's folder once.
+fn dirs_for(browsers: &[Browser], home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for b in browsers {
+        for d in manifest_dirs(*b, home) {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `id` is an extension id: 32 letters a-p.
+fn is_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+/// The origin a manifest allows for extension `id`.
+fn origin_of(id: &str) -> String {
+    format!("chrome-extension://{id}/")
+}
+
+/// Whether `o` is an origin this installer writes: `chrome-extension://<32 letters a-p>/`.
+fn is_origin(o: &str) -> bool {
+    o.strip_prefix("chrome-extension://").and_then(|r| r.strip_suffix('/')).is_some_and(is_extension_id)
+}
+
 /// The manifest JSON for `binary`, allowing only `extension_id`. Refuses an id that is not 32 letters a-p.
 pub fn manifest_json(binary: &Path, extension_id: &str) -> Result<String, String> {
-    if extension_id.len() != 32 || !extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+    if !is_extension_id(extension_id) {
         return Err(format!("extension id must be 32 characters in a-p, got {extension_id:?}"));
     }
+    manifest_json_for(binary, &[origin_of(extension_id)])
+}
+
+/// What a folder held under [`HOST_NAME`] before an install wrote it.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// No file there.
+    Nothing,
+    /// A manifest under the current name: its `allowed_origins`, every one an origin this installer writes.
+    Origins(Vec<String>),
+    /// Something else: not a regular file, over 64 KiB, unreadable, not JSON, another name, or an origin of another shape.
+    Unreadable,
+}
+
+/// Reads what `file` holds as a current-name manifest; a symlink is not followed.
+fn held(file: &Path) -> Held {
+    let Ok(md) = std::fs::symlink_metadata(file) else { return Held::Nothing };
+    if !md.is_file() || md.len() > OLD_MANIFEST_MAX {
+        return Held::Unreadable;
+    }
+    let Ok(text) = std::fs::read_to_string(file) else { return Held::Unreadable };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Held::Unreadable };
+    let Some(list) = v["allowed_origins"].as_array().filter(|_| v["name"] == HOST_NAME) else {
+        return Held::Unreadable;
+    };
+    let origins: Option<Vec<String>> =
+        list.iter().map(|o| o.as_str().filter(|o| is_origin(o)).map(str::to_string)).collect();
+    // Each origin once, in the order held.
+    origins.map_or(Held::Unreadable, |list| {
+        let mut once: Vec<String> = Vec::new();
+        for o in list {
+            if !once.contains(&o) {
+                once.push(o);
+            }
+        }
+        Held::Origins(once)
+    })
+}
+
+/// The manifest JSON for `binary`, allowing `origins` in that order.
+fn manifest_json_for(binary: &Path, origins: &[String]) -> Result<String, String> {
     if !binary.is_absolute() {
         return Err(format!("binary path must be absolute, got {}", binary.display()));
     }
@@ -96,7 +185,7 @@ pub fn manifest_json(binary: &Path, extension_id: &str) -> Result<String, String
         "description": "window.ml process host",
         "path": path,
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{extension_id}/")],
+        "allowed_origins": origins,
     });
     serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
@@ -182,9 +271,35 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                     .map_err(|e| format!("cannot resolve this executable: {e}"))?,
             };
             let json = manifest_json(&binary, &extension_id)?;
-            for b in expand(&browser) {
-                let dir = manifest_dir(b, home);
+            let browsers = expand(&browser);
+            let chrome_by_brave = (!browsers.contains(&Browser::Chrome)).then(|| manifest_dir(Browser::Chrome, home));
+            for dir in dirs_for(&browsers, home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
+                let (keep, replace) = if dry_run { ("would keep", "would replace") } else { ("keeping", "replacing") };
+                // Chrome's folder reached only through Brave on macOS: Chrome reads that file too, so the origins it
+                // already allows are kept beside this one (existing first, each once).
+                let json = if chrome_by_brave.as_ref() == Some(&dir) {
+                    match held(&file) {
+                        Held::Nothing => json.clone(),
+                        Held::Unreadable => {
+                            lines.push(format!("{replace} {}: not a manifest this installer can read", file.display()));
+                            json.clone()
+                        }
+                        Held::Origins(mut origins) => {
+                            let kept: Vec<String> =
+                                origins.iter().filter(|o| **o != origin_of(&extension_id)).cloned().collect();
+                            if !origins.contains(&origin_of(&extension_id)) {
+                                origins.push(origin_of(&extension_id));
+                            }
+                            if !kept.is_empty() {
+                                lines.push(format!("{keep} {} in {}: {KEPT}", kept.join(", "), file.display()));
+                            }
+                            manifest_json_for(&binary, &origins)?
+                        }
+                    }
+                } else {
+                    json.clone()
+                };
                 if dry_run {
                     lines.push(format!("would write {}", file.display()));
                     lines.push(json.clone());
@@ -204,8 +319,10 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
             }
         }
         Cmd::Uninstall { browser, dry_run } => {
-            for b in expand(&browser) {
-                let dir = manifest_dir(b, home);
+            let browsers = expand(&browser);
+            // Chrome's folder reached only through Brave on macOS (manifest_dirs): Chrome loses its registration too.
+            let chrome_by_brave = (!browsers.contains(&Browser::Chrome)).then(|| manifest_dir(Browser::Chrome, home));
+            for dir in dirs_for(&browsers, home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
                 if file.exists() {
                     if dry_run {
@@ -213,6 +330,9 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                     } else {
                         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
                         lines.push(format!("removed {}", file.display()));
+                    }
+                    if chrome_by_brave.as_ref() == Some(&dir) {
+                        lines.push(CHROME_TOO.to_string());
                     }
                 }
                 remove_old(&dir, dry_run, &mut lines)?;
@@ -496,6 +616,243 @@ mod tests {
         let lines = run(&sv(&["uninstall"]), tmp.path()).unwrap();
         assert!(lines.iter().any(|l| l.starts_with(&left)), "the dangling link is not named: {lines:?}");
         assert!(std::fs::symlink_metadata(&old).is_ok());
+    }
+
+    // --- Brave on macOS also gets Chrome's folder ---
+    fn install_brave(home: &Path) -> Vec<String> {
+        run(&sv(&["install", "--extension-id", ID, "--browser", "brave", "--binary", "/abs/wmlhost"]), home).unwrap()
+    }
+
+    #[test]
+    fn brave_alone_writes_its_folder_and_on_macos_chromes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = install_brave(tmp.path());
+        let expected = manifest_json(Path::new("/abs/wmlhost"), ID).unwrap();
+        let mut want = vec![file_for(Browser::Brave, tmp.path())];
+        if cfg!(target_os = "macos") {
+            want.push(file_for(Browser::Chrome, tmp.path()));
+        }
+        assert_eq!(lines, want.iter().map(|f| format!("wrote {}", f.display())).collect::<Vec<_>>());
+        for f in &want {
+            assert_eq!(std::fs::read_to_string(f).unwrap(), expected);
+        }
+        if !cfg!(target_os = "macos") {
+            assert!(!file_for(Browser::Chrome, tmp.path()).exists(), "Brave off macOS wrote Chrome's folder");
+        }
+    }
+
+    #[test]
+    fn brave_uninstall_removes_what_brave_install_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_brave(tmp.path());
+        let dry = run(&sv(&["uninstall", "--browser", "brave", "--dry-run"]), tmp.path()).unwrap();
+        let lines = run(&sv(&["uninstall", "--browser", "brave"]), tmp.path()).unwrap();
+        let mut want = vec![format!("removed {}", file_for(Browser::Brave, tmp.path()).display())];
+        if cfg!(target_os = "macos") {
+            want.push(format!("removed {}", file_for(Browser::Chrome, tmp.path()).display()));
+            want.push(CHROME_TOO.to_string());
+        }
+        assert_eq!(lines, want);
+        assert_eq!(dry.iter().filter(|l| *l == CHROME_TOO).count(), usize::from(cfg!(target_os = "macos")), "{dry:?}");
+        assert!(!file_for(Browser::Brave, tmp.path()).exists());
+        assert!(!file_for(Browser::Chrome, tmp.path()).exists());
+    }
+
+    #[test]
+    fn uninstall_naming_chrome_and_brave_says_nothing_about_chrome_losing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        run(&sv(&["install", "--extension-id", ID, "--browser", "all", "--binary", "/abs/wmlhost"]), tmp.path())
+            .unwrap();
+        let lines = run(&sv(&["uninstall", "--browser", "chrome", "--browser", "brave"]), tmp.path()).unwrap();
+        assert!(!lines.iter().any(|l| l == CHROME_TOO), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn brave_install_removes_an_old_manifest_from_chromes_folder_on_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        install_brave(tmp.path());
+        assert_eq!(old.exists(), !cfg!(target_os = "macos"));
+    }
+
+    // --- Brave on macOS: the origins Chrome's manifest already allows are kept ---
+    const ID2: &str = "ponmlkjihgfedcbaponmlkjihgfedcba";
+
+    fn install_as(id: &str, browsers: &[&str], home: &Path) -> Vec<String> {
+        let mut a = vec!["install", "--extension-id", id, "--binary", "/abs/wmlhost"];
+        for b in browsers {
+            a.extend(["--browser", b]);
+        }
+        run(&sv(&a), home).unwrap()
+    }
+
+    fn origins_in(f: &Path) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        v["allowed_origins"].as_array().unwrap().iter().map(|o| o.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn brave_after_chrome_with_another_id_keeps_chromes_origin_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_as(ID2, &["chrome"], tmp.path());
+        let lines = install_as(ID, &["brave"], tmp.path());
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        assert_eq!(origins_in(&file_for(Browser::Brave, tmp.path())), vec![origin_of(ID)]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID2), origin_of(ID)]);
+            let keep = format!("keeping {} in {}: {KEPT}", origin_of(ID2), chrome.display());
+            assert!(lines.contains(&keep), "{lines:?}");
+            // A dry run says the same and changes nothing.
+            install_as(ID2, &["chrome"], tmp.path());
+            let dry = run(
+                &sv(&["install", "--extension-id", ID, "--browser", "brave", "--binary", "/abs/wmlhost", "--dry-run"]),
+                tmp.path(),
+            )
+            .unwrap();
+            assert!(dry.contains(&format!("would keep {} in {}: {KEPT}", origin_of(ID2), chrome.display())), "{dry:?}");
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID2)]);
+        } else {
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID2)], "Brave off macOS changed Chrome's manifest");
+        }
+    }
+
+    #[test]
+    fn brave_twice_with_one_id_allows_it_once_and_keeps_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_as(ID, &["brave"], tmp.path());
+        let lines = install_as(ID, &["brave"], tmp.path());
+        assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
+        if cfg!(target_os = "macos") {
+            let chrome = file_for(Browser::Chrome, tmp.path());
+            assert_eq!(
+                std::fs::read_to_string(&chrome).unwrap(),
+                manifest_json(Path::new("/abs/wmlhost"), ID).unwrap()
+            );
+        }
+    }
+
+    /// Naming Chrome is a direct Chrome install: it replaces, as `--browser chrome` alone does, so the person gets
+    /// exactly the id they asked for in the browser they named.
+    #[test]
+    fn chrome_and_brave_named_together_replace_chromes_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_as(ID2, &["chrome"], tmp.path());
+        let lines = install_as(ID, &["chrome", "brave"], tmp.path());
+        assert_eq!(origins_in(&file_for(Browser::Chrome, tmp.path())), vec![origin_of(ID)]);
+        assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn brave_replaces_a_chrome_manifest_it_cannot_read_and_says_so() {
+        let bad = [
+            "not json".to_string(),
+            format!(r#"{{"name":"com.example.other","allowed_origins":["{}"]}}"#, origin_of(ID2)),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}","https://example.com/"]}}"#, origin_of(ID2)),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":"{}"}}"#, origin_of(ID2)),
+            // origins of another shape: a path after the id, a letter past p, upper case
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}x"]}}"#, origin_of(ID2)),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"]}}"#, origin_of(&ID2.replacen('p', "q", 1))),
+            format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"]}}"#, origin_of(&ID2.to_uppercase())),
+            // a current-name manifest allowing ID2, padded past 64 KiB
+            format!(
+                r#"{{"name":"{HOST_NAME}","allowed_origins":["{}"],"pad":"{}"}}"#,
+                origin_of(ID2),
+                "x".repeat(70_000)
+            ),
+        ];
+        for body in bad {
+            let tmp = tempfile::tempdir().unwrap();
+            let chrome = file_for(Browser::Chrome, tmp.path());
+            std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+            std::fs::write(&chrome, &body).unwrap();
+            let lines = install_as(ID, &["brave"], tmp.path());
+            if cfg!(target_os = "macos") {
+                let said = format!("replacing {}: not a manifest this installer can read", chrome.display());
+                assert!(lines.contains(&said), "{body}: {lines:?}");
+                assert_eq!(origins_in(&chrome), vec![origin_of(ID)], "{body}");
+            } else {
+                assert_eq!(std::fs::read_to_string(&chrome).unwrap(), body);
+            }
+        }
+    }
+
+    /// A symlink at Chrome's manifest path is not read, even when it points at a manifest that would be kept.
+    #[test]
+    fn brave_does_not_keep_origins_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, manifest_json(Path::new("/abs/wmlhost"), ID2).unwrap()).unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &chrome).unwrap();
+        let lines = install_as(ID, &["brave"], tmp.path());
+        if cfg!(target_os = "macos") {
+            let said = format!("replacing {}: not a manifest this installer can read", chrome.display());
+            assert!(lines.contains(&said), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
+            // The write itself still follows the link (as `--browser chrome` does): a later PR refuses it.
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID)]);
+        }
+    }
+
+    #[test]
+    fn a_held_origin_listed_twice_is_kept_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        let o = origin_of(ID2);
+        std::fs::write(&chrome, format!(r#"{{"name":"{HOST_NAME}","allowed_origins":["{o}","{o}"]}}"#)).unwrap();
+        let lines = install_as(ID, &["brave"], tmp.path());
+        if cfg!(target_os = "macos") {
+            assert_eq!(origins_in(&chrome), vec![origin_of(ID2), origin_of(ID)]);
+            assert!(lines.contains(&format!("keeping {o} in {}: {KEPT}", chrome.display())), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_name_manifest_adds_nothing_to_chromes_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        let lines = install_as(ID, &["brave"], tmp.path());
+        assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
+        if cfg!(target_os = "macos") {
+            assert!(!old.exists());
+            assert_eq!(origins_in(&file_for(Browser::Chrome, tmp.path())), vec![origin_of(ID)]);
+        }
+    }
+
+    #[test]
+    fn brave_uninstall_says_nothing_about_chrome_when_chrome_held_no_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brave = file_for(Browser::Brave, tmp.path());
+        std::fs::create_dir_all(brave.parent().unwrap()).unwrap();
+        std::fs::write(&brave, manifest_json(Path::new("/abs/wmlhost"), ID).unwrap()).unwrap();
+        let lines = run(&sv(&["uninstall", "--browser", "brave"]), tmp.path()).unwrap();
+        assert_eq!(lines, vec![format!("removed {}", brave.display())]);
+    }
+
+    #[test]
+    fn brave_uninstall_removes_an_old_manifest_from_chromes_folder_on_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = write_old(Browser::Chrome, tmp.path(), "/old/bin/wmlhost");
+        run(&sv(&["uninstall", "--browser", "brave"]), tmp.path()).unwrap();
+        assert_eq!(old.exists(), !cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn manifest_dirs_add_chromes_folder_only_for_brave_on_macos() {
+        let home = Path::new("/h");
+        for b in [Browser::Chrome, Browser::ChromeBeta, Browser::Chromium, Browser::Edge] {
+            assert_eq!(manifest_dirs(b, home), vec![manifest_dir(b, home)]);
+        }
+        let brave = manifest_dirs(Browser::Brave, home);
+        if cfg!(target_os = "macos") {
+            assert_eq!(brave, vec![manifest_dir(Browser::Brave, home), manifest_dir(Browser::Chrome, home)]);
+        } else {
+            assert_eq!(brave, vec![manifest_dir(Browser::Brave, home)]);
+        }
     }
 
     #[test]

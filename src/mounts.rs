@@ -23,6 +23,7 @@ use crate::gitfacts::Git;
 use crate::install::Browser;
 use crate::put::{self, Staged};
 use crate::session::Fail;
+use crate::walk;
 
 /// The cell's own paths, which a mount at, under or above would shadow or expose (FILE_ATTACHMENTS.md, H2).
 pub const RESERVED: &[&str] = &["/files", "/tmp", "/lib", "/home/pyodide", "/dev", "/proc"];
@@ -49,6 +50,9 @@ const SESSION_SUBDIRS: [&str; 2] = ["attached", "agent"];
 const DIR_MODE: Mode = Mode::RWXU.union(Mode::RGRP).union(Mode::XGRP).union(Mode::ROTH).union(Mode::XOTH);
 /// The largest `info/exclude` the host reads to look for its line; a larger one gets no line.
 const MAX_EXCLUDE: u64 = 1 << 20;
+/// H14: the most bytes of encoded entries a session folder's listing carries (each with one comma). Chrome refuses a
+/// host message over 1 MiB and `MAX_OUT` is 1 MiB; the other 256 KiB is for the rest of `done`.
+pub const LISTING_BYTES: usize = 768 * 1024;
 
 fn fail<T>(code: &'static str, msg: impl Into<String>) -> Result<T, Fail> {
     Err(Fail(code, msg.into()))
@@ -172,6 +176,13 @@ type DevIno = (u64, u64);
 #[allow(clippy::unnecessary_cast)]
 fn dev_ino(st: &Stat) -> DevIno {
     (st.st_dev as u64, st.st_ino as u64)
+}
+
+/// Directory `name` in `parent`, opened with `O_NOFOLLOW` and kept only when it is the device and inode `want` an
+/// `lstat` of it gave: a directory swapped for another, or for a link, between that `lstat` and this open is `None`.
+fn open_dir_at(parent: &OwnedFd, name: &std::ffi::OsStr, want: DevIno) -> Option<OwnedFd> {
+    let fd = rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()).ok()?;
+    rustix::fs::fstat(&fd).is_ok_and(|st| dev_ino(&st) == want).then_some(fd)
 }
 
 /// The uploads folder of a mount (the session's folder), the sessions folder holding it, and its frozen `attached/`,
@@ -628,6 +639,114 @@ impl Mount {
             .collect();
         Ok(json!({ "mount": self.id, "path": rel, "entries": entries, "total": total,
                    "more": offset.saturating_add(limit) < total }))
+    }
+
+    // --- listing (H14) ---
+
+    /// The session's folder opened from the held mount, each step checked against the device and inode `mount` held:
+    /// `FolderGone` when a step is missing or is no longer the folder held.
+    fn open_uploads(&self) -> Result<OwnedFd, Fail> {
+        let Some(u) = &self.uploads else { return fail("BadRequest", format!("mount {:?} has no uploads", self.id)) };
+        let name = session_folder(&u.rel)?;
+        let gone = || Fail("FolderGone", format!("{} is no longer the session's folder of {}", u.rel, self.id));
+        let held = |fd: &OwnedFd, di: DevIno| rustix::fs::fstat(fd).is_ok_and(|st| dev_ino(&st) == di);
+        let top = self.top()?;
+        let sessions = self.step(&top, SESSIONS, &[SESSIONS]).ok().flatten().filter(|fd| held(fd, u.sessions));
+        let sessions = sessions.ok_or_else(gone)?;
+        let dir = self.step(&sessions, name, &[SESSIONS, name]).ok().flatten().filter(|fd| held(fd, u.dir));
+        dir.ok_or_else(gone)
+    }
+
+    /// H14: every entry under the session's folder, for `done` and `mount`'s answer; `{ error: { code, message } }`
+    /// when the folder cannot be opened. Bounded by [`walk::WALK_CAP`] entries looked at and [`LISTING_BYTES`] of
+    /// encoded entries.
+    pub fn listing(&self) -> Value {
+        self.listing_within(walk::WALK_CAP, LISTING_BYTES)
+            .unwrap_or_else(|Fail(code, message)| json!({ "error": { "code": code, "message": message } }))
+    }
+
+    /// [`Mount::listing`] with its two bounds given. Depth first, each directory's names in byte order, so two walks of
+    /// an unchanged folder answer the same bytes. Nothing is followed: a directory is opened by `openat` with
+    /// `O_NOFOLLOW` from its parent's descriptor and must still be the one `lstat` saw. Not descended: `.git` (listed
+    /// once as a "dir"), a directory whose name is not UTF-8 (`lossy`), and one that cannot be opened or read
+    /// (`unreadable`). An entry gone between the read and its `lstat` is left out.
+    pub(crate) fn listing_within(&self, cap: usize, bytes: usize) -> Result<Value, Fail> {
+        struct Frame {
+            fd: OwnedFd,
+            prefix: String,
+            names: Vec<std::ffi::OsString>,
+            next: usize,
+        }
+        /// A directory's names, sorted by bytes; `None` when it cannot be read.
+        fn names_of(fd: &OwnedFd) -> Option<Vec<std::ffi::OsString>> {
+            let mut names = Vec::new();
+            for e in rustix::fs::Dir::read_from(fd).ok()? {
+                let e = e.ok()?;
+                let n = e.file_name().to_bytes();
+                if n != b"." && n != b".." {
+                    names.push(std::ffi::OsStr::from_bytes(n).to_os_string());
+                }
+            }
+            names.sort();
+            Some(names)
+        }
+        let root = self.open_uploads()?;
+        let names = names_of(&root).ok_or_else(|| Fail("FolderGone", format!("{} cannot be read", self.id)))?;
+        let mut stack = vec![Frame { fd: root, prefix: String::new(), names, next: 0 }];
+        let (mut entries, mut used, mut looked) = (Vec::new(), 0usize, 0usize);
+        let mut truncated_by: Option<&str> = None;
+        while let Some(f) = stack.last_mut() {
+            let Some(n) = f.names.get(f.next).cloned() else {
+                stack.pop();
+                continue;
+            };
+            f.next += 1;
+            if looked == cap {
+                truncated_by = Some("entries");
+                break;
+            }
+            looked += 1;
+            let Ok(st) = rustix::fs::statat(&f.fd, n.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            let kind = match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => "file",
+                FileType::Directory => "dir",
+                FileType::Symlink => "symlink",
+                _ => "other",
+            };
+            let path = format!("{}{}", f.prefix, n.to_string_lossy());
+            let (dev, ino) = dev_ino(&st);
+            let mut e = json!({ "path": path, "kind": kind, "size": st.st_size as u64, "mtimeNs": mtime_ns(&st),
+                                "dev": dev, "ino": ino });
+            let lossy = n.to_str().is_none();
+            if lossy {
+                e["lossy"] = json!(true);
+            }
+            let mut below = None;
+            if kind == "dir" && !lossy && n.as_bytes() != b".git" {
+                match open_dir_at(&f.fd, n.as_os_str(), (dev, ino))
+                    .and_then(|fd| names_of(&fd).map(|names| (fd, names)))
+                {
+                    Some(d) => below = Some(d),
+                    None => e["unreadable"] = json!(true),
+                }
+            }
+            // The entry's encoded size, and one comma.
+            let size = serde_json::to_vec(&e).map_or(usize::MAX, |v| v.len()).saturating_add(1);
+            if used.saturating_add(size) > bytes {
+                truncated_by = Some("bytes");
+                break;
+            }
+            used += size;
+            entries.push(e);
+            if let Some((fd, names)) = below {
+                stack.push(Frame { fd, prefix: format!("{path}/"), names, next: 0 });
+            }
+        }
+        let mut v = json!({ "entries": entries, "truncated": truncated_by.is_some() });
+        if let Some(by) = truncated_by {
+            v["truncatedBy"] = json!(by);
+        }
+        Ok(v)
     }
 
     // --- fetch ---
@@ -1220,5 +1339,197 @@ mod tests {
         assert_eq!(Basis::of(&f, &rustix::fs::fstat(&f).unwrap()).unwrap().sha256, None);
         assert_eq!(Basis::parse(None).unwrap(), None);
         assert!(Basis::parse(Some(&json!({ "dev": 1 }))).is_err());
+    }
+
+    // --- the session folder's listing (H14) ---
+
+    /// A mount of a fresh project with a session's folder made by `create`; the folder's path.
+    fn session_mount() -> (tempfile::TempDir, PathBuf, Mount) {
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().canonicalize().unwrap();
+        let roots = [proj.clone()];
+        let l = Limits { reserved: vec![], home: None, forbidden: vec![], roots: &roots };
+        let given = proj.to_str().unwrap();
+        let (m, _) =
+            Mount::open("m1".into(), "s".into(), given, true, Some("window-ml-files/s1"), true, &l, &[]).unwrap();
+        (d, proj.join("window-ml-files/s1"), m)
+    }
+
+    fn paths(v: &Value) -> Vec<String> {
+        v["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn entry<'a>(v: &'a Value, path: &str) -> &'a Value {
+        v["entries"].as_array().unwrap().iter().find(|e| e["path"] == path).unwrap_or_else(|| panic!("{path}: {v}"))
+    }
+
+    #[test]
+    fn a_listing_is_depth_first_in_byte_order_and_two_walks_answer_the_same_bytes() {
+        let (_d, f, m) = session_mount();
+        // "B" and "c": on a case-insensitive volume "b" would be "B".
+        for p in ["a/z", "a-b", "B", "c", "a/.git/x", ".git/HEAD", "agent/out/r.txt"] {
+            std::fs::create_dir_all(f.join(p).parent().unwrap()).unwrap();
+            std::fs::write(f.join(p), "x").unwrap();
+        }
+        let v = m.listing();
+        let want = [".git", "B", "a", "a/.git", "a/z", "a-b", "agent", "agent/out", "agent/out/r.txt", "attached", "c"];
+        assert_eq!(paths(&v), want, "{v}");
+        assert_eq!(v["truncated"], json!(false));
+        assert!(v.get("truncatedBy").is_none());
+        assert_eq!(entry(&v, ".git")["kind"], json!("dir"), ".git is listed once and not descended");
+        assert_eq!(serde_json::to_vec(&v).unwrap(), serde_json::to_vec(&m.listing()).unwrap());
+    }
+
+    #[test]
+    fn an_entrys_fields_are_its_lstat() {
+        let (_d, f, m) = session_mount();
+        std::fs::write(f.join("agent/r.txt"), "twelve bytes").unwrap();
+        let v = m.listing();
+        let e = entry(&v, "agent/r.txt");
+        let md = std::fs::symlink_metadata(f.join("agent/r.txt")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let mtime = md.mtime() * 1_000_000_000 + md.mtime_nsec();
+        assert_eq!(
+            e,
+            &json!({ "path": "agent/r.txt", "kind": "file", "size": 12, "mtimeNs": mtime,
+                               "dev": md.dev(), "ino": md.ino() })
+        );
+    }
+
+    #[test]
+    fn a_symlink_and_a_fifo_are_listed_by_kind_and_never_followed() {
+        let (d, f, m) = session_mount();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "no").unwrap();
+        std::os::unix::fs::symlink(&outside, f.join("agent/link")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("missing"), f.join("agent/dangling")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(f.join("agent/pipe")).status().unwrap().success());
+        let v = m.listing();
+        assert_eq!(paths(&v), ["agent", "agent/dangling", "agent/link", "agent/pipe", "attached"], "{v}");
+        assert_eq!(entry(&v, "agent/link")["kind"], json!("symlink"));
+        assert_eq!(entry(&v, "agent/dangling")["kind"], json!("symlink"));
+        assert_eq!(entry(&v, "agent/pipe")["kind"], json!("other"));
+    }
+
+    #[test]
+    fn an_unreadable_directory_is_marked_and_not_descended() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, f, m) = session_mount();
+        std::fs::create_dir(f.join("agent/shut")).unwrap();
+        std::fs::write(f.join("agent/shut/in.txt"), "x").unwrap();
+        std::fs::set_permissions(f.join("agent/shut"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let v = m.listing();
+        std::fs::set_permissions(f.join("agent/shut"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(paths(&v), ["agent", "agent/shut", "attached"], "{v}");
+        assert_eq!(entry(&v, "agent/shut")["unreadable"], json!(true));
+        assert!(entry(&v, "agent").get("unreadable").is_none());
+    }
+
+    /// Linux only: macOS refuses a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_listed_lossily_and_not_descended() {
+        let (_d, f, m) = session_mount();
+        let bad = f.join("agent").join(std::ffi::OsStr::from_bytes(b"x\xff"));
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("in.txt"), "x").unwrap();
+        let v = m.listing();
+        assert_eq!(paths(&v), ["agent", "agent/x\u{fffd}", "attached"], "{v}");
+        assert_eq!(entry(&v, "agent/x\u{fffd}")["lossy"], json!(true));
+    }
+
+    #[test]
+    fn the_entries_bound_counts_entries_looked_at_and_an_exact_fit_is_not_truncated() {
+        let (_d, f, m) = session_mount();
+        std::fs::write(f.join("agent/a"), "x").unwrap();
+        // agent, agent/a, attached: three entries.
+        let v = m.listing_within(3, usize::MAX).unwrap();
+        assert_eq!((paths(&v).len(), v["truncated"].clone()), (3, json!(false)), "{v}");
+        let v = m.listing_within(2, usize::MAX).unwrap();
+        assert_eq!(paths(&v), ["agent", "agent/a"]);
+        assert_eq!((v["truncated"].clone(), v["truncatedBy"].clone()), (json!(true), json!("entries")));
+    }
+
+    #[test]
+    fn the_bytes_bound_counts_each_encoded_entry_and_a_comma() {
+        let (_d, f, m) = session_mount();
+        std::fs::write(f.join("agent/a"), "x").unwrap();
+        let all = m.listing();
+        let size = |e: &Value| serde_json::to_vec(e).unwrap().len() + 1;
+        let two: usize = all["entries"].as_array().unwrap()[..2].iter().map(size).sum();
+        let v = m.listing_within(usize::MAX, two).unwrap();
+        assert_eq!(paths(&v), ["agent", "agent/a"], "{v}");
+        assert_eq!((v["truncated"].clone(), v["truncatedBy"].clone()), (json!(true), json!("bytes")));
+        let v = m.listing_within(usize::MAX, two - 1).unwrap();
+        assert_eq!(paths(&v), ["agent"]);
+    }
+
+    #[test]
+    fn at_the_default_bounds_a_large_folder_stops_within_the_byte_bound() {
+        let (_d, f, m) = session_mount();
+        for i in 0..9000 {
+            std::fs::write(f.join(format!("agent/{i:05}.txt")), "").unwrap();
+        }
+        let v = m.listing();
+        assert_eq!((v["truncated"].clone(), v["truncatedBy"].clone()), (json!(true), json!("bytes")));
+        let n = v["entries"].as_array().unwrap().len();
+        let encoded: usize =
+            v["entries"].as_array().unwrap().iter().map(|e| serde_json::to_vec(e).unwrap().len() + 1).sum();
+        assert!(encoded <= LISTING_BYTES && n > 6000, "{n} entries, {encoded} bytes");
+        assert!(serde_json::to_vec(&v).unwrap().len() < crate::framing::MAX_OUT - 200 * 1024);
+    }
+
+    /// The walk's defence against a directory swapped between its `lstat` and its open: the open must land on the
+    /// device and inode the `lstat` gave, and never through a link.
+    #[test]
+    fn a_directory_is_opened_only_when_it_is_the_one_lstat_saw_and_never_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::fs::create_dir(d.path().join("other")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let parent = rustix::fs::open(d.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        let di = |n: &str| dev_ino(&rustix::fs::lstat(d.path().join(n)).unwrap());
+        let real = std::ffi::OsStr::new("real");
+        assert!(open_dir_at(&parent, real, di("real")).is_some(), "the directory lstat saw");
+        assert!(open_dir_at(&parent, real, di("other")).is_none(), "another directory's device and inode");
+        let link = std::ffi::OsStr::new("link");
+        assert!(open_dir_at(&parent, link, di("real")).is_none(), "a link carrying its target's own device and inode");
+    }
+
+    /// The walk's cost, measured by hand: `WMLHOST_LISTING_BENCH=<a project holding window-ml-files/s1> cargo test
+    /// --release --lib listing_timing -- --ignored --nocapture`. Prints the time at the default bounds, then unbounded.
+    #[test]
+    #[ignore]
+    fn listing_timing() {
+        let proj = PathBuf::from(std::env::var("WMLHOST_LISTING_BENCH").expect("WMLHOST_LISTING_BENCH"));
+        let roots = [proj.clone()];
+        let l = Limits { reserved: vec![], home: None, forbidden: vec![], roots: &roots };
+        let given = proj.to_str().unwrap();
+        let (m, _) =
+            Mount::open("m1".into(), "s".into(), given, false, Some("window-ml-files/s1"), false, &l, &[]).unwrap();
+        for (what, cap, bytes) in [("bounded", walk::WALK_CAP, LISTING_BYTES), ("unbounded", usize::MAX, usize::MAX)] {
+            let t = std::time::Instant::now();
+            let v = m.listing_within(cap, bytes).unwrap();
+            let n = v["entries"].as_array().unwrap().len();
+            let size = serde_json::to_vec(&v).unwrap().len();
+            println!("{what}: {n} entries, {size} bytes, {:?}, truncatedBy {}", t.elapsed(), v["truncatedBy"]);
+        }
+    }
+
+    #[test]
+    fn a_folder_moved_away_or_replaced_is_folder_gone() {
+        let (d, f, m) = session_mount();
+        std::fs::rename(&f, d.path().join("away")).unwrap();
+        assert_eq!(m.listing()["error"]["code"], json!("FolderGone"));
+        std::fs::create_dir(&f).unwrap();
+        assert_eq!(
+            m.listing()["error"]["code"],
+            json!("FolderGone"),
+            "a new folder under the name is not the one held"
+        );
+        std::fs::remove_dir(&f).unwrap();
+        std::fs::rename(d.path().join("away"), &f).unwrap();
+        assert_eq!(m.listing()["truncated"], json!(false), "the folder held, back in its place");
     }
 }

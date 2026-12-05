@@ -82,6 +82,16 @@ impl Host {
         }
     }
 
+    /// The `done` event of call `id`, which comes after `start`'s answer.
+    fn done(&mut self, id: &str) -> Value {
+        loop {
+            let m = self.recv();
+            if m["event"] == "done" && m["id"] == id {
+                return m;
+            }
+        }
+    }
+
     fn close(mut self) {
         drop(self.stdin.take());
         let _ = self.child.wait();
@@ -1490,5 +1500,97 @@ fn a_part_carrying_a_bytes_field_never_uses_it() {
             assert_eq!(landed, format!("KEY={SECRET}\nother=1\n").as_bytes(), "a refusal leaves P as it was");
         }
     }
+    e.h.close();
+}
+
+// --- the session folder's listing (window-ml FILE_ATTACHMENTS.md H14) ---
+
+fn listed(v: &Value) -> Vec<&str> {
+    v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries: {v}"))
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn hello_says_the_host_lists_the_session_folder() {
+    let mut h = Host::start(&tmp_home().1);
+    assert_eq!(h.ok("hello", json!({}))["listing"], json!(true));
+    h.close();
+}
+
+#[test]
+fn a_mount_with_uploads_answers_the_listing_and_one_without_does_not() {
+    let mut e = Env::new();
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s1/attached")).unwrap();
+    std::fs::write(e.proj.join("window-ml-files/s1/attached/in.txt"), "given").unwrap();
+    std::fs::write(e.proj.join("window-ml-files/s1/out.txt"), "mine").unwrap();
+    let p = e.proj.clone();
+    let v = e.h.ok("mount", json!({ "session": "s1", "path": p, "mode": "rw", "uploads": "window-ml-files/s1" }));
+    // agent/ is remade by the remount, before the walk.
+    assert_eq!(listed(&v["listing"]), ["agent", "attached", "attached/in.txt", "out.txt"], "{v}");
+    assert_eq!(v["listing"]["truncated"], json!(false));
+    let m = v["id"].as_str().unwrap().to_string();
+    let basis = e.basis(&m, "window-ml-files/s1/out.txt");
+    let out = &v["listing"]["entries"][3];
+    for k in ["dev", "ino", "size", "mtimeNs"] {
+        assert_eq!(out[k], basis[k], "{k}: the listing's fields are a fetch basis's");
+    }
+    let v = e.h.ok("mount", json!({ "session": "s2", "path": p, "mode": "ro" }));
+    assert!(v.get("listing").is_none(), "{v}");
+    e.h.close();
+}
+
+#[test]
+fn a_created_folder_is_listed_with_its_two_empty_folders() {
+    let mut e = Env::new();
+    let p = e.proj.clone();
+    let v = e.h.ok(
+        "mount",
+        json!({ "session": "s1", "path": p, "mode": "rw", "uploads": "window-ml-files/s1", "create": true }),
+    );
+    assert_eq!(listed(&v["listing"]), ["agent", "attached"], "{v}");
+    e.h.close();
+}
+
+#[test]
+fn done_carries_the_listing_as_the_program_left_the_folder() {
+    let (mut e, m) = uploads_env();
+    let mut a = spawn_args(&e, &m, &["/usr/bin/touch", "made.txt"], json!([]), true);
+    a["cwd"] = json!("/files");
+    let f = e.h.ok("spawn", a);
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("start", json!({ "id": id }));
+    let d = e.h.done(&id);
+    assert_eq!(d["ok"], json!(true), "{d}");
+    assert_eq!(listed(&d["listing"]), ["agent", "attached", "attached/in.txt", "made.txt", "out.txt"], "{d}");
+    e.h.close();
+}
+
+#[test]
+fn done_of_a_call_without_files_carries_no_listing() {
+    let (mut e, m) = uploads_env();
+    let f = e.h.ok("spawn", spawn_args(&e, &m, &["/usr/bin/true"], json!([]), false));
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("start", json!({ "id": id }));
+    let d = e.h.done(&id);
+    assert!(d.get("listing").is_none(), "{d}");
+    e.h.close();
+}
+
+#[test]
+fn a_program_that_moves_the_folder_away_gets_folder_gone_in_its_listing_and_done_otherwise_as_today() {
+    let (mut e, m) = uploads_env();
+    let folder = e.proj.join("window-ml-files/s1");
+    let away = e.proj.join("away");
+    let argv = ["/bin/mv", folder.to_str().unwrap(), away.to_str().unwrap()];
+    let f = e.h.ok("spawn", spawn_args(&e, &m, &argv, json!([]), true));
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("start", json!({ "id": id }));
+    let d = e.h.done(&id);
+    assert_eq!((d["ok"].clone(), d["listing"]["error"]["code"].clone()), (json!(true), json!("FolderGone")), "{d}");
+    assert!(d["listing"].get("entries").is_none());
     e.h.close();
 }

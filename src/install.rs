@@ -1080,6 +1080,17 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_dry_run_names_a_live_symlink_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        plant("symlink", &chrome, tmp.path());
+        let lines = run(&sv(&["uninstall", "--dry-run"]), tmp.path()).unwrap();
+        assert!(lines.contains(&format!("would remove {}", chrome.display())), "{lines:?}");
+        assert!(std::fs::symlink_metadata(&chrome).is_ok(), "the dry run removed the link");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("target")).unwrap(), "target bytes");
+    }
+
+    #[test]
     fn uninstall_removes_a_dangling_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let chrome = file_for(Browser::Chrome, tmp.path());

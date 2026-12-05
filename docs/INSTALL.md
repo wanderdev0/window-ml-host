@@ -13,7 +13,8 @@ The script takes the id as an argument and never guesses it; add `--browser chro
 (repeatable) to register another browser than Chrome.
 On macOS, `--browser brave` also writes Chrome's folder
 (`~/Library/Application Support/Google/Chrome/NativeMessagingHosts`), and `uninstall --browser brave` removes both: a
-Brave there was seen reading only Chrome's.
+Brave there was seen reading only Chrome's. If you also use the extension in Chrome, that uninstall unregisters it there
+too; run `wmlhost install --browser chrome --extension-id <id>` again to keep it.
 
 What it does, in order, and prints:
 

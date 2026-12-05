@@ -94,6 +94,9 @@ pub fn manifest_dirs(browser: Browser, home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// What `uninstall --browser brave` on macOS prints after removing Chrome's copy: Chrome reads that file too.
+pub const CHROME_TOO: &str = "Chrome reads that folder too, so Chrome no longer finds the host; to keep it in Chrome, run `wmlhost install --browser chrome --extension-id <id>` again";
+
 /// The directories for `browsers`, each once, in first-seen order: `--browser chrome --browser brave` on macOS
 /// writes Chrome's folder once.
 fn dirs_for(browsers: &[Browser], home: &Path) -> Vec<PathBuf> {
@@ -229,7 +232,10 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
             }
         }
         Cmd::Uninstall { browser, dry_run } => {
-            for dir in dirs_for(&expand(&browser), home) {
+            let browsers = expand(&browser);
+            // Chrome's folder reached only through Brave on macOS (manifest_dirs): Chrome loses its registration too.
+            let chrome_by_brave = (!browsers.contains(&Browser::Chrome)).then(|| manifest_dir(Browser::Chrome, home));
+            for dir in dirs_for(&browsers, home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
                 if file.exists() {
                     if dry_run {
@@ -237,6 +243,9 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
                     } else {
                         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
                         lines.push(format!("removed {}", file.display()));
+                    }
+                    if chrome_by_brave.as_ref() == Some(&dir) {
+                        lines.push(CHROME_TOO.to_string());
                     }
                 }
                 remove_old(&dir, dry_run, &mut lines)?;
@@ -549,10 +558,27 @@ mod tests {
     fn brave_uninstall_removes_what_brave_install_wrote() {
         let tmp = tempfile::tempdir().unwrap();
         install_brave(tmp.path());
+        let dry = run(&sv(&["uninstall", "--browser", "brave", "--dry-run"]), tmp.path()).unwrap();
         let lines = run(&sv(&["uninstall", "--browser", "brave"]), tmp.path()).unwrap();
-        assert_eq!(lines.len(), if cfg!(target_os = "macos") { 2 } else { 1 }, "{lines:?}");
+        let mut want = vec![format!("removed {}", file_for(Browser::Brave, tmp.path()).display())];
+        if cfg!(target_os = "macos") {
+            want.push(format!("removed {}", file_for(Browser::Chrome, tmp.path()).display()));
+            want.push(CHROME_TOO.to_string());
+        }
+        assert_eq!(lines, want);
+        assert_eq!(dry.iter().filter(|l| *l == CHROME_TOO).count(), usize::from(cfg!(target_os = "macos")), "{dry:?}");
         assert!(!file_for(Browser::Brave, tmp.path()).exists());
         assert!(!file_for(Browser::Chrome, tmp.path()).exists());
+    }
+
+    #[test]
+    fn uninstall_naming_chrome_and_brave_says_nothing_about_chrome_losing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        run(&sv(&["install", "--extension-id", ID, "--browser", "all", "--binary", "/abs/wmlhost"]), tmp.path())
+            .unwrap();
+        let lines = run(&sv(&["uninstall", "--browser", "chrome", "--browser", "brave"]), tmp.path()).unwrap();
+        assert!(!lines.iter().any(|l| l == CHROME_TOO), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 
     #[test]

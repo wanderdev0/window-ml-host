@@ -17,6 +17,11 @@ Brave there was seen reading only Chrome's. If you also use the extension in Chr
 too; run `wmlhost install --browser chrome --extension-id <id>` again to keep it.
 When Chrome's manifest already allows another extension id, `install --browser brave` keeps that id beside the new
 one and prints which; `wmlhost uninstall` is how a stale id leaves.
+A manifest is written only as a regular file. When a symbolic link, a FIFO or a directory sits at any manifest path
+`install` would write, it names each one, writes nothing in any folder and exits 1; remove what is there and run it
+again.
+`uninstall` removes a symbolic link at a manifest path, live or dangling, and never touches what it points at; a
+directory there is named and left, the other folders are still done, and it exits 1.
 
 What it does, in order, and prints:
 

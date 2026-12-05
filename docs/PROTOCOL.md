@@ -615,8 +615,13 @@ the program exited and before `done` is sent. No other call or event carries it.
   in a very deep tree.
 - **A stated limit:** the walk stops at 20 000 entries looked at (`truncatedBy: "entries"`) or at 768 KiB of encoded
   entries, each counted with one comma (`truncatedBy: "bytes"`), whichever comes first. Chrome refuses a host message
-  over 1 MiB and the host's `MAX_OUT` is 1 MiB; the other 256 KiB is for the rest of `done`. That is about 6 000 to
-  8 000 entries, by path length. Per-directory `list` on a truncated listing is the later option, not built.
+  over 1 MiB and the host's `MAX_OUT` is 1 MiB; the other 256 KiB is for the rest of `done`. That is about 5 000 to
+  8 000 entries by path length: 5 050 at about 155 bytes an entry in a `node_modules` tree, and at most about 8 000 at
+  the smallest entry's about 95 bytes. So the byte bound binds before the 20 000-entry bound in practice. Per-directory
+  `list` on a truncated listing is the later option, not built.
+- **Cost.** The walk runs after the program exits and delays only that call's `done`. Measured at the byte bound on
+  one machine (Apple M5 Pro, an APFS disk image, a release build): about 100 ms with a metadata-cold cache and about
+  24 ms warm. A measurement, not a promise.
 
 **What `mount` refuses**, whatever a policy would say (`MountRefused`, the message naming the path it ran into). Every
 check is on the realpath, and "overlaps" means at, under or above:

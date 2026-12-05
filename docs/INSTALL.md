@@ -11,6 +11,10 @@ curl -fsSL https://github.com/wanderdev0/window-ml-host/releases/download/v0.12.
 The version is in the URL, so the line names the bytes it runs; a release never changes after publication (RELEASE.md).
 The script takes the id as an argument and never guesses it; add `--browser chrome|chrome-beta|chromium|brave|edge|all`
 (repeatable) to register another browser than Chrome.
+On macOS, `--browser brave` also writes Chrome's folder
+(`~/Library/Application Support/Google/Chrome/NativeMessagingHosts`), and `uninstall --browser brave` removes both: a
+Brave there was seen reading only Chrome's. If you also use the extension in Chrome, that uninstall unregisters it there
+too; run `wmlhost install --browser chrome --extension-id <id>` again to keep it.
 
 What it does, in order, and prints:
 

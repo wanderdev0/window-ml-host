@@ -2404,6 +2404,9 @@ mod tests {
         assert_eq!(hello["value"]["splice"]["max"], mounts::DIFF_CAP, "{hello}");
         let hello = one_call(hub, json!({ "seq": 3, "call": "hello" })).await;
         assert!(hello["value"]["splice"].is_null(), "the splice is a mount's, and a mount is native-only: {hello}");
+        assert_eq!(hello["value"]["listing"], json!(false), "the listing is a mount's, so native-only: {hello}");
+        let hello = one_call(Transport::Native, json!({ "seq": 4, "call": "hello" })).await;
+        assert_eq!(hello["value"]["listing"], json!(true), "{hello}");
     }
 
     // --- `/files` in a spawn: the flag that tells the worker it maps, and the one transport it is false for ---

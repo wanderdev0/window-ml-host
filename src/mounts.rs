@@ -178,6 +178,13 @@ fn dev_ino(st: &Stat) -> DevIno {
     (st.st_dev as u64, st.st_ino as u64)
 }
 
+/// Directory `name` in `parent`, opened with `O_NOFOLLOW` and kept only when it is the device and inode `want` an
+/// `lstat` of it gave: a directory swapped for another, or for a link, between that `lstat` and this open is `None`.
+fn open_dir_at(parent: &OwnedFd, name: &std::ffi::OsStr, want: DevIno) -> Option<OwnedFd> {
+    let fd = rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()).ok()?;
+    rustix::fs::fstat(&fd).is_ok_and(|st| dev_ino(&st) == want).then_some(fd)
+}
+
 /// The uploads folder of a mount (the session's folder), the sessions folder holding it, and its frozen `attached/`,
 /// held by device and inode.
 struct Uploads {
@@ -716,10 +723,9 @@ impl Mount {
             }
             let mut below = None;
             if kind == "dir" && !lossy && n.as_bytes() != b".git" {
-                let opened = rustix::fs::openat(&f.fd, n.as_os_str(), DIR_FLAGS, Mode::empty())
-                    .ok()
-                    .filter(|fd| rustix::fs::fstat(fd).is_ok_and(|s| dev_ino(&s) == (dev, ino)));
-                match opened.and_then(|fd| names_of(&fd).map(|names| (fd, names))) {
+                match open_dir_at(&f.fd, n.as_os_str(), (dev, ino))
+                    .and_then(|fd| names_of(&fd).map(|names| (fd, names)))
+                {
                     Some(d) => below = Some(d),
                     None => e["unreadable"] = json!(true),
                 }
@@ -1472,6 +1478,23 @@ mod tests {
             v["entries"].as_array().unwrap().iter().map(|e| serde_json::to_vec(e).unwrap().len() + 1).sum();
         assert!(encoded <= LISTING_BYTES && n > 6000, "{n} entries, {encoded} bytes");
         assert!(serde_json::to_vec(&v).unwrap().len() < crate::framing::MAX_OUT - 200 * 1024);
+    }
+
+    /// The walk's defence against a directory swapped between its `lstat` and its open: the open must land on the
+    /// device and inode the `lstat` gave, and never through a link.
+    #[test]
+    fn a_directory_is_opened_only_when_it_is_the_one_lstat_saw_and_never_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::fs::create_dir(d.path().join("other")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let parent = rustix::fs::open(d.path(), DIR_FLAGS, Mode::empty()).unwrap();
+        let di = |n: &str| dev_ino(&rustix::fs::lstat(d.path().join(n)).unwrap());
+        let real = std::ffi::OsStr::new("real");
+        assert!(open_dir_at(&parent, real, di("real")).is_some(), "the directory lstat saw");
+        assert!(open_dir_at(&parent, real, di("other")).is_none(), "another directory's device and inode");
+        let link = std::ffi::OsStr::new("link");
+        assert!(open_dir_at(&parent, link, di("real")).is_none(), "a link carrying its target's own device and inode");
     }
 
     /// The walk's cost, measured by hand: `WMLHOST_LISTING_BENCH=<a project holding window-ml-files/s1> cargo test

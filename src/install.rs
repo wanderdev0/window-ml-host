@@ -101,6 +101,12 @@ pub const CHROME_TOO: &str = "Chrome reads that folder too, so Chrome no longer 
 pub const KEPT: &str =
     "Chrome reads that file too, so it allows both; `wmlhost uninstall --browser chrome` removes it, every id with it";
 
+/// How `install` opens each line naming a manifest path that holds something other than a regular file.
+pub const REFUSED_AT: &str = "refused";
+
+/// The line after the refusals: what to do, and that nothing was written.
+pub const REFUSED_FIX: &str = "a manifest is written only as a regular file; nothing was written. Remove what is at that path and run install again";
+
 /// The directories for `browsers`, each once, in first-seen order: `--browser chrome --browser brave` on macOS
 /// writes Chrome's folder once.
 fn dirs_for(browsers: &[Browser], home: &Path) -> Vec<PathBuf> {
@@ -138,6 +144,35 @@ pub fn manifest_json(binary: &Path, extension_id: &str) -> Result<String, String
     manifest_json_for(binary, &[origin_of(extension_id)])
 }
 
+/// What sits at `file` when it is there and is not a regular file (a symlink is not followed), as words for the
+/// refusal; `None` when nothing is there or a regular file is.
+fn not_regular(file: &Path) -> Option<&'static str> {
+    let ft = std::fs::symlink_metadata(file).ok()?.file_type();
+    if ft.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_fifo() {
+            return Some("a FIFO");
+        }
+        if ft.is_socket() {
+            return Some("a socket");
+        }
+        if ft.is_block_device() || ft.is_char_device() {
+            return Some("a device");
+        }
+    }
+    Some(if ft.is_symlink() {
+        "a symbolic link"
+    } else if ft.is_dir() {
+        "a directory"
+    } else {
+        "not a regular file"
+    })
+}
+
 /// What a folder held under [`HOST_NAME`] before an install wrote it.
 #[derive(Debug, PartialEq, Eq)]
 enum Held {
@@ -145,7 +180,8 @@ enum Held {
     Nothing,
     /// A manifest under the current name: its `allowed_origins`, every one an origin this installer writes.
     Origins(Vec<String>),
-    /// Something else: not a regular file, over 64 KiB, unreadable, not JSON, another name, or an origin of another shape.
+    /// Something else: over 64 KiB, unreadable, not JSON, another name, or an origin of another shape. (Not a regular
+    /// file is read as this too, but `install` refuses that path before it gets here.)
     Unreadable,
 }
 
@@ -273,6 +309,16 @@ pub fn run(args: &[String], home: &Path) -> Result<Vec<String>, String> {
             let json = manifest_json(&binary, &extension_id)?;
             let browsers = expand(&browser);
             let chrome_by_brave = (!browsers.contains(&Browser::Chrome)).then(|| manifest_dir(Browser::Chrome, home));
+            // Every target first: a symlink, a FIFO or a directory at a manifest's path is refused, and then nothing is
+            // written anywhere. Writing would follow the link, block on the FIFO, or fail halfway through the folders.
+            let refused: Vec<String> = dirs_for(&browsers, home)
+                .iter()
+                .map(|dir| dir.join(format!("{HOST_NAME}.json")))
+                .filter_map(|file| not_regular(&file).map(|what| format!("{REFUSED_AT} {}: {what}", file.display())))
+                .collect();
+            if !refused.is_empty() {
+                return Err(format!("{}\n{REFUSED_FIX}", refused.join("\n")));
+            }
             for dir in dirs_for(&browsers, home) {
                 let file = dir.join(format!("{HOST_NAME}.json"));
                 let (keep, replace) = if dry_run { ("would keep", "would replace") } else { ("keeping", "replacing") };
@@ -778,22 +824,151 @@ mod tests {
         }
     }
 
-    /// A symlink at Chrome's manifest path is not read, even when it points at a manifest that would be kept.
+    /// A symlink at Chrome's manifest path is neither read nor written through, even when it points at a manifest that
+    /// would be kept: the install is refused and the link's target keeps its bytes.
     #[test]
     fn brave_does_not_keep_origins_through_a_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let elsewhere = tmp.path().join("elsewhere.json");
-        std::fs::write(&elsewhere, manifest_json(Path::new("/abs/wmlhost"), ID2).unwrap()).unwrap();
+        let theirs = manifest_json(Path::new("/abs/wmlhost"), ID2).unwrap();
+        std::fs::write(&elsewhere, &theirs).unwrap();
         let chrome = file_for(Browser::Chrome, tmp.path());
         std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &chrome).unwrap();
-        let lines = install_as(ID, &["brave"], tmp.path());
         if cfg!(target_os = "macos") {
-            let said = format!("replacing {}: not a manifest this installer can read", chrome.display());
-            assert!(lines.contains(&said), "{lines:?}");
-            assert!(!lines.iter().any(|l| l.starts_with("keeping")), "{lines:?}");
-            // The write itself still follows the link (as `--browser chrome` does): a later PR refuses it.
-            assert_eq!(origins_in(&chrome), vec![origin_of(ID)]);
+            let err = install_err(&["brave"], false, tmp.path());
+            assert!(err.contains(&format!("{REFUSED_AT} {}: a symbolic link", chrome.display())), "{err}");
+            assert!(!err.contains("keeping"), "{err}");
+            assert!(!file_for(Browser::Brave, tmp.path()).exists(), "Brave's own folder was written");
+        } else {
+            install_as(ID, &["brave"], tmp.path());
+        }
+        assert!(std::fs::symlink_metadata(&chrome).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), theirs, "the link's target changed");
+    }
+
+    // --- a manifest path that holds something other than a regular file ---
+
+    /// The three things the refusal is for, each with the words the refusal names it by.
+    const NON_REGULAR: [(&str, &str); 3] = [("symlink", "a symbolic link"), ("fifo", "a FIFO"), ("dir", "a directory")];
+
+    /// Puts `kind` at `path` (its folder made first); a symlink points at a manifest elsewhere under `home`.
+    fn plant(kind: &str, path: &Path, home: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match kind {
+            "symlink" => {
+                let target = home.join("target");
+                std::fs::write(&target, "target bytes").unwrap();
+                std::os::unix::fs::symlink(&target, path).unwrap();
+            }
+            "fifo" => assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success()),
+            "dir" => std::fs::create_dir(path).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Whether `kind` is still what sits at `path`, and a symlink's target still holds its bytes.
+    fn still(kind: &str, path: &Path) -> bool {
+        let ft = std::fs::symlink_metadata(path).unwrap().file_type();
+        match kind {
+            "symlink" => ft.is_symlink() && std::fs::read_to_string(path).unwrap() == "target bytes",
+            "fifo" => std::os::unix::fs::FileTypeExt::is_fifo(&ft),
+            "dir" => ft.is_dir() && std::fs::read_dir(path).unwrap().next().is_none(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `install` for `browsers`, which must fail; its error text.
+    fn install_err(browsers: &[&str], dry_run: bool, home: &Path) -> String {
+        let mut a = vec!["install", "--extension-id", ID, "--binary", "/abs/wmlhost"];
+        for b in browsers {
+            a.extend(["--browser", b]);
+        }
+        if dry_run {
+            a.push("--dry-run");
+        }
+        run(&sv(&a), home).unwrap_err()
+    }
+
+    #[test]
+    fn install_refuses_a_non_regular_file_at_the_manifest_path_and_names_it() {
+        for (kind, what) in NON_REGULAR {
+            let tmp = tempfile::tempdir().unwrap();
+            let chrome = file_for(Browser::Chrome, tmp.path());
+            plant(kind, &chrome, tmp.path());
+            let err = install_err(&["chrome"], false, tmp.path());
+            assert!(err.contains(&format!("{REFUSED_AT} {}: {what}", chrome.display())), "{kind}: {err}");
+            assert!(err.ends_with(REFUSED_FIX), "{kind}: {err}");
+            assert!(still(kind, &chrome), "{kind}: changed");
+        }
+    }
+
+    #[test]
+    fn one_refused_path_writes_nothing_in_any_folder() {
+        for (kind, _) in NON_REGULAR {
+            let tmp = tempfile::tempdir().unwrap();
+            let edge = file_for(Browser::Edge, tmp.path());
+            plant(kind, &edge, tmp.path());
+            install_err(&["chrome", "edge"], false, tmp.path());
+            assert!(!file_for(Browser::Chrome, tmp.path()).exists(), "{kind}: Chrome's folder was written");
+            assert!(still(kind, &edge), "{kind}: changed");
+        }
+    }
+
+    #[test]
+    fn every_refused_path_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chrome = file_for(Browser::Chrome, tmp.path());
+        let edge = file_for(Browser::Edge, tmp.path());
+        plant("dir", &chrome, tmp.path());
+        plant("fifo", &edge, tmp.path());
+        let err = install_err(&["chrome", "edge"], false, tmp.path());
+        assert!(err.contains(&format!("{REFUSED_AT} {}: a directory", chrome.display())), "{err}");
+        assert!(err.contains(&format!("{REFUSED_AT} {}: a FIFO", edge.display())), "{err}");
+    }
+
+    #[test]
+    fn a_dry_run_refuses_the_same_way() {
+        for (kind, what) in NON_REGULAR {
+            let tmp = tempfile::tempdir().unwrap();
+            let chrome = file_for(Browser::Chrome, tmp.path());
+            plant(kind, &chrome, tmp.path());
+            let err = install_err(&["chrome"], true, tmp.path());
+            assert!(err.contains(&format!("{REFUSED_AT} {}: {what}", chrome.display())), "{kind}: {err}");
+            assert!(still(kind, &chrome), "{kind}: changed");
+        }
+    }
+
+    /// Through Brave on macOS, Chrome's path is refused like a direct one, and Brave's own folder is not written.
+    /// Elsewhere Brave does not touch Chrome's folder, so the install goes ahead and leaves it alone.
+    #[test]
+    fn brave_refuses_a_non_regular_file_at_chromes_manifest_path() {
+        for (kind, what) in NON_REGULAR {
+            let tmp = tempfile::tempdir().unwrap();
+            let chrome = file_for(Browser::Chrome, tmp.path());
+            plant(kind, &chrome, tmp.path());
+            if cfg!(target_os = "macos") {
+                let err = install_err(&["brave"], false, tmp.path());
+                assert!(err.contains(&format!("{REFUSED_AT} {}: {what}", chrome.display())), "{kind}: {err}");
+                assert!(!file_for(Browser::Brave, tmp.path()).exists(), "{kind}: Brave's folder was written");
+            } else {
+                install_as(ID, &["brave"], tmp.path());
+                assert!(file_for(Browser::Brave, tmp.path()).is_file());
+            }
+            assert!(still(kind, &chrome), "{kind}: changed");
+        }
+    }
+
+    #[test]
+    fn brave_refuses_a_non_regular_file_at_its_own_manifest_path() {
+        for (kind, what) in NON_REGULAR {
+            let tmp = tempfile::tempdir().unwrap();
+            let brave = file_for(Browser::Brave, tmp.path());
+            plant(kind, &brave, tmp.path());
+            let err = install_err(&["brave"], false, tmp.path());
+            assert!(err.contains(&format!("{REFUSED_AT} {}: {what}", brave.display())), "{kind}: {err}");
+            assert!(!file_for(Browser::Chrome, tmp.path()).exists(), "{kind}: Chrome's folder was written");
+            assert!(still(kind, &brave), "{kind}: changed");
         }
     }
 

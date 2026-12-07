@@ -1594,3 +1594,155 @@ fn a_program_that_moves_the_folder_away_gets_folder_gone_in_its_listing_and_done
     assert!(d["listing"].get("entries").is_none());
     e.h.close();
 }
+
+// --- the attach store (window-ml FILE_ATTACHMENTS.md H6) ---
+
+/// store with `extra` merged in (`attach` among it), then write and commit `data`; the first refusal's code, or the
+/// commit's value.
+fn attach_put(e: &mut Env, m: &str, path: &str, data: &[u8], extra: Value) -> Result<Value, String> {
+    let mut a = json!({ "mount": m, "session": "s1", "path": path, "size": data.len() });
+    merge(&mut a, extra);
+    let f = e.h.raw("store", a).map_err(|r| r["code"].as_str().unwrap().to_string())?;
+    let id = f["id"].as_str().unwrap().to_string();
+    e.h.ok("write", json!({ "id": id, "offset": 0, "bytes": b64(data) }));
+    e.h.raw("commit", json!({ "id": id })).map_err(|r| r["code"].as_str().unwrap().to_string())
+}
+
+/// Every name in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+fn attach(e: &mut Env, m: &str, path: &str, data: &[u8]) -> Result<Value, String> {
+    attach_put(e, m, path, data, json!({ "attach": true }))
+}
+
+#[test]
+fn an_attach_store_writes_into_a_new_handle_then_a_new_name_beside_it() {
+    let (mut e, m) = uploads_env();
+    let att = e.proj.join("window-ml-files/s1/attached");
+    attach(&mut e, &m, "window-ml-files/s1/attached/h1/q3.csv", b"a,b\n").unwrap();
+    assert_eq!(std::fs::read(att.join("h1/q3.csv")).unwrap(), b"a,b\n");
+    attach(&mut e, &m, "window-ml-files/s1/attached/h1/notes.txt", b"n").unwrap();
+    assert_eq!(std::fs::read(att.join("h1/notes.txt")).unwrap(), b"n");
+    assert_eq!(leftovers(&att.join("h1")), Vec::<String>::new(), "no temp file left");
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_never_replaces() {
+    let (mut e, m) = uploads_env();
+    let p = "window-ml-files/s1/attached/h1/q3.csv";
+    attach(&mut e, &m, p, b"first").unwrap();
+    assert_eq!(attach(&mut e, &m, p, b"second").unwrap_err(), "Exists");
+    assert_eq!(std::fs::read(e.proj.join(p)).unwrap(), b"first");
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_takes_only_the_one_shape() {
+    let (mut e, m) = uploads_env();
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s2/attached")).unwrap();
+    let long = "x".repeat(256);
+    for p in [
+        "window-ml-files/s1/attached/x".to_string(),
+        "window-ml-files/s1/attached/a/b/c".to_string(),
+        "window-ml-files/s1/attached/../out.txt".to_string(),
+        "window-ml-files/s1/attached/h/..".to_string(),
+        "window-ml-files/s1/new.txt".to_string(),
+        "window-ml-files/s1/agent/h/n".to_string(),
+        "window-ml-files/s2/attached/h/n".to_string(),
+        "window-ml-files/s1/Attached/h/n".to_string(),
+        "other/attached/h/n".to_string(),
+        "window-ml-files/s1/attached/h\u{1}/n".to_string(),
+        "window-ml-files/s1/attached/h/a\tb".to_string(),
+        "window-ml-files/s1/attached/h/a\u{7f}".to_string(),
+        "window-ml-files/s1/attached/h/a\u{85}".to_string(),
+        format!("window-ml-files/s1/attached/{long}/n"),
+        format!("window-ml-files/s1/attached/h/{long}"),
+    ] {
+        assert_eq!(attach(&mut e, &m, &p, b"x").unwrap_err(), "BadRequest", "{p:?}");
+    }
+    assert_eq!(names_in(&e.proj.join("window-ml-files/s1/attached")), ["in.txt"], "nothing was made");
+    // At the bound, both names.
+    let at = "y".repeat(255);
+    attach(&mut e, &m, &format!("window-ml-files/s1/attached/{at}/{at}"), b"x").unwrap();
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_takes_a_boolean_and_no_basis() {
+    let (mut e, m) = uploads_env();
+    let p = "window-ml-files/s1/attached/h/n";
+    for bad in [json!("true"), json!(1), json!({})] {
+        assert_eq!(attach_put(&mut e, &m, p, b"x", json!({ "attach": bad })).unwrap_err(), "BadRequest", "{bad}");
+    }
+    let basis = e.basis(&m, "window-ml-files/s1/attached/in.txt");
+    assert_eq!(attach_put(&mut e, &m, p, b"x", json!({ "attach": true, "basis": basis })).unwrap_err(), "BadRequest");
+    assert!(!e.proj.join("window-ml-files/s1/attached/h").exists());
+    e.h.close();
+}
+
+#[test]
+fn without_attach_every_write_into_attached_stays_refused() {
+    let (mut e, m) = uploads_env();
+    for extra in [json!({}), json!({ "attach": false }), json!({ "attach": null })] {
+        let r = attach_put(&mut e, &m, "window-ml-files/s1/attached/h/n", b"x", extra.clone());
+        assert_eq!(r.unwrap_err(), "InAttached", "{extra}");
+    }
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_needs_the_mounts_session_folder_and_a_writable_mount() {
+    let mut e = Env::new();
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s1/attached")).unwrap();
+    std::fs::create_dir_all(e.proj.join("window-ml-files/s1/agent")).unwrap();
+    let p = e.proj.clone();
+    let plain = e.mount_at("s1", &p, "rw", None);
+    assert_eq!(attach(&mut e, &plain, "window-ml-files/s1/attached/h/n", b"x").unwrap_err(), "BadRequest");
+    e.h.ok("unmount", json!({ "session": "s1", "mount": plain }));
+    let ro = e.mount_at("s1", &p, "ro", Some("window-ml-files/s1"));
+    assert_eq!(attach(&mut e, &ro, "window-ml-files/s1/attached/h/n", b"x").unwrap_err(), "EROFS");
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_is_refused_through_a_symlinked_attached_or_handle_or_a_replaced_attached() {
+    let (mut e, m) = uploads_env();
+    let folder = e.proj.join("window-ml-files/s1");
+    let elsewhere = e.proj.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("h")).unwrap();
+    // A handle that is a link.
+    std::os::unix::fs::symlink(&elsewhere, folder.join("attached/lnk")).unwrap();
+    assert!(attach(&mut e, &m, "window-ml-files/s1/attached/lnk/n", b"x").is_err());
+    // attached/ itself a link.
+    std::fs::rename(folder.join("attached"), e.proj.join("held")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder.join("attached")).unwrap();
+    assert!(attach(&mut e, &m, "window-ml-files/s1/attached/h/n", b"x").is_err());
+    // attached/ a new directory under the name.
+    std::fs::remove_file(folder.join("attached")).unwrap();
+    std::fs::create_dir(folder.join("attached")).unwrap();
+    assert_eq!(attach(&mut e, &m, "window-ml-files/s1/attached/h/n", b"x").unwrap_err(), "MountReplaced");
+    assert_eq!(names_in(&elsewhere), ["h"], "nothing written through a link");
+    assert_eq!(names_in(&elsewhere.join("h")), Vec::<String>::new());
+    assert_eq!(names_in(&folder.join("attached")), Vec::<String>::new());
+    e.h.close();
+}
+
+#[test]
+fn spawn_put_and_write_refuse_attach() {
+    let (mut e, m) = uploads_env();
+    let mut a = spawn_args(&e, &m, &["/usr/bin/true"], json!([]), true);
+    a["attach"] = json!(true);
+    assert_eq!(e.code("spawn", a), "BadRequest");
+    let target = e.proj.join("p.txt");
+    assert_eq!(e.code("put", json!({ "path": target, "size": 1, "attach": true })), "BadRequest");
+    let f = e.h.ok("store", json!({ "mount": m, "session": "s1", "path": "window-ml-files/s1/o.txt", "size": 1 }));
+    let id = f["id"].as_str().unwrap();
+    assert_eq!(e.code("write", json!({ "id": id, "offset": 0, "bytes": b64(b"x"), "attach": true })), "BadRequest");
+    e.h.close();
+}

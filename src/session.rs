@@ -668,6 +668,7 @@ impl Session {
     }
 
     fn spawn(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
+        no_attach(a)?;
         let config = self.state.lock().unwrap().config.clone();
         let Some(config) = config else { return fail("NotConfigured", "configure the session first") };
         let mut argv =
@@ -1662,6 +1663,7 @@ impl Session {
 
     /// Resolves a target path and holds its parent directory; writes nothing (docs/PROTOCOL.md, "put").
     fn put(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
+        no_attach(a)?;
         let config = self.state.lock().unwrap().config.clone();
         let Some(config) = config else { return fail("NotConfigured", "configure the session first") };
         let size = opt_u64(a, "size")?.ok_or_else(|| Fail("BadRequest", "size is a non-negative integer".into()))?;
@@ -1731,6 +1733,7 @@ impl Session {
 
     /// Appends one chunk to a put, in order.
     fn write(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
+        no_attach(a)?;
         let id = req_str(a, "id")?;
         let offset =
             opt_u64(a, "offset")?.ok_or_else(|| Fail("BadRequest", "offset is a non-negative integer".into()))?;
@@ -1914,6 +1917,11 @@ impl Session {
         let basis = Basis::parse(a.get("basis"))?;
         let cap = opt_u64(a, "cap")?.unwrap_or(mounts::MAX_CAP).min(mounts::MAX_CAP);
         let rel = req_str(a, "path")?;
+        let attach = match a.get("attach") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(Fail("BadRequest", "attach is a boolean".into()).into()),
+        };
         let id = {
             let mut st = self.state.lock().unwrap();
             st.sweep();
@@ -1924,7 +1932,7 @@ impl Session {
             st.next_id += 1;
             id
         };
-        let stored = m.store(rel, size, basis, cap, &id)?;
+        let stored = m.store(rel, size, basis, cap, &id, attach)?;
         self.state.lock().unwrap().stores.insert(id.clone(), stored);
         Ok(json!({ "id": id, "mount": m.id, "path": rel, "size": size, "expiresInMs": PENDING_TTL.as_millis() as u64 }))
     }
@@ -2084,6 +2092,12 @@ async fn diff_of(snap: CallSnap, cap: u64, store: &Store) -> (Value, Option<Stri
         ),
         Err(e) => (Value::Null, Some(format!("the diff could not be held: {e}"))),
     }
+}
+
+/// H6: `attach` is an argument of `store` alone. `spawn`, `put` and `write` refuse it, so the one write into
+/// `attached/` is a store the worker sent, never a request a program under `ml.sh` shaped.
+fn no_attach(a: &Map<String, Value>) -> Result<(), Fail> {
+    if a.contains_key("attach") { fail("BadRequest", "attach is an argument of store only") } else { Ok(()) }
 }
 
 /// What is sent instead of a message past the 1 MiB native limit. An answer becomes a `TooLarge` error for its `seq`

@@ -53,6 +53,10 @@ const MAX_EXCLUDE: u64 = 1 << 20;
 /// H14: the most bytes of encoded entries a session folder's listing carries (each with one comma). Chrome refuses a
 /// host message over 1 MiB and `MAX_OUT` is 1 MiB; the other 256 KiB is for the rest of `done`.
 pub const LISTING_BYTES: usize = 768 * 1024;
+/// H6: the most bytes an attach store's `<handle>` or `<name>` may be, the common file-name limit (`NAME_MAX`).
+pub const MAX_ATTACH_NAME: usize = 255;
+/// The mode an attach store makes `<handle>/` with, before the umask (0777).
+const HANDLE_MODE: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
 
 fn fail<T>(code: &'static str, msg: impl Into<String>) -> Result<T, Fail> {
     Err(Fail(code, msg.into()))
@@ -790,9 +794,20 @@ impl Mount {
 
     /// H5, H6, H8: checks a whole-file write of `size` bytes to `rel` and holds its directory; writes nothing. The
     /// bytes arrive through `write` and land at `commit`, which compares the basis again.
-    pub fn store(&self, rel: &str, size: u64, judged: Option<Basis>, cap: u64, id: &str) -> Result<Stored, Refusal> {
+    pub fn store(
+        &self,
+        rel: &str,
+        size: u64,
+        judged: Option<Basis>,
+        cap: u64,
+        id: &str,
+        attach: bool,
+    ) -> Result<Stored, Refusal> {
         self.require_writable()?;
         let parts = rel_parts(rel, false)?;
+        if attach {
+            return self.store_attached(rel, &parts, size, judged, cap, id);
+        }
         let w = self.walk(&parts)?;
         if w.in_attached {
             return Err(Fail("InAttached", format!("{rel} is in attached/, the uploads as they were given")).into());
@@ -827,6 +842,80 @@ impl Mount {
         };
         let full = self.path.join(rel);
         let staged = Staged::new(dir, &name, id, size, full, self.root.clone(), self.root_rel(rel));
+        Ok(Stored { staged, mount: self.id.clone(), session: self.session.clone(), judged, mode, cap, rel: rel.into() })
+    }
+
+    /// H6's attach store: the one write into `attached/`. The target is exactly `<uploads>/attached/<handle>/<name>`,
+    /// `attached/` by its name and by the device and inode `mount` held, `<handle>` and `<name>` one component each
+    /// with no control character and at most [`MAX_ATTACH_NAME`] bytes; anything else is `BadRequest`. It makes
+    /// `<handle>/` when it is missing (0777 less the umask) and writes `<name>` create-only: `Exists` when something is
+    /// there, never a replace. Whether to attach at all is the worker's; the host cannot tell who asked.
+    fn store_attached(
+        &self,
+        rel: &str,
+        parts: &[&str],
+        size: u64,
+        judged: Option<Basis>,
+        cap: u64,
+        id: &str,
+    ) -> Result<Stored, Refusal> {
+        let shape = || {
+            Fail(
+                "BadRequest",
+                format!("an attach store's path is <the session's folder>/attached/<handle>/<name>, not {rel}"),
+            )
+        };
+        let Some(u) = &self.uploads else { return Err(shape().into()) };
+        let folder = rel_parts(&u.rel, false)?;
+        let n = folder.len();
+        let [handle, name] = match parts.strip_prefix(folder.as_slice()) {
+            Some(["attached", handle, name]) => [*handle, *name],
+            _ => return Err(shape().into()),
+        };
+        for c in [handle, name] {
+            if c.len() > MAX_ATTACH_NAME {
+                return Err(Fail("BadRequest", format!("an attached name is at most {MAX_ATTACH_NAME} bytes")).into());
+            }
+            if c.chars().any(char::is_control) {
+                return Err(Fail("BadRequest", "an attached name has no control character".to_string()).into());
+            }
+        }
+        if judged.is_some() {
+            return Err(Fail("BadRequest", format!("{rel}: an attach store creates, so it takes no basis")).into());
+        }
+        if size > cap {
+            return Err(Refusal::TooBig { message: format!("{size} bytes is over the cap of {cap}"), size, cap });
+        }
+        let attached = self.open_dir(&parts[..=n])?;
+        if dev_ino(&rustix::fs::fstat(&attached).map_err(io_fail)?) != u.attached {
+            return Err(Fail(
+                "MountReplaced",
+                format!("{} is no longer the attached/ of {}", parts[..=n].join("/"), self.id),
+            )
+            .into());
+        }
+        let dir = match self.step(&attached, handle, &parts[..=n + 1])? {
+            Some(d) => d,
+            None => {
+                match rustix::fs::mkdirat(&attached, handle, HANDLE_MODE) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(io_fail(e).into()),
+                }
+                self.step(&attached, handle, &parts[..=n + 1])?
+                    .ok_or_else(|| Fail("Failed", format!("{} could not be made", parts[..=n + 1].join("/"))))?
+            }
+        };
+        match put::kind_at(&dir, name).map_err(io_fail)? {
+            put::Kind::Absent => {}
+            _ => {
+                return Err(
+                    Fail("Exists", format!("{rel} is there already: an attached file is never replaced")).into()
+                );
+            }
+        }
+        let full = self.path.join(rel);
+        let staged = Staged::new(dir, name, id, size, full, self.root.clone(), self.root_rel(rel));
+        let mode = put::committed_mode();
         Ok(Stored { staged, mount: self.id.clone(), session: self.session.clone(), judged, mode, cap, rel: rel.into() })
     }
 

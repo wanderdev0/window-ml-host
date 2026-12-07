@@ -198,7 +198,8 @@ struct Uploads {
     attached: DevIno,
 }
 
-/// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`. Anything else is
+/// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`, the component
+/// not ending in [`MARKER_SUFFIX`] and short enough for its marker's name to fit in 255 bytes. Anything else is
 /// `BadRequest`, on a create and on a remount alike.
 pub fn session_folder(u: &str) -> Result<&str, Fail> {
     let shape = || fail("BadRequest", format!("uploads {u:?} is {SESSIONS}/<the session's folder>"));
@@ -206,20 +207,86 @@ pub fn session_folder(u: &str) -> Result<&str, Fail> {
         return shape();
     }
     match rel_parts(u, false)?.as_slice() {
+        [SESSIONS, name] if name.ends_with(MARKER_SUFFIX) => {
+            fail("BadRequest", format!("uploads {u:?}: a session's folder name never ends in {MARKER_SUFFIX:?}"))
+        }
+        [SESSIONS, name] if name.len() > MAX_FOLDER_NAME => {
+            fail("BadRequest", format!("uploads {u:?}: a session's folder name is at most {MAX_FOLDER_NAME} bytes"))
+        }
         [SESSIONS, name] => Ok(name),
         _ => shape(),
     }
 }
 
-/// The directories one `mount` made, oldest first, so a call that fails after making them removes them again.
+/// H19: the owner marker of the session's folder `window-ml-files/<name>` is the file `window-ml-files/<name>.session`
+/// beside it, never inside it, so `/files`, the listing and the sync never see it.
+pub const MARKER_SUFFIX: &str = ".session";
+
+/// The longest session folder name: its marker's name must fit in a 255-byte name.
+pub const MAX_FOLDER_NAME: usize = 255 - MARKER_SUFFIX.len();
+
+/// What a marker holds: the SHA-256 of the `session` argument in lowercase hex, and a newline. Never the id itself.
+fn marker_bytes(session: &str) -> Vec<u8> {
+    format!("{}\n", hex::encode(Sha256::digest(session.as_bytes()))).into_bytes()
+}
+
+/// The most of a marker the host reads: one byte past a digest's line, so a longer file is told apart.
+const MARKER_READ: u64 = 64 + 1 + 1;
+
+/// Reads the marker `name` in `sessions`: `None` when nothing is there. Opened `O_NOFOLLOW|O_NONBLOCK`, so a symlink
+/// is never followed and a FIFO never blocks; anything but a regular file is refused, with the reason.
+fn read_marker(sessions: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::openat(sessions, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(match put::kind_at(sessions, name) {
+                Ok(put::Kind::Symlink) => "its marker is a symlink".into(),
+                _ => format!("its marker cannot be read: {e}"),
+            });
+        }
+    };
+    let st = rustix::fs::fstat(&fd).map_err(|e| format!("its marker cannot be read: {e}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err("its marker is not a regular file".into());
+    }
+    let mut v = Vec::new();
+    File::from(fd).take(MARKER_READ).read_to_end(&mut v).map_err(|e| format!("its marker cannot be read: {e}"))?;
+    Ok(Some(v))
+}
+
+/// Writes `bytes` as the marker `name` in `sessions`: a temp file put in place by rename, so a reader sees no marker
+/// or a whole one. With `replace` a marker already there is replaced; without, it is `AlreadyExists`. The temp file
+/// never outlives the call.
+fn write_marker(sessions: &OwnedFd, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let tmp = format!("{}marker-{}", put::TMP_PREFIX, crate::store::random_hex(4));
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut f = File::from(rustix::fs::openat(sessions, tmp.as_str(), flags, put::committed_mode())?);
+    let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+        if replace {
+            Ok(rustix::fs::renameat(sessions, tmp.as_str(), sessions, name)?)
+        } else {
+            Ok(put::rename_noreplace(sessions, &tmp, name)?)
+        }
+    });
+    if r.is_err() {
+        let _ = rustix::fs::unlinkat(sessions, tmp.as_str(), AtFlags::empty());
+    }
+    r
+}
+
+/// What one `mount` made, oldest first, so a call that fails after making it removes it again: directories, and a
+/// session folder's marker.
 #[derive(Default)]
-pub struct Made(Vec<(OwnedFd, String)>);
+pub struct Made(Vec<(OwnedFd, String, AtFlags)>);
 
 impl Made {
-    /// Removes what the call made, newest first, each only while it is empty: nothing the person put there goes.
+    /// Removes what the call made, newest first, each directory only while it is empty: nothing the person put there
+    /// goes.
     pub fn undo(self) {
-        for (dir, name) in self.0.into_iter().rev() {
-            let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::REMOVEDIR);
+        for (dir, name, flags) in self.0.into_iter().rev() {
+            let _ = rustix::fs::unlinkat(&dir, name.as_str(), flags);
         }
     }
 }
@@ -246,7 +313,7 @@ fn make_dir(dir: &OwnedFd, name: &str, made: &mut Made) -> io::Result<OwnedFd> {
         return Err(io::Error::other("the test hook failed this mkdir"));
     }
     rustix::fs::mkdirat(dir, name, DIR_MODE)?;
-    made.0.push((dir.try_clone()?, name.to_string()));
+    made.0.push((dir.try_clone()?, name.to_string(), AtFlags::REMOVEDIR));
     Ok(rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty())?)
 }
 
@@ -373,15 +440,24 @@ impl Mount {
                 r => r.map_err(|e| failed(SESSIONS, e))?,
             },
         };
+        let marker = format!("{name}{MARKER_SUFFIX}");
         let dir = if create {
-            match make_dir(&sessions, name, made) {
+            let dir = match make_dir(&sessions, name, made) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     return fail("Exists", format!("{u} already exists"));
                 }
                 r => r.map_err(|e| failed(u, e))?,
-            }
+            };
+            // H19: the folder was just made, so a marker already beside it is stale (its folder was deleted) and
+            // is replaced. A marker that cannot be written fails the create, which removes the folder.
+            write_marker(&sessions, &marker, &marker_bytes(&self.session), true)
+                .map_err(|e| failed(&format!("{SESSIONS}/{marker}"), e))?;
+            made.0.push((sessions.try_clone().map_err(io_fail)?, marker, AtFlags::empty()));
+            dir
         } else {
-            layout_dir(&sessions, name, u)?.ok_or_else(gone)?
+            let dir = layout_dir(&sessions, name, u)?.ok_or_else(gone)?;
+            self.own(&sessions, &marker, u)?;
+            dir
         };
         let mut attached = None;
         for sub in SESSION_SUBDIRS {
@@ -404,6 +480,30 @@ impl Mount {
             dir: dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?),
             attached: attached.expect("attached is one of the two"),
         })
+    }
+
+    /// H19: a remount goes on only when the folder's marker names this session. A folder with no marker (made before
+    /// H19) is adopted once, create-only; when another mount wrote a marker first, it is read again and decided the
+    /// same way. Anything else (another session's digest, any other content, a symlink, not a regular file) is
+    /// `MountRefused`, and nothing is written. A read-only mount never writes the marker: it mounts an unadopted folder
+    /// without adopting it.
+    fn own(&self, sessions: &OwnedFd, marker: &str, u: &str) -> Result<(), Fail> {
+        let want = marker_bytes(&self.session);
+        let refused = |why: &str| Fail("MountRefused", format!("{u} belongs to another session: {why}"));
+        for _ in 0..2 {
+            match read_marker(sessions, marker).map_err(|why| refused(&why))? {
+                Some(have) if have == want => return Ok(()),
+                Some(_) => return Err(refused("its marker names another session")),
+                // A read-only mount writes nothing: it goes on, and the folder stays unadopted for the next rw mount.
+                None if !self.writable => return Ok(()),
+                None => match write_marker(sessions, marker, &want, false) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return fail("Failed", format!("{SESSIONS}/{marker} could not be made: {e}")),
+                },
+            }
+        }
+        Err(refused("its marker was removed while this mount read it"))
     }
 
     /// The mount's facts as `mount` answers them.

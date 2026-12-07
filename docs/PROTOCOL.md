@@ -566,20 +566,38 @@ session's own folder, and every `stat` reports `inUploads` and `inAttached` for 
 included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
-`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`); any other string
-is `BadRequest`, with or without `create`. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
+`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`, not ending in
+`.session`, at most 247 bytes so its marker's name fits in 255); any other string is `BadRequest`, with or without
+`create`. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
 are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of
 those places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and
 `attached/` are held by device and inode from that mount on (H6), a remade one included.
 
 - **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then the session's folder with
-  `mkdirat`, then `attached/` and `agent/` in it. A session's folder that is already there, whatever it is, is `Exists`
+  `mkdirat`, then its owner marker (below), then `attached/` and `agent/` in it. A session's folder that is already there, whatever it is, is `Exists`
   and is not adopted: the worker picks the name's next suffix (`-2`, `-3`) and asks again. A call that fails part-way,
   or is refused after the folder was made (`Busy`, an overlap), removes the directories it made, each only while
-  empty. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
+  empty, and the marker it wrote. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
 - **Without `create`** the call mounts the session's existing folder again. A missing `window-ml-files/` or session's
   folder is `FolderGone`: the worker makes a new folder and tells the person the old one is gone. A missing `attached/`
-  or `agent/` is remade, empty (on a `"ro"` mount, `EROFS` instead).
+  or `agent/` is remade, empty (on a `"ro"` mount, `EROFS` instead), after the marker check below.
+- **The owner marker** (window-ml's FILE_ATTACHMENTS.md, H19). A folder's name carries only six characters of the
+  session id, so two sessions can reach one folder by name. The file `window-ml-files/<name>.session`, beside the
+  folder and never in it, holds the SHA-256 of the `session` argument in lowercase hex and a newline: never the id
+  itself. `/files`, the listing and the sync walk the folder, so none of them sees it.
+  - A `create` writes it after making the folder, by a temp file and a rename, replacing a marker already there: the
+    folder was just made, so that marker is stale. A marker that cannot be written fails the create (`Failed`) and
+    removes the folder.
+  - A remount opens it with `O_NOFOLLOW | O_NONBLOCK` from the held `window-ml-files/`, reads at most 66 bytes, and
+    goes on only when they are exactly this session's line. Another session's digest, the id in the clear, any other
+    content, a symlink (to the right content included) or anything but a regular file is `MountRefused`, "…
+    belongs to another session", and nothing is written.
+  - A folder with no marker (made before H19) is adopted once by its first `"rw"` mount: the marker is written
+    create-only (a temp file renamed with no-replace), and a mount that loses that race reads the winner's marker and
+    decides as above. A `"ro"` mount writes nothing and adopts nothing: it mounts the folder and leaves it unadopted.
+  - Stated limits: the marker is no boundary against a program, since anything under `ml.sh` with the project mounted
+    `"rw"` can write in `window-ml-files/`, the marker included. After adoption the first session to mount keeps the
+    folder; an unadopted folder is open to a read-only mount by any session.
 - **The exclude line.** Only a `create` that succeeds, and only when the line is absent, appends to the `info/exclude`
   git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
   work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
@@ -1043,7 +1061,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
-| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs |
+| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs; a remount whose folder's owner marker is not this session's (H19) |
 | `UnknownMount` | a mount call naming a mount this session does not hold (another session's included), a `commit` whose mount is gone, or a `spawn` whose `files` names one |
 | `MountReplaced` | a mount call whose mount path no longer names the folder held (H3) |
 | `ChangedSinceJudged` | `fetch`/`store`/`commit`/`remove`/`rename`: the file is not what the `basis` judged (absent, different, or no basis where one is needed); a `store`'s target appeared or changed before its commit |

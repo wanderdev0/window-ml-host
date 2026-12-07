@@ -536,7 +536,8 @@ list    args:  { "session": "…", "mount": "m4", "path": "src", "offset": 0, "l
 fetch   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "basis": { … },
                  "offset": 0, "length": 524288, "cap": 67108864 }                  // offset, length, cap optional
         value: { "mount": "m4", "path": "src/a.rs", "offset": 0, "size": 912, "eof": true, "data": { "$bytes": "<base64>" } }
-store   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "size": 948, "basis": { … }, "cap": 67108864 }
+store   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "size": 948, "basis": { … }, "cap": 67108864,
+                 "attach": false }                                   // optional; see "The attach store"
         value: { "id": "s5", "mount": "m4", "path": "src/a.rs", "size": 948, "expiresInMs": 1800000 }
 write   args:  { "id": "s5", "offset": 0, "bytes": { "$bytes": "<base64>" } }              // as for a put
 commit  args:  { "id": "s5",
@@ -709,6 +710,27 @@ still be a regular file with one link and the same basis, else `ChangedSinceJudg
 Without one: the rename refuses to replace (as a put's `replace: false` does), and a file that appeared is
 `ChangedSinceJudged` where a put says `Exists`. **The stated residual:** the compare and the rename are two steps and
 no OS call does both, so a writer that lands between them is lost. The window is the two syscalls; nothing closes it.
+
+**The attach store** (window-ml's FILE_ATTACHMENTS.md, H6) is the one write into `attached/`. `store` takes `attach`,
+a boolean (anything else is `BadRequest`; absent, `null` and `false` are a plain store, for which every write into
+`attached/` stays `InAttached`). With `attach: true`:
+
+- The mount is `rw` (`EROFS`), and the target is exactly `<the session's folder>/attached/<handle>/<name>`, by name:
+  the mount's `uploads`, then `attached`, then two components. `<handle>` and `<name>` are each one component (no `/`,
+  not `.` or `..`, no NUL), have no control character (Unicode `Cc`: C0, DEL and C1) and are at most 255 bytes each.
+  Any other target, a mount without `uploads`, or a `basis` (an attach store only creates) is `BadRequest`, and
+  nothing is made.
+- `attached/` must still be the directory `mount` held, by device and inode (`MountReplaced`), and is reached by the
+  walk, so a link in its place is refused as any path through a link is. `<handle>/` is opened with `O_NOFOLLOW`
+  (a link there is refused the same way) and made when missing (`mkdirat`, 0777 less the umask; it stays if the store
+  goes no further).
+- `<name>` is create-only: anything there at `store` is `Exists`, never a replace. A file that appears between the
+  `store` and the `commit` is `ChangedSinceJudged`, as for any store without a basis.
+- `size` against `cap` is checked as for any store; `write`, `commit` and `discard` are unchanged. A `splice` on its
+  commit is `BadRequest`: there is no file it replaces.
+- The host cannot tell who set `attach`: the worker's one function is the guard. The host's part is that `attach` is
+  an argument of `store` alone. `spawn`, `put` and `write` refuse it as `BadRequest`, so no program under `ml.sh`
+  shapes such a write through them.
 
 **The splice** (window-ml
 [`SECRET_HANDLES.md`](https://github.com/wanderdev0/window-ml/blob/main/docs/spec/SECRET_HANDLES.md), "A redacted
@@ -1017,7 +1039,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `IsSymlink` | `put`/`commit`: the target is a symbolic link; a mount call: a symlink on the path or as the file operated on |
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
 | `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
-| `Exists` | `commit` without `replace`: a file is at the target now; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
+| `Exists` | `commit` without `replace`: a file is at the target now; an attach `store`: something is at `attached/<handle>/<name>`; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
@@ -1027,7 +1049,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `ChangedSinceJudged` | `fetch`/`store`/`commit`/`remove`/`rename`: the file is not what the `basis` judged (absent, different, or no basis where one is needed); a `store`'s target appeared or changed before its commit |
 | `EROFS` | `store`/`remove`/`rename` on a read-only mount; `mount` on `"ro"` with `create`, or a remount that would remake `attached/` or `agent/` |
 | `EFBIG` | `fetch` of a file, or `store` of a `size`, over `cap`; the error also carries `size` and `cap` (bytes) beside `code` and `message` |
-| `InAttached` | `store`/`rename` into or out of a directory the mount's `uploads` names `attached/` (`remove` is allowed there); a `spawn` whose path with `role: "write"` lies in one |
+| `InAttached` | `store` without `attach`, or `rename`, into or out of a directory the mount's `uploads` names `attached/` (`remove` is allowed there); a `spawn` whose path with `role: "write"` lies in one |
 | `HardLinked` | `store` replacing a file that has another name |
 | `EXDEV` | `rename` across filesystems; never made a copy and a delete |
 

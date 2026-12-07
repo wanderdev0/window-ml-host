@@ -1718,11 +1718,11 @@ fn an_attach_store_is_refused_through_a_symlinked_attached_or_handle_or_a_replac
     std::fs::create_dir_all(elsewhere.join("h")).unwrap();
     // A handle that is a link.
     std::os::unix::fs::symlink(&elsewhere, folder.join("attached/lnk")).unwrap();
-    assert!(attach(&mut e, &m, "window-ml-files/s1/attached/lnk/n", b"x").is_err());
+    assert_eq!(attach(&mut e, &m, "window-ml-files/s1/attached/lnk/n", b"x").unwrap_err(), "IsSymlink");
     // attached/ itself a link.
     std::fs::rename(folder.join("attached"), e.proj.join("held")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, folder.join("attached")).unwrap();
-    assert!(attach(&mut e, &m, "window-ml-files/s1/attached/h/n", b"x").is_err());
+    assert_eq!(attach(&mut e, &m, "window-ml-files/s1/attached/h/n", b"x").unwrap_err(), "IsSymlink");
     // attached/ a new directory under the name.
     std::fs::remove_file(folder.join("attached")).unwrap();
     std::fs::create_dir(folder.join("attached")).unwrap();
@@ -1730,6 +1730,45 @@ fn an_attach_store_is_refused_through_a_symlinked_attached_or_handle_or_a_replac
     assert_eq!(names_in(&elsewhere), ["h"], "nothing written through a link");
     assert_eq!(names_in(&elsewhere.join("h")), Vec::<String>::new());
     assert_eq!(names_in(&folder.join("attached")), Vec::<String>::new());
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_over_its_cap_is_too_big_and_makes_no_handle() {
+    let (mut e, m) = uploads_env();
+    let r =
+        attach_put(&mut e, &m, "window-ml-files/s1/attached/h1/a.bin", &[7; 10], json!({ "attach": true, "cap": 4 }));
+    assert_eq!(r.unwrap_err(), "EFBIG");
+    assert_eq!(names_in(&e.proj.join("window-ml-files/s1/attached")), ["in.txt"], "no h1");
+    e.h.close();
+}
+
+#[test]
+fn an_attach_store_onto_a_link_or_a_folder_at_the_name_is_exists() {
+    let (mut e, m) = uploads_env();
+    let att = e.proj.join("window-ml-files/s1/attached");
+    let outside = e.proj.join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    std::fs::create_dir(att.join("h1")).unwrap();
+    std::os::unix::fs::symlink(&outside, att.join("h1/n")).unwrap();
+    assert_eq!(attach(&mut e, &m, "window-ml-files/s1/attached/h1/n", b"x").unwrap_err(), "Exists");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(std::fs::symlink_metadata(att.join("h1/n")).unwrap().file_type().is_symlink());
+    std::fs::create_dir_all(att.join("h2/n")).unwrap();
+    assert_eq!(attach(&mut e, &m, "window-ml-files/s1/attached/h2/n", b"x").unwrap_err(), "Exists");
+    assert_eq!(names_in(&att.join("h2/n")), Vec::<String>::new());
+    e.h.close();
+}
+
+#[test]
+fn a_new_handle_folder_has_the_mode_a_folder_made_in_this_process_gets() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut e, m) = uploads_env();
+    let att = e.proj.join("window-ml-files/s1/attached");
+    attach(&mut e, &m, "window-ml-files/s1/attached/h1/n", b"x").unwrap();
+    std::fs::create_dir(e.proj.join("beside")).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&att.join("h1")), mode(&e.proj.join("beside")));
     e.h.close();
 }
 

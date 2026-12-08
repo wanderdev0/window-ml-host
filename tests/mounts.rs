@@ -2101,6 +2101,44 @@ fn a_crash_part_way_through_a_create_leaves_nothing_a_session_mounts() {
 }
 
 #[test]
+fn a_name_with_a_character_a_volume_drops_or_rewrites_is_refused_before_the_filesystem() {
+    // Case-insensitive HFS+ drops U+200C and its kin, and macOS exFAT stores U+F029 as `.`: each of these names lands on
+    // a marker or a temporary name there. Refused before the filesystem, so the rows hold on any volume.
+    let mut e = Env::new();
+    let sessions = e.proj.join("window-ml-files");
+    let tmp = sessions.join(".wmlhost-put-dir-0a1b2c3d");
+    std::fs::create_dir_all(tmp.join("attached")).unwrap();
+    std::fs::create_dir_all(tmp.join("agent")).unwrap();
+    let before = snapshot(&e.proj);
+    for (n, create) in [
+        ("y.\u{200C}session", true),
+        ("y\u{FEFF}.session", true),
+        ("y\u{F029}session", true),
+        (".\u{200C}wmlhost-put-dir-0a1b2c3d", true),
+        (".\u{202A}wmlhost-put-dir-0a1b2c3d", false),
+    ] {
+        let u = format!("window-ml-files/{n}");
+        assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{n:?} create={create}");
+    }
+    // Alone, at each end of each range, in a name no other rule refuses.
+    for c in
+        ['\u{200C}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{206A}', '\u{206F}', '\u{FEFF}', '\u{F001}', '\u{F029}']
+    {
+        for create in [true, false] {
+            let u = format!("window-ml-files/y{c}z");
+            assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{c:?} create={create}");
+        }
+    }
+    assert_eq!(snapshot(&e.proj), before, "no entry made, nothing adopted");
+    // Just outside each range: a folder like any other.
+    for (i, n) in ["y\u{200B}", "y\u{2029}", "y\u{2069}", "y\u{F02A}"].into_iter().enumerate() {
+        let u = format!("window-ml-files/{n}");
+        mount_u(&mut e, &format!("s-edge-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n:?}: {r}"));
+    }
+    e.h.close();
+}
+
+#[test]
 fn a_temporary_name_is_never_a_session_folder_on_a_create_or_a_remount() {
     // A create's in-flight temporary folder, or a crash's leftover, can never be mounted by name: the prefix is compared
     // as a case-insensitive volume compares it (on APFS each of these spellings reaches the same folder).

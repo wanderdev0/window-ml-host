@@ -573,10 +573,15 @@ folding ASCII case, `ſ` (U+017F) to `s`, `ß` and `ẞ` to `ss`, and the Latin 
 letters: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and `.WMLHOST-PUT-…` or
 `.wmlhoﬆ-put-…` is a temporary name. A sweep of every code point there found no other character that folds onto these
 letters and none it ignores. The prefix keeps a create's temporary folder (below), in flight or left by a crash, from
-being mounted, or adopted, by name. `window-ml-files/`, the session's folder, and its `attached/` and `agent/` are each
-opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of those
-places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and `attached/` are
-held by device and inode from that mount on (H6), a remade one included.
+being mounted, or adopted, by name. A name holding a character some volume drops or rewrites is `BadRequest` too, before
+the filesystem: the ones case-insensitive HFS+ ignores (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF)
+and the private-use range macOS maps to characters FAT and exFAT cannot store (U+F001 to U+F029; U+F029 is stored as
+`.`). Stated limit: the fold and this list are measured on APFS, HFS+, exFAT and FAT32 only; multi-character sequences
+and other filesystems (SMB and NFS shares, ext4 with casefolding, NTFS) are not swept. `window-ml-files/`, the session's
+folder, and its `attached/` and `agent/` are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one
+included), a file or anything else in any of those places is `MountRefused`, and nothing is made through it. The
+sessions folder, the session's folder and `attached/` are held by device and inode from that mount on (H6), a remade one
+included.
 
 - **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then, holding an exclusive
   `flock` on it, the session's folder under a temporary name (`.wmlhost-put-dir-<hex>`) with `attached/` and `agent/`

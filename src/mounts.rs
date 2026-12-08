@@ -207,6 +207,10 @@ pub fn session_folder(u: &str) -> Result<&str, Fail> {
         return shape();
     }
     match rel_parts(u, false)?.as_slice() {
+        [SESSIONS, name] if name.chars().any(rewritten_by_a_volume) => fail(
+            "BadRequest",
+            format!("uploads {u:?}: a session's folder name has a character a volume drops or rewrites"),
+        ),
         [SESSIONS, name] if folded(name).ends_with(MARKER_SUFFIX) => {
             fail("BadRequest", format!("uploads {u:?}: a session's folder name never ends in {MARKER_SUFFIX:?}"))
         }
@@ -250,6 +254,14 @@ fn folded(name: &str) -> String {
         }
     }
     folded
+}
+
+/// A code point some volume drops from a name or stores as another, so a name holding one can reach a marker or a
+/// temporary name that [`folded`] does not see: the ones case-insensitive HFS+ ignores (U+200C to U+200F, U+202A to
+/// U+202E, U+206A to U+206F, U+FEFF), and the private-use range macOS maps to characters FAT and exFAT cannot store
+/// (U+F001 to U+F029, U+F029 stored as `.`). Refused anywhere in a session folder's name, before the filesystem.
+fn rewritten_by_a_volume(c: char) -> bool {
+    matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{F001}'..='\u{F029}')
 }
 
 /// The longest session folder name: its marker's name must fit in a 255-byte name.

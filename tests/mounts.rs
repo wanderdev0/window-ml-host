@@ -2130,10 +2130,30 @@ fn a_name_with_a_character_a_volume_drops_or_rewrites_is_refused_before_the_file
         }
     }
     assert_eq!(snapshot(&e.proj), before, "no entry made, nothing adopted");
-    // Just outside each range: a folder like any other.
-    for (i, n) in ["y\u{200B}", "y\u{2029}", "y\u{2069}", "y\u{F02A}"].into_iter().enumerate() {
+    // Just outside each range, on both sides: not refused by the name rule. A volume may still refuse it (APFS stores no
+    // unassigned code point, so U+FEFE and U+FF00 fail there with EILSEQ), but never as `BadRequest`.
+    let outside = [
+        "y\u{200B}",
+        "y\u{2010}",
+        "y\u{2029}",
+        "y\u{202F}",
+        "y\u{2069}",
+        "y\u{2070}",
+        "y\u{FEFE}",
+        "y\u{FF00}",
+        "y\u{F000}",
+        "y\u{F02A}",
+    ];
+    for (i, n) in outside.into_iter().enumerate() {
         let u = format!("window-ml-files/{n}");
-        mount_u(&mut e, &format!("s-edge-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n:?}: {r}"));
+        match mount_u(&mut e, &format!("s-edge-{i}"), "rw", &u, true) {
+            Ok(_) => {}
+            // Unassigned: a volume may refuse to store it, but the name rule never does.
+            Err(r) if n.ends_with(['\u{FEFE}', '\u{FF00}']) => {
+                assert_ne!(r["code"], "BadRequest", "{n:?} is outside every range: {r}")
+            }
+            Err(r) => panic!("{n:?}: {r}"),
+        }
     }
     e.h.close();
 }

@@ -1891,9 +1891,7 @@ fn a_read_only_mount_of_a_folder_with_no_marker_writes_none_and_leaves_it_to_the
 #[test]
 fn two_hosts_adopting_one_folder_at_once_leave_one_marker_and_refuse_the_other() {
     let mut a = Env::new();
-    let (_home, home_p) = tmp_home();
-    let mut b = Host::start(&home_p);
-    b.ok("configure", json!({ "roots": [a.root], "sandbox": false }));
+    let (_home, mut b) = second_host(&a);
     let proj = a.proj.clone();
     for i in 0..20 {
         let u = format!("window-ml-files/race-{i}");
@@ -1930,6 +1928,172 @@ fn two_hosts_adopting_one_folder_at_once_leave_one_marker_and_refuse_the_other()
     }
     b.close();
     a.h.close();
+}
+
+/// A second host process over the same root as `a`, with its own home.
+fn second_host(a: &Env) -> (tempfile::TempDir, Host) {
+    let (home, home_p) = tmp_home();
+    let mut b = Host::start(&home_p);
+    b.ok("configure", json!({ "roots": [a.root], "sandbox": false }));
+    (home, b)
+}
+
+#[test]
+fn a_remount_from_a_stale_markers_session_never_mounts_the_folder_a_create_is_making() {
+    // The stale marker names sb; while host A creates the folder as sa, host B remounts it as sb in a loop. B must
+    // never mount A's folder: it finds no folder, or A's marker.
+    let mut a = Env::new();
+    let (_home, mut b) = second_host(&a);
+    let proj = a.proj.clone();
+    std::fs::create_dir_all(proj.join("window-ml-files")).unwrap();
+    for i in 0..100 {
+        let u = format!("window-ml-files/st-{i}");
+        std::fs::write(proj.join(format!("{u}.session")), digest_line("sb")).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let go = std::sync::Barrier::new(2);
+        let args =
+            |s: &str, create: bool| json!({ "session": s, "path": proj, "mode": "rw", "uploads": u, "create": create });
+        let (ra, codes) = std::thread::scope(|t| {
+            let ta = t.spawn(|| {
+                go.wait();
+                let r = a.h.raw("mount", args("sa", true));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                r
+            });
+            let tb = t.spawn(|| {
+                go.wait();
+                let mut codes = Vec::new();
+                loop {
+                    let finished = done.load(std::sync::atomic::Ordering::SeqCst);
+                    match b.raw("mount", args("sb", false)) {
+                        Ok(m) => panic!("round {i}: sb mounted the folder sa is creating: {m}"),
+                        Err(r) => codes.push(r["code"].as_str().unwrap().to_string()),
+                    }
+                    if finished {
+                        return codes;
+                    }
+                }
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        let m = ra.unwrap_or_else(|r| panic!("round {i}: the create failed: {r}"));
+        assert!(codes.iter().all(|c| c == "FolderGone" || c == "MountRefused"), "round {i}: {codes:?}");
+        assert_eq!(codes.last().unwrap(), "MountRefused", "round {i}: after the create, the marker is sa's");
+        assert_eq!(std::fs::read(proj.join(format!("{u}.session"))).unwrap(), digest_line("sa"), "round {i}");
+        a.h.ok("unmount", json!({ "session": "sa", "mount": m["id"] }));
+    }
+    assert_eq!(leftovers(&proj.join("window-ml-files")), Vec::<String>::new());
+    b.close();
+    a.h.close();
+}
+
+#[test]
+fn two_hosts_creating_one_name_at_once_leave_one_folder_with_the_winners_marker() {
+    let mut a = Env::new();
+    let (_home, mut b) = second_host(&a);
+    let proj = a.proj.clone();
+    for i in 0..30 {
+        let u = format!("window-ml-files/cc-{i}");
+        let go = std::sync::Barrier::new(2);
+        let args = |s: &str| json!({ "session": s, "path": proj, "mode": "rw", "uploads": u, "create": true });
+        let (ra, rb) = std::thread::scope(|t| {
+            let ta = t.spawn(|| {
+                go.wait();
+                a.h.raw("mount", args("sa"))
+            });
+            let tb = t.spawn(|| {
+                go.wait();
+                b.raw("mount", args("sb"))
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        let marker = std::fs::read(proj.join(format!("{u}.session")));
+        match (ra, rb) {
+            (Ok(m), Err(r)) => {
+                assert_eq!(r["code"], "Exists", "round {i}");
+                assert_eq!(marker.unwrap(), digest_line("sa"), "round {i}");
+                a.h.ok("unmount", json!({ "session": "sa", "mount": m["id"] }));
+            }
+            (Err(r), Ok(m)) => {
+                assert_eq!(r["code"], "Exists", "round {i}");
+                assert_eq!(marker.unwrap(), digest_line("sb"), "round {i}");
+                b.ok("unmount", json!({ "session": "sb", "mount": m["id"] }));
+            }
+            (ra, rb) => panic!("round {i}: exactly one creates, got {ra:?} and {rb:?}"),
+        }
+        assert_eq!(leftovers(&proj.join("window-ml-files")), Vec::<String>::new(), "round {i}");
+    }
+    b.close();
+    a.h.close();
+}
+
+#[test]
+fn two_hosts_adopting_one_folder_for_the_same_session_both_mount() {
+    // The loser of the adoption race reads the winner's marker again, finds its own session, and mounts.
+    let mut a = Env::new();
+    let (_home, mut b) = second_host(&a);
+    let proj = a.proj.clone();
+    for i in 0..30 {
+        let u = format!("window-ml-files/same-{i}");
+        std::fs::create_dir_all(proj.join(&u).join("attached")).unwrap();
+        std::fs::create_dir_all(proj.join(&u).join("agent")).unwrap();
+        let go = std::sync::Barrier::new(2);
+        let args = json!({ "session": "s1", "path": proj, "mode": "rw", "uploads": u });
+        let (ra, rb) = std::thread::scope(|t| {
+            let ta = t.spawn(|| {
+                go.wait();
+                a.h.raw("mount", args.clone())
+            });
+            let tb = t.spawn(|| {
+                go.wait();
+                b.raw("mount", args.clone())
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        let (ma, mb) = match (ra, rb) {
+            (Ok(ma), Ok(mb)) => (ma, mb),
+            (ra, rb) => panic!("round {i}: both mount, got {ra:?} and {rb:?}"),
+        };
+        assert_eq!(std::fs::read(proj.join(format!("{u}.session"))).unwrap(), digest_line("s1"), "round {i}");
+        a.h.ok("unmount", json!({ "session": "s1", "mount": ma["id"] }));
+        b.ok("unmount", json!({ "session": "s1", "mount": mb["id"] }));
+    }
+    b.close();
+    a.h.close();
+}
+
+#[test]
+fn a_create_of_a_name_already_there_is_exists_and_leaves_its_marker_as_it_was() {
+    let mut e = Env::new();
+    let m = mount_u(&mut e, "s1", "rw", F, true).unwrap();
+    e.h.ok("unmount", json!({ "session": "s1", "mount": m["id"] }));
+    let before = snapshot(&e.proj);
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", F, true)), "Exists");
+    assert_eq!(snapshot(&e.proj), before, "the owner's marker and folder are untouched");
+    mount_u(&mut e, "s1", "rw", F, false).unwrap();
+    e.h.close();
+}
+
+#[test]
+fn a_crash_part_way_through_a_create_leaves_nothing_a_session_mounts() {
+    let mut e = Env::new();
+    let sessions = e.proj.join("window-ml-files");
+    // A temporary folder a crashed create left, whole, and a marker whose folder never took its name.
+    let tmp = sessions.join(".wmlhost-put-dir-0a1b2c3d");
+    std::fs::create_dir_all(tmp.join("attached")).unwrap();
+    std::fs::create_dir_all(tmp.join("agent")).unwrap();
+    std::fs::write(tmp.join("agent/x.txt"), b"kept").unwrap();
+    std::fs::write(e.proj.join(format!("{F}.session")), digest_line("s-crashed")).unwrap();
+    let left = snapshot(&tmp);
+    // The crashed create's session finds no folder; another session's create replaces the marker.
+    assert_eq!(refused_code(mount_u(&mut e, "s-crashed", "rw", F, false)), "FolderGone");
+    let m = mount_u(&mut e, "s1", "rw", F, true).unwrap();
+    assert_eq!(std::fs::read(e.proj.join(format!("{F}.session"))).unwrap(), digest_line("s1"));
+    e.h.ok("unmount", json!({ "session": "s1", "mount": m["id"] }));
+    assert_eq!(refused_code(mount_u(&mut e, "s-crashed", "rw", F, false)), "MountRefused");
+    mount_u(&mut e, "s1", "rw", F, false).unwrap();
+    assert_eq!(snapshot(&tmp), left, "the temporary folder is left as it was");
+    e.h.close();
 }
 
 #[test]
@@ -1975,7 +2139,23 @@ fn a_marker_that_is_a_link_a_folder_or_a_fifo_is_refused_without_following_or_bl
             _ => assert!(Command::new("mkfifo").arg(&marker).status().unwrap().success()),
         }
         let before = snapshot(&e.proj);
-        let err = mount_u(&mut e, "s1", "rw", F, false).unwrap_err();
+        // A bounded wait: a read that blocks on the FIFO is released after 10 s and reported, never hung on.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (r, blocked) = std::thread::scope(|t| {
+            let h = t.spawn(|| {
+                let r = mount_u(&mut e, "s1", "rw", F, false);
+                let _ = tx.send(());
+                r
+            });
+            let blocked = rx.recv_timeout(std::time::Duration::from_secs(10)).is_err();
+            if blocked {
+                use rustix::fs::{Mode, OFlags};
+                let _ = rustix::fs::open(&marker, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+            }
+            (h.join().unwrap(), blocked)
+        });
+        assert!(!blocked, "{shape}: reading the marker blocked");
+        let err = r.unwrap_err();
         assert_eq!(err["code"], "MountRefused", "{shape}");
         let why = if shape.ends_with("link") || shape == "dangling" { "is a symlink" } else { "is not a regular file" };
         assert!(err["message"].as_str().unwrap().ends_with(why), "{shape}: {err}");
@@ -2013,17 +2193,75 @@ fn a_folder_name_that_ends_in_dot_session_or_leaves_no_room_for_its_marker_is_a_
     let mut e = Env::new();
     let at = "n".repeat(247);
     let over = "n".repeat(248);
-    for (u, create) in [
-        ("window-ml-files/x.session".to_string(), true),
-        ("window-ml-files/x.session".to_string(), false),
-        (format!("window-ml-files/{over}"), true),
-        (format!("window-ml-files/{over}"), false),
-    ] {
+    // The suffix as a case-insensitive volume compares it: on APFS each of these is the marker of `x`.
+    let suffixes =
+        ["x.session", "x.SESSION", "x.Session", "x.\u{17F}ession", "x.se\u{DF}ion", "x.se\u{1E9E}ion", "x.SeSsIoN"];
+    let names = suffixes.iter().map(|n| n.to_string()).chain([over]);
+    for (u, create) in
+        names.flat_map(|n| [(format!("window-ml-files/{n}"), true), (format!("window-ml-files/{n}"), false)])
+    {
         assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{u} create={create}");
     }
     assert!(!e.proj.join("window-ml-files").exists(), "nothing was made");
     // At the bound: the folder and its 255-byte marker.
     mount_u(&mut e, "s1", "rw", &format!("window-ml-files/{at}"), true).unwrap();
     assert!(e.proj.join(format!("window-ml-files/{at}.session")).is_file());
+    // A name that only looks like the suffix is a folder like any other.
+    for (i, n) in ["x.sessions", "x.sessio", "x.se\u{DF}\u{DF}ion", "xsession"].into_iter().enumerate() {
+        let u = format!("window-ml-files/{n}");
+        mount_u(&mut e, &format!("s-like-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n}: {r}"));
+    }
+    e.h.close();
+}
+
+#[test]
+fn a_folder_named_like_another_folders_marker_cannot_lock_its_owner_out() {
+    // y was made before H19 (no marker). Another session's create of y.Session, which on APFS is y's marker, is
+    // refused, so y still mounts for its own session and is adopted by it.
+    let mut e = Env::new();
+    let y = "window-ml-files/y";
+    std::fs::create_dir_all(e.proj.join(y).join("attached")).unwrap();
+    std::fs::create_dir_all(e.proj.join(y).join("agent")).unwrap();
+    let before = snapshot(&e.proj);
+    for n in ["y.Session", "y.SESSION", "y.\u{17F}ession", "y.se\u{DF}ion"] {
+        let u = format!("window-ml-files/{n}");
+        assert_eq!(refused_code(mount_u(&mut e, "s3", "rw", &u, true)), "BadRequest", "{n}");
+    }
+    assert_eq!(snapshot(&e.proj), before, "nothing was made");
+    mount_u(&mut e, "s1", "rw", y, false).unwrap();
+    assert_eq!(std::fs::read(e.proj.join(format!("{y}.session"))).unwrap(), digest_line("s1"));
+    e.h.close();
+}
+
+#[test]
+fn every_name_this_volume_reads_as_a_markers_name_is_refused_as_a_folder_name() {
+    // Asks the filesystem the tests run on, not a list: every name made by putting one BMP character in place of one
+    // or two letters of ".session" that reaches the marker's file here must be refused as a folder name. On a
+    // case-sensitive volume nothing but the marker's own name reaches it, and the row checks only that.
+    let mut e = Env::new();
+    let probe = e.proj.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::write(probe.join("x.session"), b"").unwrap();
+    let ino = std::fs::symlink_metadata(probe.join("x.session")).unwrap().ino();
+    let word: Vec<char> = ".session".chars().collect();
+    let mut found = Vec::new();
+    for width in 1..=2 {
+        for at in 0..=word.len() - width {
+            for c in (1..=0xFFFFu32).filter_map(char::from_u32).filter(|c| *c != '/') {
+                let mut v = word.clone();
+                v.splice(at..at + width, [c]);
+                let name: String = std::iter::once('x').chain(v).collect();
+                if name != "x.session" && std::fs::symlink_metadata(probe.join(&name)).is_ok_and(|m| m.ino() == ino) {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    let case_insensitive = probe.join("X.SESSION").exists();
+    assert_eq!(case_insensitive, !found.is_empty(), "the sweep sees what the volume folds: {found:?}");
+    for name in &found {
+        let u = format!("window-ml-files/{name}");
+        assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, true)), "BadRequest", "{name:?} reaches the marker");
+    }
     e.h.close();
 }

@@ -567,14 +567,18 @@ included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
 `window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`, not ending in
-`.session`, at most 247 bytes so its marker's name fits in 255); any other string is `BadRequest`, with or without
-`create`. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
+`.session` as a case-insensitive volume compares names, at most 247 bytes so its marker's name fits in 255); any other
+string is `BadRequest`, with or without `create`. The suffix is compared after folding ASCII case, `ſ` (U+017F) to `s`,
+and `ß` and `ẞ` to `ss`: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and a sweep of
+every code point there found no other character that folds onto these letters and none it ignores. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
 are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of
 those places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and
 `attached/` are held by device and inode from that mount on (H6), a remade one included.
 
-- **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then the session's folder with
-  `mkdirat`, then its owner marker (below), then `attached/` and `agent/` in it. A session's folder that is already there, whatever it is, is `Exists`
+- **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then, holding an exclusive
+  `flock` on it, the session's folder under a temporary name (`.wmlhost-put-dir-<hex>`) with `attached/` and `agent/`
+  in it, then its owner marker (below), then renames the folder into place without replacing. A session's folder that
+  is already there, whatever it is, is `Exists`
   and is not adopted: the worker picks the name's next suffix (`-2`, `-3`) and asks again. A call that fails part-way,
   or is refused after the folder was made (`Busy`, an overlap), removes the directories it made, each only while
   empty, and the marker it wrote. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
@@ -585,9 +589,14 @@ those places is `MountRefused`, and nothing is made through it. The sessions fol
   session id, so two sessions can reach one folder by name. The file `window-ml-files/<name>.session`, beside the
   folder and never in it, holds the SHA-256 of the `session` argument in lowercase hex and a newline: never the id
   itself. `/files`, the listing and the sync walk the folder, so none of them sees it.
-  - A `create` writes it after making the folder, by a temp file and a rename, replacing a marker already there: the
-    folder was just made, so that marker is stale. A marker that cannot be written fails the create (`Failed`) and
-    removes the folder.
+  - A `create` writes it before its folder takes the name, by a temp file and a rename, replacing a marker already
+    there: no folder had the name, so that marker is stale. So a folder never stands beside a marker that is not its
+    own, and a remount from the stale marker's session finds no folder (`FolderGone`). A marker that cannot be written
+    fails the create (`Failed`) and removes the temporary folder. The `flock` keeps two creates of one name from
+    interleaving their markers; a filesystem with no `flock` creates unlocked, and there the loser of such a race can
+    leave the winner's folder with no marker, adopted by its next `"rw"` mount.
+  - A crash part-way leaves a temporary folder, which no name the worker gives reaches, or a marker with no folder,
+    which is the stale case above: the next create of that name replaces it, and a remount finds no folder.
   - A remount opens it with `O_NOFOLLOW | O_NONBLOCK` from the held `window-ml-files/`, reads at most 66 bytes, and
     goes on only when they are exactly this session's line. Another session's digest, the id in the clear, any other
     content, a symlink (to the right content included) or anything but a regular file is `MountRefused`, "…

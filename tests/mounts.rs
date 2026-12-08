@@ -2092,7 +2092,45 @@ fn a_crash_part_way_through_a_create_leaves_nothing_a_session_mounts() {
     e.h.ok("unmount", json!({ "session": "s1", "mount": m["id"] }));
     assert_eq!(refused_code(mount_u(&mut e, "s-crashed", "rw", F, false)), "MountRefused");
     mount_u(&mut e, "s1", "rw", F, false).unwrap();
+    // The leftover is not a session's folder by its own name either: a rw remount of it is refused, nothing adopted.
+    let leftover = "window-ml-files/.wmlhost-put-dir-0a1b2c3d";
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", leftover, false)), "BadRequest");
     assert_eq!(snapshot(&tmp), left, "the temporary folder is left as it was");
+    assert!(!sessions.join(".wmlhost-put-dir-0a1b2c3d.session").exists(), "no marker beside the leftover");
+    e.h.close();
+}
+
+#[test]
+fn a_temporary_name_is_never_a_session_folder_on_a_create_or_a_remount() {
+    // A create's in-flight temporary folder, or a crash's leftover, can never be mounted by name: the prefix is compared
+    // as a case-insensitive volume compares it (on APFS each of these spellings reaches the same folder).
+    let mut e = Env::new();
+    let sessions = e.proj.join("window-ml-files");
+    let tmp = sessions.join(".wmlhost-put-dir-0a1b2c3d");
+    std::fs::create_dir_all(tmp.join("attached")).unwrap();
+    std::fs::create_dir_all(tmp.join("agent")).unwrap();
+    let before = snapshot(&e.proj);
+    for n in [
+        ".wmlhost-put-dir-0a1b2c3d",
+        ".WMLHOST-PUT-DIR-0a1b2c3d",
+        ".wmlho\u{17F}t-put-dir-0a1b2c3d",
+        ".wmlho\u{FB05}-put-dir-0a1b2c3d",
+        ".wmlho\u{FB06}-put-dir-0a1b2c3d",
+        ".wmlhost-put-x",
+        ".wmlhost-put-marker-00ff",
+        ".Wmlhost-Put-ffff0000",
+    ] {
+        for create in [true, false] {
+            let u = format!("window-ml-files/{n}");
+            assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{n} create={create}");
+        }
+    }
+    assert_eq!(snapshot(&e.proj), before, "nothing made, nothing adopted");
+    // Only the prefix: a name that merely contains it, or stops short of it, is a folder like any other.
+    for (i, n) in ["x.wmlhost-put-dir", ".wmlhost-pu", "wmlhost-put-x"].into_iter().enumerate() {
+        let u = format!("window-ml-files/{n}");
+        mount_u(&mut e, &format!("s-ok-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n}: {r}"));
+    }
     e.h.close();
 }
 
@@ -2233,35 +2271,49 @@ fn a_folder_named_like_another_folders_marker_cannot_lock_its_owner_out() {
     e.h.close();
 }
 
-#[test]
-fn every_name_this_volume_reads_as_a_markers_name_is_refused_as_a_folder_name() {
-    // Asks the filesystem the tests run on, not a list: every name made by putting one BMP character in place of one
-    // or two letters of ".session" that reaches the marker's file here must be refused as a folder name. On a
-    // case-sensitive volume nothing but the marker's own name reaches it, and the row checks only that.
-    let mut e = Env::new();
-    let probe = e.proj.join("probe");
-    std::fs::create_dir(&probe).unwrap();
-    std::fs::write(probe.join("x.session"), b"").unwrap();
-    let ino = std::fs::symlink_metadata(probe.join("x.session")).unwrap().ino();
-    let word: Vec<char> = ".session".chars().collect();
+/// Every name made by putting one BMP character in place of one or two characters of `word` (beside `before` and
+/// `after`) that reaches the file `before + word + after` in `probe`, on the volume the tests run on.
+fn names_this_volume_folds_onto(probe: &Path, before: &str, word: &str, after: &str) -> Vec<String> {
+    let exact = format!("{before}{word}{after}");
+    std::fs::write(probe.join(&exact), b"").unwrap();
+    let ino = std::fs::symlink_metadata(probe.join(&exact)).unwrap().ino();
+    let word: Vec<char> = word.chars().collect();
     let mut found = Vec::new();
     for width in 1..=2 {
         for at in 0..=word.len() - width {
             for c in (1..=0xFFFFu32).filter_map(char::from_u32).filter(|c| *c != '/') {
                 let mut v = word.clone();
                 v.splice(at..at + width, [c]);
-                let name: String = std::iter::once('x').chain(v).collect();
-                if name != "x.session" && std::fs::symlink_metadata(probe.join(&name)).is_ok_and(|m| m.ino() == ino) {
+                let name = format!("{before}{}{after}", v.into_iter().collect::<String>());
+                if name != exact && std::fs::symlink_metadata(probe.join(&name)).is_ok_and(|m| m.ino() == ino) {
                     found.push(name);
                 }
             }
         }
     }
-    let case_insensitive = probe.join("X.SESSION").exists();
-    assert_eq!(case_insensitive, !found.is_empty(), "the sweep sees what the volume folds: {found:?}");
-    for name in &found {
-        let u = format!("window-ml-files/{name}");
-        assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, true)), "BadRequest", "{name:?} reaches the marker");
+    found
+}
+
+#[test]
+fn every_name_this_volume_reads_as_a_markers_or_a_temporary_name_is_refused_as_a_folder_name() {
+    // Asks the filesystem the tests run on, not a list: every spelling of ".session" (as a folder's suffix) or of
+    // ".wmlhost-put-" (as its prefix) that reaches the exact name's file here must be refused as a folder name. On a
+    // case-sensitive volume nothing but the exact name reaches it, and the row checks only that.
+    let mut e = Env::new();
+    let probe = e.proj.join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    let case_insensitive = {
+        std::fs::write(probe.join("case"), b"").unwrap();
+        probe.join("CASE").exists()
+    };
+    for (before, word, after) in [("x", ".session", ""), ("", ".wmlhost-put-", "x")] {
+        let found = names_this_volume_folds_onto(&probe, before, word, after);
+        assert_eq!(case_insensitive, !found.is_empty(), "the sweep sees what the volume folds: {found:?}");
+        for name in &found {
+            let u = format!("window-ml-files/{name}");
+            let code = refused_code(mount_u(&mut e, "s1", "rw", &u, true));
+            assert_eq!(code, "BadRequest", "{name:?} reaches {before}{word}{after}");
+        }
     }
     e.h.close();
 }

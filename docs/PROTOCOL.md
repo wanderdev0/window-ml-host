@@ -567,13 +567,16 @@ included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
 `window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`, not ending in
-`.session` as a case-insensitive volume compares names, at most 247 bytes so its marker's name fits in 255); any other
-string is `BadRequest`, with or without `create`. The suffix is compared after folding ASCII case, `ſ` (U+017F) to `s`,
-and `ß` and `ẞ` to `ss`: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and a sweep of
-every code point there found no other character that folds onto these letters and none it ignores. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
-are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of
-those places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and
-`attached/` are held by device and inode from that mount on (H6), a remade one included.
+`.session` and not starting with `.wmlhost-put-`, both as a case-insensitive volume compares names, at most 247 bytes so
+its marker's name fits in 255); any other string is `BadRequest`, with or without `create`. Both ends are compared after
+folding ASCII case, `ſ` (U+017F) to `s`, `ß` and `ẞ` to `ss`, and the Latin ligatures (U+FB00 to U+FB06) to their
+letters: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and `.WMLHOST-PUT-…` or
+`.wmlhoﬆ-put-…` is a temporary name. A sweep of every code point there found no other character that folds onto these
+letters and none it ignores. The prefix keeps a create's temporary folder (below), in flight or left by a crash, from
+being mounted, or adopted, by name. `window-ml-files/`, the session's folder, and its `attached/` and `agent/` are each
+opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of those
+places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and `attached/` are
+held by device and inode from that mount on (H6), a remade one included.
 
 - **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then, holding an exclusive
   `flock` on it, the session's folder under a temporary name (`.wmlhost-put-dir-<hex>`) with `attached/` and `agent/`
@@ -594,9 +597,12 @@ those places is `MountRefused`, and nothing is made through it. The sessions fol
     own, and a remount from the stale marker's session finds no folder (`FolderGone`). A marker that cannot be written
     fails the create (`Failed`) and removes the temporary folder. The `flock` keeps two creates of one name from
     interleaving their markers; a filesystem with no `flock` creates unlocked, and there the loser of such a race can
-    leave the winner's folder with no marker, adopted by its next `"rw"` mount.
-  - A crash part-way leaves a temporary folder, which no name the worker gives reaches, or a marker with no folder,
-    which is the stale case above: the next create of that name replaces it, and a remount finds no folder.
+    leave the winner's folder with no marker, adopted by its next `"rw"` mount. On a filesystem that rejects the
+    no-replace flag, the rename checks the name is absent and then renames: with the `flock` held, that can replace only
+    an empty directory something other than a create made at the name in between.
+  - A crash part-way leaves a temporary folder, which a session's folder name never reaches (the prefix is
+    `BadRequest`), or a marker with no folder, which is the stale case above: the next create of that name replaces it,
+    and a remount finds no folder.
   - A remount opens it with `O_NOFOLLOW | O_NONBLOCK` from the held `window-ml-files/`, reads at most 66 bytes, and
     goes on only when they are exactly this session's line. Another session's digest, the id in the clear, any other
     content, a symlink (to the right content included) or anything but a regular file is `MountRefused`, "…

@@ -207,9 +207,14 @@ pub fn session_folder(u: &str) -> Result<&str, Fail> {
         return shape();
     }
     match rel_parts(u, false)?.as_slice() {
-        [SESSIONS, name] if ends_in_marker_suffix(name) => {
+        [SESSIONS, name] if folded(name).ends_with(MARKER_SUFFIX) => {
             fail("BadRequest", format!("uploads {u:?}: a session's folder name never ends in {MARKER_SUFFIX:?}"))
         }
+        // A create's temporary folder, or a crash's leftover, is never a session's folder.
+        [SESSIONS, name] if folded(name).starts_with(put::TMP_PREFIX) => fail(
+            "BadRequest",
+            format!("uploads {u:?}: a session's folder name never starts with {:?}", put::TMP_PREFIX),
+        ),
         [SESSIONS, name] if name.len() > MAX_FOLDER_NAME => {
             fail("BadRequest", format!("uploads {u:?}: a session's folder name is at most {MAX_FOLDER_NAME} bytes"))
         }
@@ -222,20 +227,29 @@ pub fn session_folder(u: &str) -> Result<&str, Fail> {
 /// beside it, never inside it, so `/files`, the listing and the sync never see it.
 pub const MARKER_SUFFIX: &str = ".session";
 
-/// Whether `name` ends in [`MARKER_SUFFIX`] as a case-insensitive volume compares names. APFS folds ASCII case, `ſ`
-/// (U+017F) to `s`, and `ß` (U+00DF) and `ẞ` (U+1E9E) to `ss`, so `x.SESSION`, `x.ſession` and `x.seßion` all name the
-/// marker of `x` there; a sweep of every code point on APFS found no other letter, and no character it ignores.
-/// tests/mounts.rs asks the volume the tests run on the same question for the BMP.
-fn ends_in_marker_suffix(name: &str) -> bool {
+/// `name` as a case-insensitive volume compares it, for the two ends a session folder's name is checked at: the
+/// [`MARKER_SUFFIX`] and the temporary prefix (`put::TMP_PREFIX`). APFS folds ASCII case, `ſ` (U+017F) to `s`, and `ß`
+/// (U+00DF) and `ẞ` (U+1E9E) to `ss`, so `x.SESSION`, `x.ſession` and `x.seßion` all name the marker of `x` there, and
+/// `.WMLHOST-PUT-…`, `.wmlhoſt-put-…` or `.wmlhoﬆ-put-…` a temporary name: APFS also folds the ligatures `ﬅ` and `ﬆ`
+/// to `st`. A sweep of every code point on APFS, in place of one or two characters of either, found no other, and none
+/// it ignores. tests/mounts.rs asks the volume the tests run on for the BMP.
+fn folded(name: &str) -> String {
     let mut folded = String::with_capacity(name.len() + 2);
     for c in name.chars() {
         match c {
             '\u{17F}' => folded.push('s'),
             '\u{DF}' | '\u{1E9E}' => folded.push_str("ss"),
+            // The Latin ligatures, each as its case fold: APFS folds `ﬅ` and `ﬆ` to `st`, as in `wmlhost`.
+            '\u{FB00}' => folded.push_str("ff"),
+            '\u{FB01}' => folded.push_str("fi"),
+            '\u{FB02}' => folded.push_str("fl"),
+            '\u{FB03}' => folded.push_str("ffi"),
+            '\u{FB04}' => folded.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
             c => folded.push(c.to_ascii_lowercase()),
         }
     }
-    folded.ends_with(MARKER_SUFFIX)
+    folded
 }
 
 /// The longest session folder name: its marker's name must fit in a 255-byte name.
@@ -502,8 +516,8 @@ impl Mount {
     /// temporary name, both its folders in it, writes the marker (a marker there is stale: no folder had the name),
     /// and only then renames the folder into place without replacing. So a folder never stands beside a marker that is
     /// not its own: a remount from a stale marker's session finds no folder (`FolderGone`) until the create's own
-    /// marker is there. A crash in between leaves a temporary folder (a `put::TMP_PREFIX` name the worker never
-    /// gives), or a marker with no folder, which the next create of that name replaces and a remount reads as gone.
+    /// marker is there. A crash in between leaves a temporary folder (a `put::TMP_PREFIX` name no session folder
+    /// may take), or a marker with no folder, which the next create of that name replaces and a remount reads as gone.
     fn layout(
         &self,
         sessions: &OwnedFd,

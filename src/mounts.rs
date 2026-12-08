@@ -199,8 +199,8 @@ struct Uploads {
 }
 
 /// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`, the component
-/// not ending in [`MARKER_SUFFIX`] as the filesystem compares names ([`ends_in_marker_suffix`]) and short enough for its marker's name to fit in 255 bytes. Anything else is
-/// `BadRequest`, on a create and on a remount alike.
+/// not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for its marker's name
+/// to fit in 255 bytes. Anything else is `BadRequest`, on a create and on a remount alike.
 pub fn session_folder(u: &str) -> Result<&str, Fail> {
     let shape = || fail("BadRequest", format!("uploads {u:?} is {SESSIONS}/<the session's folder>"));
     if u.is_empty() {

@@ -4,6 +4,7 @@
 //! The host refuses what no policy may lift and resolves the facts; the worker judges free or asks over them, and sends
 //! back the `basis` it judged on, which a write compares before it lands (docs/PROTOCOL.md, "Mounts").
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -199,14 +200,23 @@ struct Uploads {
 }
 
 /// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`, the component
-/// not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for its marker's name
-/// to fit in 255 bytes. Anything else is `BadRequest`, on a create and on a remount alike.
+/// `in_alphabet`, not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for
+/// its marker's name to fit in 255 bytes. Anything else is `BadRequest`, on a create and on a remount alike. The arms
+/// after the alphabet's stay as defence in depth: with the alphabet checked first, only the suffix arm (`x.session`
+/// is in it) and the length arm can still fire.
 pub fn session_folder(u: &str) -> Result<&str, Fail> {
     let shape = || fail("BadRequest", format!("uploads {u:?} is {SESSIONS}/<the session's folder>"));
     if u.is_empty() {
         return shape();
     }
     match rel_parts(u, false)?.as_slice() {
+        [SESSIONS, name] if !in_alphabet(name) => fail(
+            "BadRequest",
+            format!(
+                "uploads {u:?}: a session's folder name is ASCII letters, digits, '.', '_' and '-', starting with a \
+                 letter or digit and not ending in '.'"
+            ),
+        ),
         [SESSIONS, name] if name.chars().any(rewritten_by_a_volume) => fail(
             "BadRequest",
             format!("uploads {u:?}: a session's folder name has a character a volume drops or rewrites"),
@@ -225,6 +235,17 @@ pub fn session_folder(u: &str) -> Result<&str, Fail> {
         [SESSIONS, name] => Ok(name),
         _ => shape(),
     }
+}
+
+/// Whether `name` is drawn from the alphabet a session folder's name has: ASCII letters, digits, `.`, `_` and `-`, the
+/// first a letter or digit and the last not `.`. Every name the worker makes is in it (a date, a slug of `[a-z0-9-]`, an
+/// id of `[a-z0-9]` and a numeric suffix, joined by `-`), and no volume this host knows of stores such a name as other
+/// bytes: no case to fold but ASCII's, no character to drop, no dot to strip.
+fn in_alphabet(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.last() != Some(&b'.')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 /// H19: the owner marker of the session's folder `window-ml-files/<name>` is the file `window-ml-files/<name>.session`
@@ -300,22 +321,110 @@ fn read_marker(sessions: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>, String
 
 /// Writes `bytes` as the marker `name` in `sessions`: a temp file put in place by rename, so a reader sees no marker
 /// or a whole one. With `replace` a marker already there is replaced; without, it is `AlreadyExists`. The temp file
-/// never outlives the call.
-fn write_marker(sessions: &OwnedFd, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+/// never outlives the call. Answers the marker's device and inode, for the read-back.
+fn write_marker(sessions: &OwnedFd, name: &str, bytes: &[u8], replace: bool) -> io::Result<DevIno> {
     let tmp = format!("{}marker-{}", put::TMP_PREFIX, crate::store::random_hex(4));
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut f = File::from(rustix::fs::openat(sessions, tmp.as_str(), flags, put::committed_mode())?);
     let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+        let id = dev_ino(&rustix::fs::fstat(&f)?);
         if replace {
-            Ok(rustix::fs::renameat(sessions, tmp.as_str(), sessions, name)?)
+            rustix::fs::renameat(sessions, tmp.as_str(), sessions, name)?;
         } else {
-            Ok(put::rename_noreplace(sessions, &tmp, name)?)
+            put::rename_noreplace(sessions, &tmp, name)?;
         }
+        Ok(id)
     });
     if r.is_err() {
         let _ = rustix::fs::unlinkat(sessions, tmp.as_str(), AtFlags::empty());
     }
     r
+}
+
+/// What a read-back of `window-ml-files` found for a session's folder, by device and inode: whether the volume stored
+/// and shows the folder (and, after a create, its marker) under exactly the bytes asked for.
+#[derive(Debug, PartialEq)]
+enum ReadBack {
+    /// The folder is there under exactly the asked name, and so is the marker when one was made.
+    Match,
+    /// The folder is there under other bytes, or its marker is: the names found, which an undo removes by.
+    Mismatch { folder: OsString, marker: Option<OsString> },
+    /// No entry is the folder; the marker's name, when one was made and is found.
+    Absent { marker: Option<OsString> },
+}
+
+/// Compares what a readdir of `window-ml-files` found (`entries`, each name with its `lstat`'s device and inode) with
+/// the asked `name` and `marker`: the entry that is the folder `made` must have exactly the bytes of `name`, and, when
+/// `made_marker` is given, an entry that is the marker exactly the bytes of `marker`.
+fn read_back(
+    name: &str,
+    marker: &str,
+    entries: &[(OsString, DevIno)],
+    made: DevIno,
+    made_marker: Option<DevIno>,
+) -> ReadBack {
+    let named = |id: DevIno, want: &str| entries.iter().any(|(n, i)| *i == id && n.as_bytes() == want.as_bytes());
+    let found = |id: DevIno| entries.iter().find(|(_, i)| *i == id).map(|(n, _)| n.clone());
+    let marker_found = made_marker.and_then(found);
+    match found(made) {
+        None => ReadBack::Absent { marker: marker_found },
+        Some(_) if named(made, name) && made_marker.is_none_or(|m| named(m, marker)) => ReadBack::Match,
+        Some(_) if named(made, name) => ReadBack::Mismatch { folder: OsString::from(name), marker: marker_found },
+        Some(f) => ReadBack::Mismatch { folder: f, marker: marker_found },
+    }
+}
+
+/// Every entry of `dir` but `.` and `..`, each with its `lstat`'s device and inode; one gone in between is skipped.
+fn entries(dir: &OwnedFd) -> io::Result<Vec<(OsString, DevIno)>> {
+    let mut v = Vec::new();
+    for e in rustix::fs::Dir::read_from(dir)? {
+        let e = e?;
+        let n = e.file_name();
+        if matches!(n.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        match rustix::fs::statat(dir, n, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => v.push((OsStr::from_bytes(n.to_bytes()).to_os_string(), dev_ino(&st))),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(v)
+}
+
+/// Undoes a create whose read-back did not match, by the names the read-back FOUND, never the asked ones: in the folder
+/// found as `folder` (opened only while it is the directory `made`), each entry that is one of `subdirs` by device and
+/// inode; then the folder, and the marker found as `marker`, each only while that name is still what the create made.
+/// Directories go by `rmdir` and the marker by `unlink`, never recursively, so a name that now holds anything else, or
+/// a folder something was put in, is left as it is.
+fn undo_found(
+    sessions: &OwnedFd,
+    folder: Option<&OsStr>,
+    made: DevIno,
+    subdirs: &[DevIno],
+    marker: Option<&OsStr>,
+    made_marker: DevIno,
+) {
+    let is = |dir: &OwnedFd, n: &OsStr, id: DevIno| {
+        rustix::fs::statat(dir, n, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| dev_ino(&st) == id)
+    };
+    if let Some(f) = folder
+        && let Some(fd) = open_dir_at(sessions, f, made)
+    {
+        for (n, id) in entries(&fd).unwrap_or_default() {
+            if subdirs.contains(&id) && is(&fd, &n, id) {
+                let _ = rustix::fs::unlinkat(&fd, n.as_os_str(), AtFlags::REMOVEDIR);
+            }
+        }
+        if is(sessions, f, made) {
+            let _ = rustix::fs::unlinkat(sessions, f, AtFlags::REMOVEDIR);
+        }
+    }
+    if let Some(m) = marker
+        && is(sessions, m, made_marker)
+    {
+        let _ = rustix::fs::unlinkat(sessions, m, AtFlags::empty());
+    }
 }
 
 /// What one `mount` made, oldest first, so a call that fails after making it removes it again: directories, and a
@@ -542,6 +651,17 @@ impl Mount {
         let gone = || Fail("FolderGone", format!("{u} is gone: the session needs a new folder (create)"));
         let failed = |what: &str, e: io::Error| Fail("Failed", format!("{what} could not be made: {e}"));
         let exists = || Fail("Exists", format!("{u} already exists"));
+        let rewritten = || {
+            Fail(
+                "NameRewritten",
+                format!(
+                    "{u}: the volume stores or shows the folder's name as other bytes, so it is not a session's folder"
+                ),
+            )
+        };
+        // What `made` held before this create's own entries: a read-back that does not match undoes those by the names
+        // it found, and leaves the rest (a `window-ml-files` the call made) to the caller's undo.
+        let before = made.0.len();
         let (dir, tmp) = if create {
             match put::kind_at(sessions, name) {
                 Ok(put::Kind::Absent) => {}
@@ -552,10 +672,18 @@ impl Mount {
             (make_dir(sessions, &tmp, made).map_err(|e| failed(u, e))?, Some(tmp))
         } else {
             let dir = layout_dir(sessions, name, u)?.ok_or_else(gone)?;
+            // Before the marker is read or written: a folder this volume shows under other bytes is not the one asked
+            // for, and nothing is written.
+            let held = dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?);
+            let found = entries(sessions).map_err(io_fail)?;
+            if read_back(name, marker, &found, held, None) != ReadBack::Match {
+                return Err(rewritten());
+            }
             self.own(sessions, marker, u)?;
             (dir, None)
         };
         let mut attached = None;
+        let mut subdirs = Vec::new();
         for sub in SESSION_SUBDIRS {
             let shown = format!("{u}/{sub}");
             let fd = match layout_dir(&dir, sub, &shown)? {
@@ -566,19 +694,35 @@ impl Mount {
                 // A create makes both; a remount remakes one the person deleted, empty.
                 None => make_dir(&dir, sub, made).map_err(|e| failed(&shown, e))?,
             };
+            let id = dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?);
             if sub == "attached" {
-                attached = Some(dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?));
+                attached = Some(id);
             }
+            subdirs.push(id);
         }
         if let Some(tmp) = tmp {
             // A marker that cannot be written fails the create, which removes the temporary folder.
-            write_marker(sessions, marker, &marker_bytes(&self.session), true)
+            let made_marker = write_marker(sessions, marker, &marker_bytes(&self.session), true)
                 .map_err(|e| failed(&format!("{SESSIONS}/{marker}"), e))?;
             made.0.push((sessions.try_clone().map_err(io_fail)?, marker.to_string(), AtFlags::empty()));
             match put::rename_noreplace_dir(sessions, &tmp, name) {
                 Ok(()) => made.renamed(&tmp, name),
                 Err(Errno::EXIST | Errno::NOTEMPTY) => return Err(exists()),
                 Err(e) => return Err(failed(u, e.into())),
+            }
+            // Still under the lock: the folder and its marker must read back as exactly the bytes asked for. When they
+            // do not, what the create made is removed by the names found, and `made` forgets it.
+            let folder = dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?);
+            let found = entries(sessions).map_err(|e| failed(u, e))?;
+            let undo = match read_back(name, marker, &found, folder, Some(made_marker)) {
+                ReadBack::Match => None,
+                ReadBack::Mismatch { folder, marker } => Some((Some(folder), marker)),
+                ReadBack::Absent { marker } => Some((None, marker)),
+            };
+            if let Some((f, m)) = undo {
+                undo_found(sessions, f.as_deref(), folder, &subdirs, m.as_deref(), made_marker);
+                made.0.truncate(before);
+                return Err(rewritten());
             }
         }
         Ok(Uploads {
@@ -604,7 +748,7 @@ impl Mount {
                 // A read-only mount writes nothing: it goes on, and the folder stays unadopted for the next rw mount.
                 None if !self.writable => return Ok(()),
                 None => match write_marker(sessions, marker, &want, false) {
-                    Ok(()) => return Ok(()),
+                    Ok(_) => return Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return fail("Failed", format!("{SESSIONS}/{marker} could not be made: {e}")),
                 },
@@ -1595,6 +1739,158 @@ mod tests {
         assert!(proj.join("window-ml-files/s1/attached").is_dir() && proj.join("window-ml-files/s1.session").is_file());
         made.undo();
         assert_eq!(walkdir(&proj), ["window-ml-files", "window-ml-files/other", "window-ml-files/other/attached"]);
+    }
+
+    // --- the read-back of a session folder's name ---
+
+    fn os(n: &str) -> OsString {
+        OsString::from(n)
+    }
+
+    #[test]
+    fn a_read_back_matches_only_the_exact_bytes_of_the_folder_and_its_marker() {
+        let (dir, mk, other) = ((1, 10), (1, 11), (1, 12));
+        let exact = [(os("n-1"), dir), (os("n-1.session"), mk), (os("x"), other)];
+        assert_eq!(read_back("n-1", "n-1.session", &exact, dir, Some(mk)), ReadBack::Match);
+        assert_eq!(read_back("n-1", "n-1.session", &exact, dir, None), ReadBack::Match, "a remount checks the folder");
+        // The volume shows the folder, or only its marker, under other bytes: the names found are what an undo uses.
+        let folder_rewritten = [(os("N-1"), dir), (os("n-1.session"), mk)];
+        assert_eq!(
+            read_back("n-1", "n-1.session", &folder_rewritten, dir, Some(mk)),
+            ReadBack::Mismatch { folder: os("N-1"), marker: Some(os("n-1.session")) }
+        );
+        assert_eq!(
+            read_back("n-1", "n-1.session", &folder_rewritten, dir, None),
+            ReadBack::Mismatch { folder: os("N-1"), marker: None },
+            "a remount refuses a folder shown under other bytes"
+        );
+        let marker_rewritten = [(os("n-1"), dir), (os("N-1~1.SES"), mk)];
+        assert_eq!(
+            read_back("n-1", "n-1.session", &marker_rewritten, dir, Some(mk)),
+            ReadBack::Mismatch { folder: os("n-1"), marker: Some(os("N-1~1.SES")) }
+        );
+        // An entry with the asked bytes that is another file is not the folder.
+        let swapped = [(os("n-1"), other), (os("n-1x"), dir), (os("n-1.session"), mk)];
+        assert_eq!(
+            read_back("n-1", "n-1.session", &swapped, dir, Some(mk)),
+            ReadBack::Mismatch { folder: os("n-1x"), marker: Some(os("n-1.session")) }
+        );
+        // No entry is the folder: the marker's name, when it is found, is still given for the undo.
+        assert_eq!(
+            read_back("n-1", "n-1.session", &[(os("n-1"), other), (os("m"), mk)], dir, Some(mk)),
+            ReadBack::Absent { marker: Some(os("m")) }
+        );
+        assert_eq!(read_back("n-1", "n-1.session", &[], dir, Some(mk)), ReadBack::Absent { marker: None });
+        // A marker missing after a create is no match either.
+        assert_eq!(
+            read_back("n-1", "n-1.session", &[(os("n-1"), dir)], dir, Some(mk)),
+            ReadBack::Mismatch { folder: os("n-1"), marker: None }
+        );
+        // A second name for the marker (a hard link) beside the exact one still matches.
+        let linked = [(os("n-1"), dir), (os("z"), mk), (os("n-1.session"), mk)];
+        assert_eq!(read_back("n-1", "n-1.session", &linked, dir, Some(mk)), ReadBack::Match);
+    }
+
+    /// A session's folder made as a create makes it, in `sessions`: the folder with its two folders, and the marker.
+    fn made_folder(sessions: &Path, name: &str) -> (DevIno, Vec<DevIno>, DevIno) {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| {
+            let m = std::fs::symlink_metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        std::fs::create_dir_all(sessions.join(name).join("attached")).unwrap();
+        std::fs::create_dir_all(sessions.join(name).join("agent")).unwrap();
+        std::fs::write(sessions.join(format!("{name}.session")), b"d\n").unwrap();
+        let subs = vec![id(&sessions.join(name).join("attached")), id(&sessions.join(name).join("agent"))];
+        (id(&sessions.join(name)), subs, id(&sessions.join(format!("{name}.session"))))
+    }
+
+    fn open_sessions(p: &Path) -> OwnedFd {
+        rustix::fs::open(p, DIR_FLAGS, Mode::empty()).unwrap()
+    }
+
+    #[test]
+    fn an_undo_after_a_rewritten_name_removes_what_the_create_made_by_the_names_found() {
+        // The volume's rewrite is stood in for by a rename between the create and the read-back: the read-back finds
+        // the other names, and the undo removes by them, leaving nothing of the create and another folder as it was.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        std::fs::create_dir_all(sessions.join("other/attached")).unwrap();
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::rename(sessions.join("n-1"), sessions.join("N-1")).unwrap();
+        std::fs::rename(sessions.join("n-1.session"), sessions.join("N-1~1.SES")).unwrap();
+        let fd = open_sessions(&sessions);
+        let r = read_back("n-1", "n-1.session", &entries(&fd).unwrap(), folder, Some(marker));
+        let ReadBack::Mismatch { folder: f, marker: m } = r else { panic!("{r:?}") };
+        assert_eq!((f.as_os_str(), m.as_deref()), (OsStr::new("N-1"), Some(OsStr::new("N-1~1.SES"))));
+        undo_found(&fd, Some(&f), folder, &subs, m.as_deref(), marker);
+        assert_eq!(walkdir(d.path()), ["window-ml-files", "window-ml-files/other", "window-ml-files/other/attached"]);
+    }
+
+    #[test]
+    fn an_undo_leaves_a_foreign_folder_under_the_found_name_and_a_folder_something_was_put_in() {
+        // C1: between the read-back and the undo the found name comes to hold a folder this create did not make, with
+        // a file in it; it is left whole. The create's own folder, under a third name, is not the found name: it stays
+        // too, since the undo removes only by the names the read-back found.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::rename(sessions.join("n-1"), sessions.join("N-1")).unwrap();
+        let fd = open_sessions(&sessions);
+        let r = read_back("n-1", "n-1.session", &entries(&fd).unwrap(), folder, Some(marker));
+        assert_eq!(r, ReadBack::Mismatch { folder: os("N-1"), marker: Some(os("n-1.session")) }, "the create refuses");
+        std::fs::rename(sessions.join("N-1"), sessions.join("moved")).unwrap();
+        std::fs::create_dir_all(sessions.join("N-1/attached")).unwrap();
+        std::fs::write(sessions.join("N-1/kept.txt"), b"kept").unwrap();
+        undo_found(&fd, Some(OsStr::new("N-1")), folder, &subs, Some(OsStr::new("n-1.session")), marker);
+        assert_eq!(std::fs::read(sessions.join("N-1/kept.txt")).unwrap(), b"kept");
+        assert!(sessions.join("N-1/attached").is_dir(), "a foreign attached/ is not the create's");
+        assert!(sessions.join("moved/attached").is_dir(), "never recursive, never by another name");
+        assert!(!sessions.join("n-1.session").exists(), "the marker was the create's, by device and inode");
+        // A create's folder something was put in keeps it, and so stays: rmdir only.
+        let d2 = tempfile::tempdir().unwrap();
+        let s2 = d2.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&s2, "n-2");
+        std::fs::write(s2.join("n-2/attached/a.txt"), b"a").unwrap();
+        undo_found(&open_sessions(&s2), Some(OsStr::new("n-2")), folder, &subs, None, marker);
+        assert_eq!(std::fs::read(s2.join("n-2/attached/a.txt")).unwrap(), b"a");
+        assert!(!s2.join("n-2/agent").exists(), "the empty one the create made goes");
+        assert!(s2.join("n-2.session").exists(), "no marker name was found, so none is removed");
+    }
+
+    #[test]
+    fn an_undo_leaves_a_file_the_create_did_not_make_under_the_found_marker_name() {
+        // Between the read-back and the undo the marker's found name comes to hold another file: it is not the
+        // create's by device and inode, so it stays.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::write(sessions.join("n-1.keep"), b"foreign").unwrap();
+        std::fs::rename(sessions.join("n-1.keep"), sessions.join("n-1.session")).unwrap();
+        undo_found(
+            &open_sessions(&sessions),
+            Some(OsStr::new("n-1")),
+            folder,
+            &subs,
+            Some(OsStr::new("n-1.session")),
+            marker,
+        );
+        assert_eq!(std::fs::read(sessions.join("n-1.session")).unwrap(), b"foreign");
+        assert!(!sessions.join("n-1").exists(), "the create's folder, by device and inode, goes");
+    }
+
+    #[test]
+    fn an_undo_leaves_an_empty_folder_the_create_did_not_make_inside_its_folder() {
+        // Only the two folders the create made are removed from inside it: another empty one stays, and so does the
+        // create's folder that holds it.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::create_dir(sessions.join("n-1/extra")).unwrap();
+        undo_found(&open_sessions(&sessions), Some(OsStr::new("n-1")), folder, &subs, None, marker);
+        assert!(sessions.join("n-1/extra").is_dir(), "an empty folder the create did not make");
+        assert!(!sessions.join("n-1/agent").exists(), "the empty one the create made goes");
+        assert!(!sessions.join("n-1/attached").exists(), "and the other");
     }
 
     fn walkdir(root: &Path) -> Vec<String> {

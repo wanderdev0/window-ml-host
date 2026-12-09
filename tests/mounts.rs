@@ -2129,9 +2129,7 @@ fn a_name_with_a_character_a_volume_drops_or_rewrites_is_refused_before_the_file
             assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{c:?} create={create}");
         }
     }
-    assert_eq!(snapshot(&e.proj), before, "no entry made, nothing adopted");
-    // Just outside each range, on both sides: not refused by the name rule. A volume may still refuse it (APFS stores no
-    // unassigned code point, so U+FEFE and U+FF00 fail there with EILSEQ), but never as `BadRequest`.
+    // Just outside each range, on both sides: refused too, now by the alphabet (ASCII only), before the filesystem.
     let outside = [
         "y\u{200B}",
         "y\u{2010}",
@@ -2144,17 +2142,13 @@ fn a_name_with_a_character_a_volume_drops_or_rewrites_is_refused_before_the_file
         "y\u{F000}",
         "y\u{F02A}",
     ];
-    for (i, n) in outside.into_iter().enumerate() {
-        let u = format!("window-ml-files/{n}");
-        match mount_u(&mut e, &format!("s-edge-{i}"), "rw", &u, true) {
-            Ok(_) => {}
-            // Unassigned: a volume may refuse to store it, but the name rule never does.
-            Err(r) if n.ends_with(['\u{FEFE}', '\u{FF00}']) => {
-                assert_ne!(r["code"], "BadRequest", "{n:?} is outside every range: {r}")
-            }
-            Err(r) => panic!("{n:?}: {r}"),
+    for n in outside {
+        for create in [true, false] {
+            let u = format!("window-ml-files/{n}");
+            assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{n:?} create={create}");
         }
     }
+    assert_eq!(snapshot(&e.proj), before, "no entry made, nothing adopted");
     e.h.close();
 }
 
@@ -2184,8 +2178,10 @@ fn a_temporary_name_is_never_a_session_folder_on_a_create_or_a_remount() {
         }
     }
     assert_eq!(snapshot(&e.proj), before, "nothing made, nothing adopted");
-    // Only the prefix: a name that merely contains it, or stops short of it, is a folder like any other.
-    for (i, n) in ["x.wmlhost-put-dir", ".wmlhost-pu", "wmlhost-put-x"].into_iter().enumerate() {
+    // A name that stops short of the prefix still starts with `.`, which the alphabet refuses.
+    assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", "window-ml-files/.wmlhost-pu", true)), "BadRequest");
+    // Only the prefix: a name that merely contains it is a folder like any other.
+    for (i, n) in ["x.wmlhost-put-dir", "wmlhost-put-x"].into_iter().enumerate() {
         let u = format!("window-ml-files/{n}");
         mount_u(&mut e, &format!("s-ok-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n}: {r}"));
     }
@@ -2302,8 +2298,9 @@ fn a_folder_name_that_ends_in_dot_session_or_leaves_no_room_for_its_marker_is_a_
     // At the bound: the folder and its 255-byte marker.
     mount_u(&mut e, "s1", "rw", &format!("window-ml-files/{at}"), true).unwrap();
     assert!(e.proj.join(format!("window-ml-files/{at}.session")).is_file());
-    // A name that only looks like the suffix is a folder like any other.
-    for (i, n) in ["x.sessions", "x.sessio", "x.se\u{DF}\u{DF}ion", "xsession"].into_iter().enumerate() {
+    // A name that only looks like the suffix is a folder like any other, when it is in the alphabet.
+    assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", "window-ml-files/x.se\u{DF}\u{DF}ion", true)), "BadRequest");
+    for (i, n) in ["x.sessions", "x.sessio", "xsession"].into_iter().enumerate() {
         let u = format!("window-ml-files/{n}");
         mount_u(&mut e, &format!("s-like-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n}: {r}"));
     }
@@ -2373,5 +2370,106 @@ fn every_name_this_volume_reads_as_a_markers_or_a_temporary_name_is_refused_as_a
             assert_eq!(code, "BadRequest", "{name:?} reaches {before}{word}{after}");
         }
     }
+    e.h.close();
+}
+
+// --- the session folder's alphabet and read-back (after host#75) ---
+
+#[test]
+fn a_folder_name_outside_the_alphabet_is_a_bad_request_on_a_create_and_a_remount() {
+    // ASCII letters, digits, `.`, `_` and `-`, starting with a letter or digit, not ending in `.`, at most 247 bytes.
+    let mut e = Env::new();
+    // A folder already there under each name a remount asks for, with its marker, so only the name rule refuses.
+    let sessions = e.proj.join("window-ml-files");
+    let bad = [
+        "-x",
+        ".x",
+        "_x",
+        "x.",
+        "x..",
+        "x y",
+        "x\u{1}",
+        "caf\u{E9}",
+        "Notes \u{17F}",
+        "x\u{301}",
+        "\u{4E2D}",
+        "x\u{1F600}",
+        "x\u{200C}",
+        "\u{FF21}",
+        "x:y",
+        "x~1",
+    ];
+    for n in bad {
+        std::fs::create_dir_all(sessions.join(n).join("attached")).unwrap();
+        std::fs::create_dir_all(sessions.join(n).join("agent")).unwrap();
+        std::fs::write(sessions.join(format!("{n}.session")), digest_line("s1")).unwrap();
+    }
+    let before = snapshot(&e.proj);
+    let shape = ["", ".", "..", "a\u{0}b", "a/b", "x.session"];
+    let long = "n".repeat(248);
+    for n in bad.into_iter().chain(shape).chain([long.as_str()]) {
+        for create in [true, false] {
+            let u = format!("window-ml-files/{n}");
+            assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", &u, create)), "BadRequest", "{n:?} create={create}");
+        }
+    }
+    assert_eq!(snapshot(&e.proj), before, "nothing made, nothing adopted, nothing written");
+    // In the alphabet: the worker's shape, the edges of each rule, and the bound.
+    let at = "n".repeat(247);
+    for (i, n) in
+        ["2026-12-08-notes-a1b2c3-2", "9", "A", "x.y", "x_y", "x-", "a.b_c-D", at.as_str()].into_iter().enumerate()
+    {
+        let u = format!("window-ml-files/{n}");
+        mount_u(&mut e, &format!("s-ok-{i}"), "rw", &u, true).unwrap_or_else(|r| panic!("{n}: {r}"));
+        assert_eq!(std::fs::read(sessions.join(format!("{n}.session"))).unwrap(), digest_line(&format!("s-ok-{i}")));
+    }
+    e.h.close();
+}
+
+#[test]
+fn upgrade_a_folder_the_previous_build_made_still_mounts_and_a_hand_made_one_outside_the_alphabet_does_not() {
+    // A fixture of what host#75 left on disk: a worker-shaped folder, its two folders, a file in attached/, and its
+    // marker. The new build remounts it for its session; another session is still refused by the marker.
+    let mut e = Env::new();
+    let u = "window-ml-files/2026-12-08-notes-a1b2c3-2";
+    std::fs::create_dir_all(e.proj.join(u).join("attached/h1")).unwrap();
+    std::fs::create_dir_all(e.proj.join(u).join("agent")).unwrap();
+    std::fs::write(e.proj.join(u).join("attached/h1/a.txt"), b"a").unwrap();
+    std::fs::write(e.proj.join(format!("{u}.session")), digest_line("s1")).unwrap();
+    // A folder made by hand under a name the worker never sends, with a marker for the same session.
+    let hand = "window-ml-files/Notes \u{17F}";
+    std::fs::create_dir_all(e.proj.join(hand).join("attached")).unwrap();
+    std::fs::write(e.proj.join(format!("{hand}.session")), digest_line("s1")).unwrap();
+    let before = snapshot(&e.proj);
+    let v = mount_u(&mut e, "s1", "rw", u, false).unwrap();
+    assert_eq!(v["uploads"], u);
+    assert_eq!(snapshot(&e.proj), before, "the remount wrote nothing");
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", u, false)), "MountRefused");
+    assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", hand, false)), "BadRequest");
+    assert_eq!(snapshot(&e.proj), before, "the hand-made folder and its marker are untouched");
+    // The default: a mount with no uploads is as it was.
+    let p = e.proj.clone();
+    let plain = e.h.raw("mount", json!({ "session": "s3", "path": p, "mode": "rw" })).unwrap();
+    assert_eq!(plain["uploads"], Value::Null);
+    assert_eq!(snapshot(&e.proj), before);
+    e.h.close();
+}
+
+#[test]
+fn a_remount_by_bytes_the_volume_shows_differently_is_name_rewritten_and_writes_nothing() {
+    // On a case-insensitive volume `notes-1` opens the folder `Notes-1`, but a readdir shows it as `Notes-1`: the
+    // remount is refused and no marker is adopted. On a case-sensitive volume nothing is at `notes-1`.
+    let mut e = Env::new();
+    let sessions = e.proj.join("window-ml-files");
+    std::fs::create_dir_all(sessions.join("Notes-1/attached")).unwrap();
+    std::fs::create_dir_all(sessions.join("Notes-1/agent")).unwrap();
+    let case_insensitive = sessions.join("NOTES-1").exists();
+    let before = snapshot(&e.proj);
+    let want = if case_insensitive { "NameRewritten" } else { "FolderGone" };
+    assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", "window-ml-files/notes-1", false)), want);
+    assert_eq!(snapshot(&e.proj), before, "no marker written, nothing adopted");
+    // By its exact bytes it mounts, and is adopted.
+    mount_u(&mut e, "s1", "rw", "window-ml-files/Notes-1", false).unwrap();
+    assert_eq!(std::fs::read(sessions.join("Notes-1.session")).unwrap(), digest_line("s1"));
     e.h.close();
 }

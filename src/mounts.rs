@@ -198,29 +198,169 @@ struct Uploads {
     attached: DevIno,
 }
 
-/// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`. Anything else is
-/// `BadRequest`, on a create and on a remount alike.
+/// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`, the component
+/// not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for its marker's name
+/// to fit in 255 bytes. Anything else is `BadRequest`, on a create and on a remount alike.
 pub fn session_folder(u: &str) -> Result<&str, Fail> {
     let shape = || fail("BadRequest", format!("uploads {u:?} is {SESSIONS}/<the session's folder>"));
     if u.is_empty() {
         return shape();
     }
     match rel_parts(u, false)?.as_slice() {
+        [SESSIONS, name] if name.chars().any(rewritten_by_a_volume) => fail(
+            "BadRequest",
+            format!("uploads {u:?}: a session's folder name has a character a volume drops or rewrites"),
+        ),
+        [SESSIONS, name] if folded(name).ends_with(MARKER_SUFFIX) => {
+            fail("BadRequest", format!("uploads {u:?}: a session's folder name never ends in {MARKER_SUFFIX:?}"))
+        }
+        // A create's temporary folder, or a crash's leftover, is never a session's folder.
+        [SESSIONS, name] if folded(name).starts_with(put::TMP_PREFIX) => fail(
+            "BadRequest",
+            format!("uploads {u:?}: a session's folder name never starts with {:?}", put::TMP_PREFIX),
+        ),
+        [SESSIONS, name] if name.len() > MAX_FOLDER_NAME => {
+            fail("BadRequest", format!("uploads {u:?}: a session's folder name is at most {MAX_FOLDER_NAME} bytes"))
+        }
         [SESSIONS, name] => Ok(name),
         _ => shape(),
     }
 }
 
-/// The directories one `mount` made, oldest first, so a call that fails after making them removes them again.
+/// H19: the owner marker of the session's folder `window-ml-files/<name>` is the file `window-ml-files/<name>.session`
+/// beside it, never inside it, so `/files`, the listing and the sync never see it.
+pub const MARKER_SUFFIX: &str = ".session";
+
+/// `name` as a case-insensitive volume compares it, for the two ends a session folder's name is checked at: the
+/// [`MARKER_SUFFIX`] and the temporary prefix (`put::TMP_PREFIX`). APFS folds ASCII case, `ſ` (U+017F) to `s`, and `ß`
+/// (U+00DF) and `ẞ` (U+1E9E) to `ss`, so `x.SESSION`, `x.ſession` and `x.seßion` all name the marker of `x` there, and
+/// `.WMLHOST-PUT-…`, `.wmlhoſt-put-…` or `.wmlhoﬆ-put-…` a temporary name: APFS also folds the ligatures `ﬅ` and `ﬆ`
+/// to `st`. A sweep of every code point on APFS, in place of one or two characters of either, found no other, and none
+/// it ignores. tests/mounts.rs asks the volume the tests run on for the BMP.
+fn folded(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len() + 2);
+    for c in name.chars() {
+        match c {
+            '\u{17F}' => folded.push('s'),
+            '\u{DF}' | '\u{1E9E}' => folded.push_str("ss"),
+            // The Latin ligatures, each as its case fold: APFS folds `ﬅ` and `ﬆ` to `st`, as in `wmlhost`.
+            '\u{FB00}' => folded.push_str("ff"),
+            '\u{FB01}' => folded.push_str("fi"),
+            '\u{FB02}' => folded.push_str("fl"),
+            '\u{FB03}' => folded.push_str("ffi"),
+            '\u{FB04}' => folded.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
+            c => folded.push(c.to_ascii_lowercase()),
+        }
+    }
+    folded
+}
+
+/// A code point some volume drops from a name or stores as another, so a name holding one can reach a marker or a
+/// temporary name that [`folded`] does not see: the ones case-insensitive HFS+ ignores (U+200C to U+200F, U+202A to
+/// U+202E, U+206A to U+206F, U+FEFF), and the private-use range macOS maps to characters FAT and exFAT cannot store
+/// (U+F001 to U+F029, U+F029 stored as `.`). Refused anywhere in a session folder's name, before the filesystem.
+fn rewritten_by_a_volume(c: char) -> bool {
+    matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{F001}'..='\u{F029}')
+}
+
+/// The longest session folder name: its marker's name must fit in a 255-byte name.
+pub const MAX_FOLDER_NAME: usize = 255 - MARKER_SUFFIX.len();
+
+/// What a marker holds: the SHA-256 of the `session` argument in lowercase hex, and a newline. Never the id itself.
+fn marker_bytes(session: &str) -> Vec<u8> {
+    format!("{}\n", hex::encode(Sha256::digest(session.as_bytes()))).into_bytes()
+}
+
+/// The most of a marker the host reads: one byte past a digest's line, so a longer file is told apart.
+const MARKER_READ: u64 = 64 + 1 + 1;
+
+/// Reads the marker `name` in `sessions`: `None` when nothing is there. Opened `O_NOFOLLOW|O_NONBLOCK`, so a symlink
+/// is never followed and a FIFO never blocks; anything but a regular file is refused, with the reason.
+fn read_marker(sessions: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::openat(sessions, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(match put::kind_at(sessions, name) {
+                Ok(put::Kind::Symlink) => "its marker is a symlink".into(),
+                _ => format!("its marker cannot be read: {e}"),
+            });
+        }
+    };
+    let st = rustix::fs::fstat(&fd).map_err(|e| format!("its marker cannot be read: {e}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err("its marker is not a regular file".into());
+    }
+    let mut v = Vec::new();
+    File::from(fd).take(MARKER_READ).read_to_end(&mut v).map_err(|e| format!("its marker cannot be read: {e}"))?;
+    Ok(Some(v))
+}
+
+/// Writes `bytes` as the marker `name` in `sessions`: a temp file put in place by rename, so a reader sees no marker
+/// or a whole one. With `replace` a marker already there is replaced; without, it is `AlreadyExists`. The temp file
+/// never outlives the call.
+fn write_marker(sessions: &OwnedFd, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let tmp = format!("{}marker-{}", put::TMP_PREFIX, crate::store::random_hex(4));
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut f = File::from(rustix::fs::openat(sessions, tmp.as_str(), flags, put::committed_mode())?);
+    let r = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| {
+        if replace {
+            Ok(rustix::fs::renameat(sessions, tmp.as_str(), sessions, name)?)
+        } else {
+            Ok(put::rename_noreplace(sessions, &tmp, name)?)
+        }
+    });
+    if r.is_err() {
+        let _ = rustix::fs::unlinkat(sessions, tmp.as_str(), AtFlags::empty());
+    }
+    r
+}
+
+/// What one `mount` made, oldest first, so a call that fails after making it removes it again: directories, and a
+/// session folder's marker.
 #[derive(Default)]
-pub struct Made(Vec<(OwnedFd, String)>);
+pub struct Made(Vec<(OwnedFd, String, AtFlags)>);
 
 impl Made {
-    /// Removes what the call made, newest first, each only while it is empty: nothing the person put there goes.
-    pub fn undo(self) {
-        for (dir, name) in self.0.into_iter().rev() {
-            let _ = rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::REMOVEDIR);
+    /// What the call made as `from` in a directory is now `to` there.
+    fn renamed(&mut self, from: &str, to: &str) {
+        for (_, name, _) in &mut self.0 {
+            if name == from {
+                *name = to.to_string();
+            }
         }
+    }
+
+    /// Removes what the call made, newest first, each directory only while it is empty: nothing the person put there
+    /// goes.
+    pub fn undo(self) {
+        for (dir, name, flags) in self.0.into_iter().rev() {
+            let _ = rustix::fs::unlinkat(&dir, name.as_str(), flags);
+        }
+    }
+}
+
+/// An exclusive `flock` on `window-ml-files` while a create runs, released when it drops (a descriptor `Made` keeps of
+/// the folder would otherwise hold it). A filesystem with no `flock` creates unlocked: the no-replace rename still
+/// keeps two creates of one name from sharing a folder, but the loser's marker can replace the winner's and then be
+/// undone, leaving the winner's folder with no marker, adopted by its next rw mount.
+struct CreateLock<'a>(&'a OwnedFd);
+
+impl<'a> CreateLock<'a> {
+    fn take(dir: &'a OwnedFd) -> io::Result<Option<Self>> {
+        match rustix::fs::flock(dir, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => Ok(Some(CreateLock(dir))),
+            Err(e) if e == Errno::NOTSUP || e == Errno::OPNOTSUPP => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for CreateLock<'_> {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(self.0, rustix::fs::FlockOperation::Unlock);
     }
 }
 
@@ -246,7 +386,7 @@ fn make_dir(dir: &OwnedFd, name: &str, made: &mut Made) -> io::Result<OwnedFd> {
         return Err(io::Error::other("the test hook failed this mkdir"));
     }
     rustix::fs::mkdirat(dir, name, DIR_MODE)?;
-    made.0.push((dir.try_clone()?, name.to_string()));
+    made.0.push((dir.try_clone()?, name.to_string(), AtFlags::REMOVEDIR));
     Ok(rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty())?)
 }
 
@@ -373,15 +513,47 @@ impl Mount {
                 r => r.map_err(|e| failed(SESSIONS, e))?,
             },
         };
-        let dir = if create {
-            match make_dir(&sessions, name, made) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return fail("Exists", format!("{u} already exists"));
-                }
-                r => r.map_err(|e| failed(u, e))?,
+        let marker = format!("{name}{MARKER_SUFFIX}");
+        // A create holds `window-ml-files` locked until it returns, what it made undone on a failure first, so two
+        // creates of one name never interleave their markers.
+        let _lock = if create { Some(CreateLock::take(&sessions).map_err(|e| failed(SESSIONS, e))?) } else { None };
+        let r = self.layout(&sessions, u, name, &marker, create, made);
+        if r.is_err() {
+            std::mem::take(made).undo();
+        }
+        r
+    }
+
+    /// The rest of [`Self::session_dir`], once `window-ml-files` is open. H19: a create makes the folder under a
+    /// temporary name, both its folders in it, writes the marker (a marker there is stale: no folder had the name),
+    /// and only then renames the folder into place without replacing. So a folder never stands beside a marker that is
+    /// not its own: a remount from a stale marker's session finds no folder (`FolderGone`) until the create's own
+    /// marker is there. A crash in between leaves a temporary folder (a `put::TMP_PREFIX` name no session folder
+    /// may take), or a marker with no folder, which the next create of that name replaces and a remount reads as gone.
+    fn layout(
+        &self,
+        sessions: &OwnedFd,
+        u: &str,
+        name: &str,
+        marker: &str,
+        create: bool,
+        made: &mut Made,
+    ) -> Result<Uploads, Fail> {
+        let gone = || Fail("FolderGone", format!("{u} is gone: the session needs a new folder (create)"));
+        let failed = |what: &str, e: io::Error| Fail("Failed", format!("{what} could not be made: {e}"));
+        let exists = || Fail("Exists", format!("{u} already exists"));
+        let (dir, tmp) = if create {
+            match put::kind_at(sessions, name) {
+                Ok(put::Kind::Absent) => {}
+                Ok(_) => return Err(exists()),
+                Err(e) => return Err(failed(u, e)),
             }
+            let tmp = format!("{}dir-{}", put::TMP_PREFIX, crate::store::random_hex(4));
+            (make_dir(sessions, &tmp, made).map_err(|e| failed(u, e))?, Some(tmp))
         } else {
-            layout_dir(&sessions, name, u)?.ok_or_else(gone)?
+            let dir = layout_dir(sessions, name, u)?.ok_or_else(gone)?;
+            self.own(sessions, marker, u)?;
+            (dir, None)
         };
         let mut attached = None;
         for sub in SESSION_SUBDIRS {
@@ -398,12 +570,47 @@ impl Mount {
                 attached = Some(dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?));
             }
         }
+        if let Some(tmp) = tmp {
+            // A marker that cannot be written fails the create, which removes the temporary folder.
+            write_marker(sessions, marker, &marker_bytes(&self.session), true)
+                .map_err(|e| failed(&format!("{SESSIONS}/{marker}"), e))?;
+            made.0.push((sessions.try_clone().map_err(io_fail)?, marker.to_string(), AtFlags::empty()));
+            match put::rename_noreplace_dir(sessions, &tmp, name) {
+                Ok(()) => made.renamed(&tmp, name),
+                Err(Errno::EXIST | Errno::NOTEMPTY) => return Err(exists()),
+                Err(e) => return Err(failed(u, e.into())),
+            }
+        }
         Ok(Uploads {
             rel: u.to_string(),
-            sessions: dev_ino(&rustix::fs::fstat(&sessions).map_err(io_fail)?),
+            sessions: dev_ino(&rustix::fs::fstat(sessions).map_err(io_fail)?),
             dir: dev_ino(&rustix::fs::fstat(&dir).map_err(io_fail)?),
             attached: attached.expect("attached is one of the two"),
         })
+    }
+
+    /// H19: a remount goes on only when the folder's marker names this session. A folder with no marker (made before
+    /// H19) is adopted once, create-only; when another mount wrote a marker first, it is read again and decided the
+    /// same way. Anything else (another session's digest, any other content, a symlink, not a regular file) is
+    /// `MountRefused`, and nothing is written. A read-only mount never writes the marker: it mounts an unadopted folder
+    /// without adopting it.
+    fn own(&self, sessions: &OwnedFd, marker: &str, u: &str) -> Result<(), Fail> {
+        let want = marker_bytes(&self.session);
+        let refused = |why: &str| Fail("MountRefused", format!("{u} belongs to another session: {why}"));
+        for _ in 0..2 {
+            match read_marker(sessions, marker).map_err(|why| refused(&why))? {
+                Some(have) if have == want => return Ok(()),
+                Some(_) => return Err(refused("its marker names another session")),
+                // A read-only mount writes nothing: it goes on, and the folder stays unadopted for the next rw mount.
+                None if !self.writable => return Ok(()),
+                None => match write_marker(sessions, marker, &want, false) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return fail("Failed", format!("{SESSIONS}/{marker} could not be made: {e}")),
+                },
+            }
+        }
+        Err(refused("its marker was removed while this mount read it"))
     }
 
     /// The mount's facts as `mount` answers them.
@@ -1371,6 +1578,23 @@ mod tests {
                 assert_eq!(left, want, "mkdir {k} failed (other: {other})");
             }
         }
+    }
+
+    #[test]
+    fn a_create_refused_after_it_succeeded_removes_its_folder_and_marker_by_their_final_names() {
+        // The session refuses a mount after `open` (Busy, an overlap) by undoing what it made: the folder, renamed
+        // into place from its temporary name, and its marker must both go, another session's folder staying.
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(proj.join("window-ml-files/other/attached")).unwrap();
+        let roots = [proj.clone()];
+        let l = Limits { reserved: vec![], home: None, forbidden: vec![], roots: &roots };
+        let given = proj.to_str().unwrap();
+        let (_m, made) =
+            Mount::open("m1".into(), "s".into(), given, true, Some("window-ml-files/s1"), true, &l, &[]).unwrap();
+        assert!(proj.join("window-ml-files/s1/attached").is_dir() && proj.join("window-ml-files/s1.session").is_file());
+        made.undo();
+        assert_eq!(walkdir(&proj), ["window-ml-files", "window-ml-files/other", "window-ml-files/other/attached"]);
     }
 
     fn walkdir(root: &Path) -> Vec<String> {

@@ -566,20 +566,58 @@ session's own folder, and every `stat` reports `inUploads` and `inAttached` for 
 included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
-`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`); any other string
-is `BadRequest`, with or without `create`. `window-ml-files/`, the session's folder, and its `attached/` and `agent/`
-are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one included), a file or anything else in any of
-those places is `MountRefused`, and nothing is made through it. The sessions folder, the session's folder and
-`attached/` are held by device and inode from that mount on (H6), a remade one included.
+`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`, not ending in
+`.session` and not starting with `.wmlhost-put-`, both as a case-insensitive volume compares names, at most 247 bytes so
+its marker's name fits in 255); any other string is `BadRequest`, with or without `create`. Both ends are compared after
+folding ASCII case, `ſ` (U+017F) to `s`, `ß` and `ẞ` to `ss`, and the Latin ligatures (U+FB00 to U+FB06) to their
+letters: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and `.WMLHOST-PUT-…` or
+`.wmlhoﬆ-put-…` is a temporary name. A sweep of every code point there found no other character that folds onto these
+letters and none it ignores. The prefix keeps a create's temporary folder (below), in flight or left by a crash, from
+being mounted, or adopted, by name. A name holding a character some volume drops or rewrites is `BadRequest` too, before
+the filesystem: the ones case-insensitive HFS+ ignores (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF)
+and the private-use range macOS maps to characters FAT and exFAT cannot store (U+F001 to U+F029; U+F029 is stored as
+`.`). Stated limit: the fold and this list are measured on APFS, HFS+, exFAT and FAT32 only; multi-character sequences
+and other filesystems (SMB and NFS shares, ext4 with casefolding, NTFS) are not swept. `window-ml-files/`, the session's
+folder, and its `attached/` and `agent/` are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one
+included), a file or anything else in any of those places is `MountRefused`, and nothing is made through it. The
+sessions folder, the session's folder and `attached/` are held by device and inode from that mount on (H6), a remade one
+included.
 
-- **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then the session's folder with
-  `mkdirat`, then `attached/` and `agent/` in it. A session's folder that is already there, whatever it is, is `Exists`
+- **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then, holding an exclusive
+  `flock` on it, the session's folder under a temporary name (`.wmlhost-put-dir-<hex>`) with `attached/` and `agent/`
+  in it, then its owner marker (below), then renames the folder into place without replacing. A session's folder that
+  is already there, whatever it is, is `Exists`
   and is not adopted: the worker picks the name's next suffix (`-2`, `-3`) and asks again. A call that fails part-way,
   or is refused after the folder was made (`Busy`, an overlap), removes the directories it made, each only while
-  empty. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
+  empty, and the marker it wrote. `create` without `uploads` is `BadRequest`; on a `"ro"` mount it is `EROFS`, since making a folder is a write.
 - **Without `create`** the call mounts the session's existing folder again. A missing `window-ml-files/` or session's
   folder is `FolderGone`: the worker makes a new folder and tells the person the old one is gone. A missing `attached/`
-  or `agent/` is remade, empty (on a `"ro"` mount, `EROFS` instead).
+  or `agent/` is remade, empty (on a `"ro"` mount, `EROFS` instead), after the marker check below.
+- **The owner marker** (window-ml's FILE_ATTACHMENTS.md, H19). A folder's name carries only six characters of the
+  session id, so two sessions can reach one folder by name. The file `window-ml-files/<name>.session`, beside the
+  folder and never in it, holds the SHA-256 of the `session` argument in lowercase hex and a newline: never the id
+  itself. `/files`, the listing and the sync walk the folder, so none of them sees it.
+  - A `create` writes it before its folder takes the name, by a temp file and a rename, replacing a marker already
+    there: no folder had the name, so that marker is stale. So a folder never stands beside a marker that is not its
+    own, and a remount from the stale marker's session finds no folder (`FolderGone`). A marker that cannot be written
+    fails the create (`Failed`) and removes the temporary folder. The `flock` keeps two creates of one name from
+    interleaving their markers; a filesystem with no `flock` creates unlocked, and there the loser of such a race can
+    leave the winner's folder with no marker, adopted by its next `"rw"` mount. On a filesystem that rejects the
+    no-replace flag, the rename checks the name is absent and then renames: with the `flock` held, that can replace only
+    an empty directory something other than a create made at the name in between.
+  - A crash part-way leaves a temporary folder, which a session's folder name never reaches (the prefix is
+    `BadRequest`), or a marker with no folder, which is the stale case above: the next create of that name replaces it,
+    and a remount finds no folder.
+  - A remount opens it with `O_NOFOLLOW | O_NONBLOCK` from the held `window-ml-files/`, reads at most 66 bytes, and
+    goes on only when they are exactly this session's line. Another session's digest, the id in the clear, any other
+    content, a symlink (to the right content included) or anything but a regular file is `MountRefused`, "…
+    belongs to another session", and nothing is written.
+  - A folder with no marker (made before H19) is adopted once by its first `"rw"` mount: the marker is written
+    create-only (a temp file renamed with no-replace), and a mount that loses that race reads the winner's marker and
+    decides as above. A `"ro"` mount writes nothing and adopts nothing: it mounts the folder and leaves it unadopted.
+  - Stated limits: the marker is no boundary against a program, since anything under `ml.sh` with the project mounted
+    `"rw"` can write in `window-ml-files/`, the marker included. After adoption the first session to mount keeps the
+    folder; an unadopted folder is open to a read-only mount by any session.
 - **The exclude line.** Only a `create` that succeeds, and only when the line is absent, appends to the `info/exclude`
   git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
   work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
@@ -1043,7 +1081,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
-| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs |
+| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs; a remount whose folder's owner marker is not this session's (H19) |
 | `UnknownMount` | a mount call naming a mount this session does not hold (another session's included), a `commit` whose mount is gone, or a `spawn` whose `files` names one |
 | `MountReplaced` | a mount call whose mount path no longer names the folder held (H3) |
 | `ChangedSinceJudged` | `fetch`/`store`/`commit`/`remove`/`rename`: the file is not what the `basis` judged (absent, different, or no basis where one is needed); a `store`'s target appeared or changed before its commit |

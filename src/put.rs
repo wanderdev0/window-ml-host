@@ -362,6 +362,21 @@ pub fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> Result<(), rusti
     link_unlink(dir, from, to)
 }
 
+/// [`rename_noreplace`] for a directory, which `link` cannot stand in for. Where the flag is missing, the name is checked
+/// absent and the directory renamed: an empty directory made at the name between the two is replaced.
+pub fn rename_noreplace_dir(dir: &OwnedFd, from: &str, to: &str) -> Result<(), rustix::io::Errno> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    match rustix::fs::renameat_with(dir, from, dir, to, rustix::fs::RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => {}
+        other => return other,
+    }
+    match rustix::fs::statat(dir, to, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => rustix::fs::renameat(dir, from, dir, to),
+        Ok(_) => Err(rustix::io::Errno::EXIST),
+        Err(e) => Err(e),
+    }
+}
+
 /// The fallback of [`rename_noreplace`].
 fn link_unlink(dir: &OwnedFd, from: &str, to: &str) -> Result<(), rustix::io::Errno> {
     rustix::fs::linkat(dir, from, dir, to, AtFlags::empty())?;

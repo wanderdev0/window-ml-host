@@ -200,7 +200,7 @@ struct Uploads {
 }
 
 /// The session folder's name in an `uploads`, which has one shape: `window-ml-files/<one component>`, the component
-/// [`in_alphabet`], not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for
+/// `in_alphabet`, not ending in [`MARKER_SUFFIX`] as a case-insensitive volume compares names, and short enough for
 /// its marker's name to fit in 255 bytes. Anything else is `BadRequest`, on a create and on a remount alike. The arms
 /// after the alphabet's stay as defence in depth: with the alphabet checked first, only the suffix arm (`x.session`
 /// is in it) and the length arm can still fire.

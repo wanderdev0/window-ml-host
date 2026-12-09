@@ -1858,6 +1858,41 @@ mod tests {
         assert!(s2.join("n-2.session").exists(), "no marker name was found, so none is removed");
     }
 
+    #[test]
+    fn an_undo_leaves_a_file_the_create_did_not_make_under_the_found_marker_name() {
+        // Between the read-back and the undo the marker's found name comes to hold another file: it is not the
+        // create's by device and inode, so it stays.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::write(sessions.join("n-1.keep"), b"foreign").unwrap();
+        std::fs::rename(sessions.join("n-1.keep"), sessions.join("n-1.session")).unwrap();
+        undo_found(
+            &open_sessions(&sessions),
+            Some(OsStr::new("n-1")),
+            folder,
+            &subs,
+            Some(OsStr::new("n-1.session")),
+            marker,
+        );
+        assert_eq!(std::fs::read(sessions.join("n-1.session")).unwrap(), b"foreign");
+        assert!(!sessions.join("n-1").exists(), "the create's folder, by device and inode, goes");
+    }
+
+    #[test]
+    fn an_undo_leaves_an_empty_folder_the_create_did_not_make_inside_its_folder() {
+        // Only the two folders the create made are removed from inside it: another empty one stays, and so does the
+        // create's folder that holds it.
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("window-ml-files");
+        let (folder, subs, marker) = made_folder(&sessions, "n-1");
+        std::fs::create_dir(sessions.join("n-1/extra")).unwrap();
+        undo_found(&open_sessions(&sessions), Some(OsStr::new("n-1")), folder, &subs, None, marker);
+        assert!(sessions.join("n-1/extra").is_dir(), "an empty folder the create did not make");
+        assert!(!sessions.join("n-1/agent").exists(), "the empty one the create made goes");
+        assert!(!sessions.join("n-1/attached").exists(), "and the other");
+    }
+
     fn walkdir(root: &Path) -> Vec<String> {
         let mut out = Vec::new();
         let mut todo = vec![root.to_path_buf()];

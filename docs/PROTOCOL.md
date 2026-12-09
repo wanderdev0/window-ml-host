@@ -566,22 +566,29 @@ session's own folder, and every `stat` reports `inUploads` and `inAttached` for 
 included).
 
 **The session's folder** (window-ml's FILE_ATTACHMENTS.md, "One folder per session", H16). `uploads` has one shape,
-`window-ml-files/<name>`, `<name>` one path component (not empty, not only dots, no NUL, `\` or `/`, not ending in
-`.session` and not starting with `.wmlhost-put-`, both as a case-insensitive volume compares names, at most 247 bytes so
-its marker's name fits in 255); any other string is `BadRequest`, with or without `create`. Both ends are compared after
-folding ASCII case, `ſ` (U+017F) to `s`, `ß` and `ẞ` to `ss`, and the Latin ligatures (U+FB00 to U+FB06) to their
-letters: on APFS `x.SESSION`, `x.ſession` and `x.seßion` are each the marker of `x`, and `.WMLHOST-PUT-…` or
-`.wmlhoﬆ-put-…` is a temporary name. A sweep of every code point there found no other character that folds onto these
-letters and none it ignores. The prefix keeps a create's temporary folder (below), in flight or left by a crash, from
-being mounted, or adopted, by name. A name holding a character some volume drops or rewrites is `BadRequest` too, before
-the filesystem: the ones case-insensitive HFS+ ignores (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF)
-and the private-use range macOS maps to characters FAT and exFAT cannot store (U+F001 to U+F029; U+F029 is stored as
-`.`). Stated limit: the fold and this list are measured on APFS, HFS+, exFAT and FAT32 only; multi-character sequences
-and other filesystems (SMB and NFS shares, ext4 with casefolding, NTFS) are not swept. `window-ml-files/`, the session's
-folder, and its `attached/` and `agent/` are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a dangling one
-included), a file or anything else in any of those places is `MountRefused`, and nothing is made through it. The
-sessions folder, the session's folder and `attached/` are held by device and inode from that mount on (H6), a remade one
-included.
+`window-ml-files/<name>`, `<name>` one path component. A session folder's name is ASCII `[A-Za-z0-9._-]`, starts with a
+letter or digit, does not end in `.`, and is at most 247 bytes so its marker's name fits in 255; any other name is
+`BadRequest` on a create and on a remount, before the filesystem, so a folder made by hand with another name is not
+mounted as a session's folder. Every name the worker makes is in this alphabet (a date, a slug of `[a-z0-9-]`, an id of
+`[a-z0-9]` and a numeric suffix, joined by `-`), and so is every name it records. Within it, a name ending in `.session`
+in any ASCII case is `BadRequest` too, since on a case-insensitive volume `x.SESSION` is the marker of `x`. The rules
+from before the alphabet stay behind it: no name starting with `.wmlhost-put-` (the alphabet's first character already
+refuses it), and the suffix and prefix compared after folding `ſ`, `ß`, `ẞ` and the Latin ligatures as APFS does, and no
+character HFS+ ignores or macOS maps for FAT and exFAT (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF,
+U+F001 to U+F029); none of these can reach them now. After a create's rename, with the `flock` still held, the host
+reads `window-ml-files/` back and finds the entry that is the folder it made, by device and inode: its name must be
+exactly the bytes asked for, and the marker's exactly `<name>.session`. Otherwise the create is `NameRewritten`, and
+what it made is removed by the names the read-back found, each only while it is still what the create made (`rmdir` and
+`unlink`, never recursive, so a folder something was put in stays). A remount does the same read-back for the folder it
+opened, before the marker is read: a folder shown under other bytes (on a case-insensitive volume, `notes` opening
+`Notes`) is `NameRewritten`, and nothing is written. Stated limit: what this does not cover is a volume that stores the
+exact bytes but treats two names in the alphabet as one under a rule other than ASCII case folding. None is known to us
+on APFS, HFS+, exFAT and FAT32, the volumes the fold was measured on; SMB and NFS shares, ext4 with casefolding and NTFS
+are not checked. Such a collision answers `Exists`, as a case-insensitive volume's does. `window-ml-files/`, the
+session's folder, and its `attached/` and `agent/` are each opened with `O_NOFOLLOW | O_DIRECTORY`: a symlink (a
+dangling one included), a file or anything else in any of those places is `MountRefused`, and nothing is made through
+it. The sessions folder, the session's folder and `attached/` are held by device and inode from that mount on (H6), a
+remade one included.
 
 - **`create: true`** is a new session. It makes `window-ml-files/` when it is absent, then, holding an exclusive
   `flock` on it, the session's folder under a temporary name (`.wmlhost-put-dir-<hex>`) with `attached/` and `agent/`
@@ -1078,6 +1085,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
 | `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
 | `Exists` | `commit` without `replace`: a file is at the target now; an attach `store`: something is at `attached/<handle>/<name>`; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
+| `NameRewritten` | `mount` with `uploads`: the read-back of `window-ml-files/` shows the session's folder, or after a create its marker, under other bytes than asked; a create removes what it made first, a remount writes nothing |
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |

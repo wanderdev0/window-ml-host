@@ -1854,7 +1854,7 @@ fn a_remount_by_the_same_session_holds_and_by_another_is_refused_and_writes_noth
     std::fs::remove_dir(e.proj.join(F).join("agent")).unwrap();
     let before = snapshot(&e.proj);
     let err = mount_u(&mut e, "s2", "rw", F, false).unwrap_err();
-    assert_eq!(err["code"], "MountRefused");
+    assert_eq!(err["code"], "FolderTaken");
     assert!(err["message"].as_str().unwrap().contains(&format!("{F} belongs to another session")), "{err}");
     assert_eq!(snapshot(&e.proj), before, "a refused remount wrote");
     mount_u(&mut e, "s1", "rw", F, false).unwrap();
@@ -1869,8 +1869,8 @@ fn a_folder_with_no_marker_is_adopted_by_its_first_rw_mount_and_refused_to_the_n
     std::fs::create_dir_all(e.proj.join(F).join("agent")).unwrap();
     mount_u(&mut e, "s1", "rw", F, false).unwrap();
     assert_eq!(std::fs::read(e.proj.join(format!("{F}.session"))).unwrap(), digest_line("s1"));
-    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", F, false)), "MountRefused");
-    assert_eq!(refused_code(mount_u(&mut e, "s2", "ro", F, false)), "MountRefused");
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", F, false)), "FolderTaken");
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "ro", F, false)), "FolderTaken");
     e.h.close();
 }
 
@@ -1913,12 +1913,12 @@ fn two_hosts_adopting_one_folder_at_once_leave_one_marker_and_refuse_the_other()
         let marker = std::fs::read(proj.join(format!("{u}.session")));
         match (ra, rb) {
             (Ok(m), Err(r)) => {
-                assert_eq!(r["code"], "MountRefused", "round {i}");
+                assert_eq!(r["code"], "FolderTaken", "round {i}");
                 assert_eq!(marker.unwrap(), digest_line("sa"), "round {i}");
                 a.h.ok("unmount", json!({ "session": "sa", "mount": m["id"] }));
             }
             (Err(r), Ok(m)) => {
-                assert_eq!(r["code"], "MountRefused", "round {i}");
+                assert_eq!(r["code"], "FolderTaken", "round {i}");
                 assert_eq!(marker.unwrap(), digest_line("sb"), "round {i}");
                 b.ok("unmount", json!({ "session": "sb", "mount": m["id"] }));
             }
@@ -1977,8 +1977,8 @@ fn a_remount_from_a_stale_markers_session_never_mounts_the_folder_a_create_is_ma
             (ta.join().unwrap(), tb.join().unwrap())
         });
         let m = ra.unwrap_or_else(|r| panic!("round {i}: the create failed: {r}"));
-        assert!(codes.iter().all(|c| c == "FolderGone" || c == "MountRefused"), "round {i}: {codes:?}");
-        assert_eq!(codes.last().unwrap(), "MountRefused", "round {i}: after the create, the marker is sa's");
+        assert!(codes.iter().all(|c| c == "FolderGone" || c == "FolderTaken"), "round {i}: {codes:?}");
+        assert_eq!(codes.last().unwrap(), "FolderTaken", "round {i}: after the create, the marker is sa's");
         assert_eq!(std::fs::read(proj.join(format!("{u}.session"))).unwrap(), digest_line("sa"), "round {i}");
         a.h.ok("unmount", json!({ "session": "sa", "mount": m["id"] }));
     }
@@ -2090,7 +2090,7 @@ fn a_crash_part_way_through_a_create_leaves_nothing_a_session_mounts() {
     let m = mount_u(&mut e, "s1", "rw", F, true).unwrap();
     assert_eq!(std::fs::read(e.proj.join(format!("{F}.session"))).unwrap(), digest_line("s1"));
     e.h.ok("unmount", json!({ "session": "s1", "mount": m["id"] }));
-    assert_eq!(refused_code(mount_u(&mut e, "s-crashed", "rw", F, false)), "MountRefused");
+    assert_eq!(refused_code(mount_u(&mut e, "s-crashed", "rw", F, false)), "FolderTaken");
     mount_u(&mut e, "s1", "rw", F, false).unwrap();
     // The leftover is not a session's folder by its own name either: a rw remount of it is refused, nothing adopted.
     let leftover = "window-ml-files/.wmlhost-put-dir-0a1b2c3d";
@@ -2208,7 +2208,7 @@ fn a_marker_that_is_not_this_sessions_digest_line_is_refused_and_nothing_is_writ
         let marker = e.proj.join(format!("{F}.session"));
         std::fs::write(&marker, &bytes).unwrap();
         let before = snapshot(&e.proj);
-        assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", F, false)), "MountRefused", "{what}");
+        assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", F, false)), "FolderTaken", "{what}");
         assert_eq!(snapshot(&e.proj), before, "{what}: a refused remount wrote");
         e.h.close();
     }
@@ -2248,7 +2248,7 @@ fn a_marker_that_is_a_link_a_folder_or_a_fifo_is_refused_without_following_or_bl
         });
         assert!(!blocked, "{shape}: reading the marker blocked");
         let err = r.unwrap_err();
-        assert_eq!(err["code"], "MountRefused", "{shape}");
+        assert_eq!(err["code"], "FolderTaken", "{shape}");
         let why = if shape.ends_with("link") || shape == "dangling" { "is a symlink" } else { "is not a regular file" };
         assert!(err["message"].as_str().unwrap().ends_with(why), "{shape}: {err}");
         assert_eq!(snapshot(&e.proj), before, "{shape}: a refused remount wrote");
@@ -2444,7 +2444,7 @@ fn upgrade_a_folder_the_previous_build_made_still_mounts_and_a_hand_made_one_out
     let v = mount_u(&mut e, "s1", "rw", u, false).unwrap();
     assert_eq!(v["uploads"], u);
     assert_eq!(snapshot(&e.proj), before, "the remount wrote nothing");
-    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", u, false)), "MountRefused");
+    assert_eq!(refused_code(mount_u(&mut e, "s2", "rw", u, false)), "FolderTaken");
     assert_eq!(refused_code(mount_u(&mut e, "s1", "rw", hand, false)), "BadRequest");
     assert_eq!(snapshot(&e.proj), before, "the hand-made folder and its marker are untouched");
     // The default: a mount with no uploads is as it was.

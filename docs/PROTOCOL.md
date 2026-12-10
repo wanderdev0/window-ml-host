@@ -617,8 +617,9 @@ remade one included.
     and a remount finds no folder.
   - A remount opens it with `O_NOFOLLOW | O_NONBLOCK` from the held `window-ml-files/`, reads at most 66 bytes, and
     goes on only when they are exactly this session's line. Another session's digest, the id in the clear, any other
-    content, a symlink (to the right content included) or anything but a regular file is `MountRefused`, "…
-    belongs to another session", and nothing is written.
+    content, a symlink (to the right content included) or anything but a regular file is `FolderTaken`, and nothing
+    is written. It is a code of its own, not `MountRefused`, so the worker tells a folder that is another session's
+    (it makes a new one under the next free name) from a shape on the disk (it reports it), by the code alone.
   - A folder with no marker (made before H19) is adopted once by its first `"rw"` mount: the marker is written
     create-only (a temp file renamed with no-replace), and a mount that loses that race reads the winner's marker and
     decides as above. A `"ro"` mount writes nothing and adopts nothing: it mounts the folder and leaves it unadopted.
@@ -1089,7 +1090,8 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |
 | `NotADirectory` | a mount call: a file where a directory is needed on the path |
 | `NotFound` | `list`: a directory on the path does not exist |
-| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs; a remount whose folder's owner marker is not this session's (H19) |
+| `MountRefused` | `mount`: not an existing directory, or at, under or above something no mount may reach (reserved cell paths, home or above, the browser's and the host's state, another mount of the session), or outside every root; a symlink, a file or anything but a directory where `window-ml-files/`, the session's folder, `attached/` or `agent/` belongs |
+| `FolderTaken` | `mount` without `create`: the session's folder's owner marker is not this session's line (another session's digest, any other content, a symlink, anything but a regular file), H19; nothing is written, and the worker makes a new folder under the next free name |
 | `UnknownMount` | a mount call naming a mount this session does not hold (another session's included), a `commit` whose mount is gone, or a `spawn` whose `files` names one |
 | `MountReplaced` | a mount call whose mount path no longer names the folder held (H3) |
 | `ChangedSinceJudged` | `fetch`/`store`/`commit`/`remove`/`rename`: the file is not what the `basis` judged (absent, different, or no basis where one is needed); a `store`'s target appeared or changed before its commit |

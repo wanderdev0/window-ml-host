@@ -736,11 +736,11 @@ impl Mount {
     /// H19: a remount goes on only when the folder's marker names this session. A folder with no marker (made before
     /// H19) is adopted once, create-only; when another mount wrote a marker first, it is read again and decided the
     /// same way. Anything else (another session's digest, any other content, a symlink, not a regular file) is
-    /// `MountRefused`, and nothing is written. A read-only mount never writes the marker: it mounts an unadopted folder
+    /// `FolderTaken`, and nothing is written. A read-only mount never writes the marker: it mounts an unadopted folder
     /// without adopting it.
     fn own(&self, sessions: &OwnedFd, marker: &str, u: &str) -> Result<(), Fail> {
         let want = marker_bytes(&self.session);
-        let refused = |why: &str| Fail("MountRefused", format!("{u} belongs to another session: {why}"));
+        let refused = |why: &str| Fail("FolderTaken", format!("{u} belongs to another session: {why}"));
         for _ in 0..2 {
             match read_marker(sessions, marker).map_err(|why| refused(&why))? {
                 Some(have) if have == want => return Ok(()),

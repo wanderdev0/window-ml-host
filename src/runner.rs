@@ -362,7 +362,7 @@ mod tests {
     fn a_sample_after_the_call_exited_and_before_its_reap_keeps_the_cpu_time_done_reports() {
         use std::os::unix::process::CommandExt;
         let mut c = std::process::Command::new("perl")
-            .args(["-e", "my $t = time + 1; while (time < $t) {}"])
+            .args(["-MTime::HiRes=time", "-e", "my $t = time + 0.5; while (time < $t) {}"])
             .process_group(0)
             .spawn()
             .unwrap();

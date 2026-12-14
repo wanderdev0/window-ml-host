@@ -368,10 +368,12 @@ mod tests {
             .unwrap();
         let pgid = c.id();
         let meter = Meter::default();
-        // Sampled while it runs, as the watchdog does, then once more after it exited but before it is reaped: the
-        // window in which a zombie drops out of the members on macOS, and the live figure falls with it on Linux too
-        // once it is reaped.
-        while procs::start_time(pgid).is_some() {
+        // Sampled for a fixed second, as the watchdog does: through the half second it runs, then while it has exited
+        // but is not yet reaped, the window in which a zombie drops out of the members on macOS. The loop is bounded
+        // by time, never by the process: Linux keeps a zombie's start time until the reap, so waiting for it to go
+        // would never end. Then once more after the reap, when the live figure falls on every system.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < until {
             meter.sample(follow(pgid, &meter.tracked()));
             std::thread::sleep(WATCH_EVERY);
         }

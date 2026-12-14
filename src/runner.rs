@@ -33,6 +33,13 @@ pub struct Meter {
     pub peak: AtomicU64,
     /// The CPU time of the members at the last sample ([`procs::cpu_ns`]), in milliseconds: measured, never bounded.
     pub cpu_ms: AtomicU64,
+    /// The highest [`Self::cpu_ms`] any sample saw: what `done` reports. This is the call's CPU time as far as the
+    /// samples saw it only because CPU time never decreases over a call's life: a lower sample is one that missed
+    /// members, never one where the call spent less. The last sample can see no members at all when it lands between
+    /// the call's exit and its reap (on macOS a zombie has no start time, so [`follow`] drops it), and the live figure
+    /// falls whenever a member exits. A call that exits between samples still under-reports by what it spent after
+    /// the last one.
+    pub cpu_peak_ms: AtomicU64,
     /// The call's members at the last sample, each with its start time ([`follow`]): what a kill reaches besides the
     /// group, once a descendant that left it has been reparented away from the call.
     tracked: Mutex<Vec<(u32, u64)>>,
@@ -56,6 +63,7 @@ impl Meter {
         let bytes = members.iter().filter_map(|(p, _)| procs::footprint(*p)).sum();
         let cpu: u64 = members.iter().filter_map(|(p, _)| procs::cpu_ns(*p)).sum();
         self.cpu_ms.store(cpu / 1_000_000, Ordering::Relaxed);
+        self.cpu_peak_ms.fetch_max(cpu / 1_000_000, Ordering::Relaxed);
         *self.tracked.lock().unwrap() = members;
         self.record(bytes);
         bytes
@@ -262,7 +270,7 @@ pub async fn finish(
         cancelled,
         killed,
         peak_footprint: meter.peak.load(Ordering::Relaxed),
-        cpu_ms: meter.cpu_ms.load(Ordering::Relaxed),
+        cpu_ms: meter.cpu_peak_ms.load(Ordering::Relaxed),
         memory_bound,
         duration_ms: started.elapsed().as_millis() as u64,
         stdout,
@@ -347,6 +355,32 @@ fn signal_name(n: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- the CPU time a call's done reports ---
+
+    #[test]
+    fn a_sample_after_the_call_exited_and_before_its_reap_keeps_the_cpu_time_done_reports() {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("perl")
+            .args(["-e", "my $t = time + 1; while (time < $t) {}"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = c.id();
+        let meter = Meter::default();
+        // Sampled while it runs, as the watchdog does, then once more after it exited but before it is reaped: the
+        // window in which a zombie drops out of the members on macOS, and the live figure falls with it on Linux too
+        // once it is reaped.
+        while procs::start_time(pgid).is_some() {
+            meter.sample(follow(pgid, &meter.tracked()));
+            std::thread::sleep(WATCH_EVERY);
+        }
+        c.wait().unwrap();
+        meter.sample(follow(pgid, &meter.tracked()));
+        assert_eq!(meter.cpu_ms.load(Ordering::Relaxed), 0, "the live figure is the time of what is alive");
+        let peak = meter.cpu_peak_ms.load(Ordering::Relaxed);
+        assert!(peak > 0, "done reports the highest the call reached: {peak} ms");
+    }
 
     // --- killing a call's tree: a pid is never trusted alone ---
 

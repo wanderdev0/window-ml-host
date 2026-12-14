@@ -955,7 +955,7 @@ An `offset` past the end returns zero bytes with `eof: true`. Bytes, not text: o
   "timedOut": false, "cancelled": false, "durationMs": 31,
   "killed": null,                             // "oom": past its memory bound, the whole call was killed (SIGKILL, no grace)
   "peakFootprint": 61865984, "memoryBound": 4294967296,      // bytes; the peak the watchdog measured
-  "cpuMs": 31,                                               // CPU time at the watchdog's last sample (`status`)
+  "cpuMs": 31,                                               // the largest CPU time the watchdog sampled (below)
   "envelope": { "write": "today", "exec": "any" },           // the scope the host APPLIED ("today" when the worker sent none)
   "protectedChanged": [],                                    // protected names that changed during the call (below)
   "stdout": { "ptr": "out:…", "size": 812, "sha256": "…", "truncated": false },   // { "piped": true } for a non-last `pipe` stage
@@ -964,6 +964,13 @@ An `offset` past the end returns zero bytes with `eof: true`. Bytes, not text: o
             "summary": "edited a.py (+3 −1); deleted old.log", "fromHead": false },
   "listing": { "entries": [ … ], "truncated": false } }     // with `files` naming a session's folder; see "The session folder's listing"
 ```
+
+`done`'s `cpuMs` is the largest CPU time any of the watchdog's samples saw, not a final reading. A call's CPU time
+never decreases over its life, so the largest sample is the latest the host saw while the call's members were all
+there. A later sample can see less: a member that exited took its time with it, or, on macOS, the call was between its
+exit and its reap, when a process has no start time and is no longer counted as a member. A call that exits between two
+samples still under-reports by what it spent after the last one, up to one interval (100 ms) of CPU per member, and a
+call shorter than one interval can report 0. `status`'s `cpuMs` stays the live figure of the last sample.
 
 A non-last stage of a `pipe` has `"stdout": { "piped": true }`: its output went to the next stage and nothing of it is
 held. A stream the host could not keep (the disk filled, say) is `{ "error": "…" }` instead of a pointer. A sandboxed call

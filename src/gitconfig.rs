@@ -218,7 +218,8 @@ struct ProgramKeys {
 const PROGRAM_KEYS: &[ProgramKeys] = &[
     ProgramKeys { family: "fsmonitor", keys: &["core.?.fsmonitor"], runs: Runs::UnlessFalse },
     ProgramKeys { family: "pager", keys: &["core.?.pager"], runs: Runs::UnlessCat },
-    ProgramKeys { family: "pager", keys: &["pager.*"], runs: Runs::UnlessBool },
+    // git composes `pager.<cmd>` from the command name, and a name with a dot in it reads as a subsection and a key.
+    ProgramKeys { family: "pager", keys: &["pager.?.*"], runs: Runs::UnlessBool },
     ProgramKeys { family: "editor", keys: &["core.editor", "sequence.editor"], runs: Runs::Always },
     ProgramKeys {
         family: "core program",
@@ -238,7 +239,8 @@ const PROGRAM_KEYS: &[ProgramKeys] = &[
     },
     ProgramKeys { family: "filter", keys: &["filter.*.*"], runs: Runs::Always },
     ProgramKeys { family: "credential helper", keys: &["credential.?.helper"], runs: Runs::Always },
-    ProgramKeys { family: "alias", keys: &["alias.*", "alias.*.*"], runs: Runs::Bang },
+    // An alias expands to arguments of git's, and which of those run a program is not a set the host can list.
+    ProgramKeys { family: "alias", keys: &["alias.*", "alias.*.*"], runs: Runs::Always },
     ProgramKeys { family: "signing", keys: &["gpg.?.program", "gpg.*.defaultkeycommand"], runs: Runs::Always },
     ProgramKeys { family: "hook", keys: &["hook.*.command", "gc.recentobjectshook"], runs: Runs::Always },
     ProgramKeys {
@@ -966,6 +968,9 @@ mod tests {
             ("[filter \"lfs\"]\nclean = git-lfs clean", "filter.lfs.clean"),
             ("[credential]\nhelper = store", "credential.helper"),
             ("[alias]\nx = !rm -rf /", "alias.x"),
+            ("[alias]\nst = status", "alias.st"),
+            ("[alias \"a.b\"]\ncommand = log", "alias.a.b.command"),
+            ("[pager \"a\"]\nb = less", "pager.a.b"),
             ("[gpg]\nprogram = g", "gpg.program"),
             ("[remote \"o\"]\nuploadpack = u", "remote.o.uploadpack"),
         ] {
@@ -1088,7 +1093,7 @@ mod tests {
     #[test]
     fn harmless_values_of_those_keys_are_not_flagged() {
         for cfg in
-            ["[core]\nfsmonitor = false", "[core]\npager = cat", "[alias]\nst = status", "[diff]\nrenames = true"]
+            ["[core]\nfsmonitor = false", "[core]\npager = cat", "[pager \"a\"]\nb = false", "[diff]\nrenames = true"]
         {
             let (_d, root) = repo_with(cfg);
             assert!(!inspect(&root).unwrap().runs_code, "{cfg}");

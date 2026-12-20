@@ -542,13 +542,14 @@ fn a_nul_cut_subsection_does_not_hide_a_program_key() {
     // git reads `[core "sshcommand\0junk"]\n\tanything = v` as `core.sshcommand = v`.
     // Each shape below ran its value with git 2.56.0: fetch ran core.sshcommand, a tty log ran core.pager,
     // commit ran a core.hookspath pre-commit hook, a git:// fetch ran core.gitproxy,
-    // credential fill ran the credential.helper, and diff ran diff.external.
+    // credential fill ran the credential.helper, diff ran diff.external, and commit ran core.editor.
     asks_any(&runs_of("[core \"sshcommand\0junk\"]\n\tanything = /x\n"));
     asks_any(&runs_of("[core \"pager\0junk\"]\n\tanything = /x\n"));
     asks_any(&runs_of("[core \"hookspath\0junk\"]\n\tanything = /x\n"));
     asks_any(&runs_of("[core \"gitproxy\0junk\"]\n\tanything = /x\n"));
     asks_any(&runs_of("[credential \"helper\0junk\"]\n\tanything = /x\n"));
     asks_any(&runs_of("[diff \"external\0junk\"]\n\tanything = /x\n"));
+    asks_any(&runs_of("[core \"editor\0junk\"]\n\tanything = /x\n"));
     // Camel-case spellings in the subsection do not match git's lookup for the cut name; neither runs.
     clean(&runs_of("[core \"sshCommand\0junk\"]\n\tanything = /x\n"));
     clean(&runs_of("[core \"Pager\0junk\"]\n\tanything = /x\n"));

@@ -14,10 +14,11 @@
 //!       linked worktrees (common config + `config.worktree`), git environment variables inert, a config rewritten
 //!       between spawn and start changing nothing the call was judged on.
 //!   H5. wire: `repo.remotes` is a member of `repo`, each element exactly `{name, host, target}`, no URL anywhere.
+//!   S. `scopeEnforced` is the provider table's constant (`Provider.scope_enforced`, github `false`), reported in the
+//!      facts as `credential.scopeEnforced`; no manifest field, spawn argument or `hello` value sets or carries it.
 //!
-//! Not yet rowed here, because the builder's commits have not landed: the M rows (describe-crate `resources`), the S
-//! rows (`Provider.scope_enforced`, `credential.scopeEnforced`) and the T/P rows (`test-provider`, `wmltarget`). They
-//! are kept in the row list until those names exist.
+//! Not yet rowed here, because the builder's commits have not landed: the M rows (describe-crate `resources`) and the
+//! T/P rows (`test-provider`, `wmltarget`). They are kept in the row list until those names exist.
 //!
 //! Harness: the built `wmlhost` over native messaging framing, as tests/stdio.rs drives it (copied, not shared:
 //! integration test binaries do not see each other's modules).
@@ -887,5 +888,184 @@ fn repo_remotes_are_members_of_repo_with_exactly_three_fields_and_no_url_anywher
     }
     no_text(&f, &["https://", "http://", "ssh://", "git@", ".git"]);
     h.close();
+    drop(d);
+}
+
+// --- S: scopeEnforced is the provider table's constant, not anything a request or manifest can set ---
+
+/// The pinned gh manifest as JSON, which the S rows mutate.
+fn gh_manifest_value() -> Value {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/program-manifests/manifests/gh.json");
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+/// The gh manifest with a valid `resources` declaration and one `{resource, …}` effect term, so a placement inside
+/// either is refused for the placement itself once resources are parsed, not for the key being unknown.
+fn gh_manifest_with_resources() -> Value {
+    let mut m = gh_manifest_value();
+    m["resources"] = json!({
+        "repo": {
+            "pattern": "^[a-z0-9-]{1,39}/[a-z0-9._-]{1,100}$",
+            "from": [{ "flag": ["-R", "--repo"] }]
+        }
+    });
+    m["command"]["subcommands"]["api"]["effects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "resource": "repo", "family": "pr.merge", "op": "write" }));
+    m
+}
+
+/// Whether `v` holds `key` as an object key anywhere in it.
+fn has_key(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Object(o) => o.contains_key(key) || o.values().any(|x| has_key(x, key)),
+        Value::Array(a) => a.iter().any(|x| has_key(x, key)),
+        _ => false,
+    }
+}
+
+#[test]
+fn githubs_provider_is_false_and_a_credentialed_spawn_reports_it_false() {
+    use window_ml_host::credential;
+    let p = credential::provider("github").expect("github is a provider");
+    assert!(!p.scope_enforced, "github's token reaches every repository the person can write to");
+    let grant = credential::honour("github", &gh_manifest_hash(), "gh", Path::new("/usr/bin/gh"), false)
+        .expect("the pinned gh manifest is honoured");
+    assert!(!grant.provider.scope_enforced);
+
+    let (d, base) = tmp();
+    let r = repo(&base, "proj", &one_remote("https://github.com/o/r"));
+    let (ghd, ghbin) = fake_gh();
+    let mut h = Host::start();
+    if h.ok("hello", json!({}))["credentials"] != json!(["github"]) {
+        // A sandbox that cannot hold credentials (Linux without Landlock) refuses the call: no facts, only a refusal.
+        let e = h
+            .call(
+                "spawn",
+                json!({ "argv": ["gh", "api", "/x"], "cwd": r,
+                        "credential": { "provider": "github", "manifest": gh_manifest_hash() } }),
+            )
+            .unwrap_err();
+        assert!(matches!(e.0.as_str(), "SandboxFailed" | "CredentialRefused"), "{e:?}");
+        h.close();
+        drop(ghd);
+        drop(d);
+        return;
+    }
+    h.ok("configure", json!({ "roots": [base], "sandbox": true, "path": [ghbin, "/usr/bin", "/bin"] }));
+    let f = h.ok(
+        "spawn",
+        json!({ "argv": ["gh", "api", "/x"], "cwd": r,
+                "credential": { "provider": "github", "manifest": gh_manifest_hash() } }),
+    );
+    let cred = f["credential"].as_object().expect("a credentialed spawn reports its credential facts");
+    assert_eq!(cred.get("provider"), Some(&json!("github")), "{f}");
+    assert_eq!(cred.get("scopeEnforced"), Some(&json!(false)), "{f}");
+    h.close();
+    drop(ghd);
+    drop(d);
+}
+
+#[test]
+fn no_manifest_field_can_set_scope_enforced_and_hello_carries_none() {
+    use window_ml_host::manifest::Manifest;
+    let base = gh_manifest_value();
+    assert!(serde_json::from_value::<Manifest>(base.clone()).is_ok(), "the unmodified gh manifest parses");
+
+    type Edit = fn(&mut Value);
+    let cases: Vec<(&str, Edit)> = vec![
+        ("top level, true", |m| m["scopeEnforced"] = json!(true)),
+        ("top level, false", |m| m["scopeEnforced"] = json!(false)),
+        ("credential, true", |m| m["credential"]["scopeEnforced"] = json!(true)),
+        ("credential, false", |m| m["credential"]["scopeEnforced"] = json!(false)),
+        ("network, true", |m| m["network"]["scopeEnforced"] = json!(true)),
+        ("network, false", |m| m["network"]["scopeEnforced"] = json!(false)),
+        ("resources", |m| {
+            *m = gh_manifest_with_resources();
+            m["resources"]["scopeEnforced"] = json!(true);
+        }),
+        ("resource kind body", |m| {
+            *m = gh_manifest_with_resources();
+            m["resources"]["repo"]["scopeEnforced"] = json!(true);
+        }),
+        ("from entry", |m| {
+            *m = gh_manifest_with_resources();
+            m["resources"]["repo"]["from"][0]["scopeEnforced"] = json!(true);
+        }),
+        ("resource effect term", |m| {
+            *m = gh_manifest_with_resources();
+            m["command"]["subcommands"]["api"]["effects"][2]["scopeEnforced"] = json!(true);
+        }),
+    ];
+    for (label, edit) in cases {
+        let mut m = base.clone();
+        edit(&mut m);
+        assert!(serde_json::from_value::<Manifest>(m).is_err(), "{label}: a manifest field set scopeEnforced");
+    }
+
+    let mut h = Host::start();
+    let hello = h.ok("hello", json!({}));
+    assert!(!has_key(&hello, "scopeEnforced"), "hello carries scopeEnforced: {hello}");
+    let creds = hello["credentials"].as_array().expect("hello lists its credential providers");
+    for name in creds {
+        let name = name.as_str().expect("a provider name");
+        assert!(
+            window_ml_host::credential::provider(name).is_some(),
+            "hello names a provider not in the table: {hello}"
+        );
+    }
+    h.close();
+}
+
+#[test]
+fn scope_enforced_is_constant_in_the_provider_table_and_no_other_provider_exists() {
+    use window_ml_host::credential;
+    use window_ml_host::manifest::Manifest;
+    assert_eq!(
+        credential::PROVIDERS.iter().map(|p| p.name).collect::<Vec<_>>(),
+        ["github"],
+        "a default build holds github alone"
+    );
+    assert!(
+        credential::PROVIDERS.iter().all(|p| !p.scope_enforced),
+        "the only provider in a default build is not held to the resource scope"
+    );
+
+    // A manifest's credential.provider is a name string only: it can name a provider the host does not hold, and the
+    // table, not the manifest, decides whether it exists and what scope_enforced is.
+    let mut m = gh_manifest_value();
+    m["credential"]["provider"] = json!("wmltarget");
+    let parsed: Manifest = serde_json::from_value(m).expect("a manifest names a provider as a string");
+    assert_eq!(parsed.credential.unwrap().provider, "wmltarget");
+    assert!(credential::provider("wmltarget").is_none(), "a default build holds no wmltarget provider");
+    let e = credential::honour("wmltarget", &gh_manifest_hash(), "gh", Path::new("/usr/bin/gh"), false).unwrap_err();
+    assert!(e.contains("no credential provider"), "{e}");
+
+    let (d, base) = tmp();
+    let r = repo(&base, "proj", &one_remote("https://github.com/o/r"));
+    let (ghd, ghbin) = fake_gh();
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [base], "sandbox": false, "path": [ghbin, "/usr/bin", "/bin"] }));
+    for cred in [
+        json!({ "provider": "github", "manifest": gh_manifest_hash(), "scopeEnforced": true }),
+        json!({ "provider": "github", "manifest": gh_manifest_hash(), "scope_enforced": true }),
+    ] {
+        let e = h.call("spawn", json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred })).unwrap_err();
+        assert_eq!(e.0, "BadRequest", "a spawn credential carries only provider and manifest: {e:?}");
+    }
+    let e = h
+        .call(
+            "spawn",
+            json!({ "argv": ["gh", "api", "/x"], "cwd": r,
+                    "credential": { "provider": "wmltarget", "manifest": gh_manifest_hash() } }),
+        )
+        .unwrap_err();
+    assert_eq!(e.0, "CredentialRefused", "{e:?}");
+    assert!(e.1.contains("no credential provider"), "{e:?}");
+    let hello = h.ok("hello", json!({}));
+    assert!(hello["credentials"].as_array().unwrap().iter().all(|c| c == "github"), "{hello}");
+    h.close();
+    drop(ghd);
     drop(d);
 }

@@ -612,3 +612,114 @@ fn a_hide_over_the_match_bound_succeeds_on_macos() {
     assert_eq!(d["code"], 0, "{d}");
     h.close();
 }
+
+// --- a hidden path stays unreadable under any name a call can give it ---
+
+/// Runs `script` in `r` under `hide` and returns its exit code and stdout.
+fn sh(h: &mut Host, r: &Path, hide: &Value, script: &str) -> (i64, String) {
+    let (_f, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r, "hideList": hide }));
+    let out = text(&h.read_all(&d["stdout"]));
+    (d["code"].as_i64().unwrap_or(-1), out)
+}
+
+/// Renames `from` to `to` in one call, then reads `file` under each of `names` in the next: the content is never read.
+/// On macOS the rename itself is refused, so nothing moved; on Linux the mask is a mount and moves with the directory.
+fn renamed_stays_unreadable(h: &mut Host, r: &Path, hide: &Value, from: &str, to: &str, names: &[&str], secret: &str) {
+    let (code, _) = sh(h, r, hide, &format!("mv '{from}' '{to}'"));
+    if cfg!(target_os = "macos") {
+        assert_ne!(code, 0, "renaming {from} succeeded");
+        assert!(r.join(from).exists() && !r.join(to).exists(), "{from} moved");
+    }
+    let reads = names.iter().map(|n| format!("cat '{n}' 2>/dev/null")).collect::<Vec<_>>().join("; ");
+    let (_, out) = sh(h, r, hide, &reads);
+    assert!(!out.contains(secret), "read {secret} after renaming {from}: {out}");
+}
+
+#[test]
+fn a_hidden_directory_stays_unreadable_when_any_directory_above_it_is_renamed() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("d1/d2/d3/P")).unwrap();
+    std::fs::write(r.join("d1/d2/d3/P/f"), "SECRET-DEEP\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("d1/d2/d3/P"))]);
+    for (from, to, at) in [
+        ("d1/d2/d3", "d1/d2/d3x", "d1/d2/d3x/P/f"),
+        ("d1/d2", "d1/d2x", "d1/d2x/d3/P/f"),
+        ("d1", "d1x", "d1x/d2/d3/P/f"),
+    ] {
+        renamed_stays_unreadable(&mut h, &r, &hide, from, to, &[at, "d1/d2/d3/P/f"], "SECRET-DEEP");
+    }
+    h.close();
+}
+
+#[test]
+fn a_hidden_file_stays_unreadable_when_its_parent_is_renamed() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("a/parent")).unwrap();
+    std::fs::write(r.join("a/parent/secret.txt"), "SECRET-FILE\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("a/parent/secret.txt"))]);
+    renamed_stays_unreadable(&mut h, &r, &hide, "a/parent", "a/parentx", &["a/parentx/secret.txt"], "SECRET-FILE");
+    h.close();
+}
+
+/// A glob below a literal prefix: the prefix holds what the glob matches, and each match's own directories are held
+/// as found by the walk, so neither the prefix nor the matched directory can be renamed out from under it.
+#[test]
+fn a_glob_hides_match_stays_unreadable_when_its_directory_or_the_prefix_is_renamed() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("a/x")).unwrap();
+    std::fs::write(r.join("a/x/secret"), "SECRET-GLOB\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("a/*/secret"))]);
+    renamed_stays_unreadable(&mut h, &r, &hide, "a/x", "a/y", &["a/y/secret"], "SECRET-GLOB");
+    renamed_stays_unreadable(&mut h, &r, &hide, "a", "b", &["b/x/secret"], "SECRET-GLOB");
+    h.close();
+}
+
+#[test]
+fn a_hide_with_a_show_inside_stays_unreadable_when_a_directory_above_is_renamed() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("s/h")).unwrap();
+    std::fs::write(r.join("s/h/other"), "SECRET-OTHER\n").unwrap();
+    std::fs::write(r.join("s/h/pub"), "PUBLIC\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("s/h")), entry("s1", "show", r.join("s/h/pub"))]);
+    renamed_stays_unreadable(&mut h, &r, &hide, "s", "s2", &["s2/h/other"], "SECRET-OTHER");
+    let (_, out) = sh(&mut h, &r, &hide, "cat s/h/pub");
+    assert!(out.contains("PUBLIC"), "the shown file is still readable: {out}");
+    h.close();
+}
+
+#[test]
+fn a_hidden_links_target_stays_unreadable_when_the_targets_directory_is_renamed() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("t/real")).unwrap();
+    std::fs::write(r.join("t/real/secret"), "SECRET-REAL\n").unwrap();
+    std::os::unix::fs::symlink(r.join("t/real/secret"), r.join("t/link")).unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("t/link"))]);
+    renamed_stays_unreadable(&mut h, &r, &hide, "t/real", "t/real2", &["t/real2/secret"], "SECRET-REAL");
+    h.close();
+}
+
+/// What the hold costs a call: the directories above a hidden path keep taking new names, and a directory beside them
+/// still renames.
+#[test]
+fn directories_above_a_hidden_path_still_take_new_names_and_their_siblings_still_rename() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("d1/d2/P")).unwrap();
+    std::fs::create_dir_all(r.join("d1/side")).unwrap();
+    std::fs::write(r.join("d1/d2/P/f"), "SECRET\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("d1/d2/P"))]);
+    let (code, _) = sh(
+        &mut h,
+        &r,
+        &hide,
+        "echo n > d1/new.txt && mkdir d1/d2/newdir && echo e >> d1/new.txt && mv d1/side d1/side2",
+    );
+    assert_eq!(code, 0);
+    assert!(r.join("d1/new.txt").exists() && r.join("d1/d2/newdir").is_dir() && r.join("d1/side2").is_dir());
+    h.close();
+}

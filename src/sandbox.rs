@@ -904,6 +904,34 @@ pub fn resolve_hides_with(
     Ok(h)
 }
 
+/// Every directory above a path the call holds, strictly inside a root or the call's temp dir: above each held path
+/// the walk found, each held path's realpath, each of the plan's own hidden paths, and each `hide` pattern's literal
+/// prefix (the prefix itself too when the pattern has a glob below it, since it then holds what the glob matches). A
+/// root and the temp dir themselves are not in it, nor anything above them: a call cannot write there.
+pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
+    let bases: Vec<&Path> =
+        plan.roots.iter().map(PathBuf::as_path).chain(std::iter::once(plan.tmp.as_path())).collect();
+    let inside = |a: &Path| bases.iter().any(|b| a != *b && a.starts_with(b));
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: &Path, from_self: bool| {
+        for a in p.ancestors().skip(if from_self { 0 } else { 1 }) {
+            if inside(a) {
+                out.push(a.to_path_buf());
+            }
+        }
+    };
+    for p in hides.held.iter().chain(&hides.targets).chain(&plan.hidden) {
+        add(p, false);
+    }
+    for e in hides.list.iter().filter(|e| e.effect == Effect::Hide) {
+        let prefix = e.pattern.literal_prefix();
+        add(&prefix, !e.pattern.matches(&prefix.to_string_lossy()));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Regexes (POSIX ERE, case-insensitive by construction) for paths in a root that, written, run code later: every
 /// protected name ([`protected_rels`]), the same list bubblewrap re-binds on Linux, so the two OSes hold the same names.
 /// Matched anywhere in a path and as a whole subtree (`(/|$)`), so renaming a parent cannot carry one out from under its
@@ -1085,6 +1113,14 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     if !plan.hidden.is_empty() {
         let hidden: Vec<String> = plan.hidden.iter().map(|h| format!("(subpath {})", lit(h))).collect();
         p.push(format!("(deny file-write* {})", hidden.join(" ")));
+    }
+    // A held path stays unreadable under any name a call can give it. Its rules match by path, so each directory
+    // above it inside a root or the call's temp dir is held as a NAME: not renamed (a swap included), removed or
+    // re-moded. Creating or writing names inside one is checked on those names and stays as it was.
+    let above = held_ancestors(plan, hides);
+    if !above.is_empty() {
+        let names: Vec<String> = above.iter().map(|a| re(&format!("^{}$", ci(&a.to_string_lossy())))).collect();
+        p.push(format!("(deny file-write* {})", names.join(" ")));
     }
     if let ExecScope::ProgramOnly(set) = &plan.exec {
         p.push("; exec: only the program and its interpreters".into());
@@ -1938,5 +1974,35 @@ mod tests {
         for rel in protected_rels() {
             assert!(rx.contains(&format!("/{}(/|$)", ci(&rel))), "{rel} has no whole-subtree deny-write regex");
         }
+    }
+    // --- a hidden path's directories, held as names ---
+
+    #[test]
+    fn the_directories_above_a_held_path_inside_a_root_are_held_and_nothing_else() {
+        let root = PathBuf::from("/w/proj");
+        let plan = Plan {
+            roots: vec![root.clone()],
+            tmp: PathBuf::from("/t/wmlhost-1/tmp"),
+            hidden: vec![PathBuf::from("/t/wmlhost-1/out"), PathBuf::from("/w/proj/store/wmlhost-2/out")],
+            ..plan()
+        };
+        let hides = Hides {
+            held: vec![PathBuf::from("/w/proj/a/x/secret"), PathBuf::from("/w/proj/d1/d2/P")],
+            targets: vec![PathBuf::from("/w/proj/t/real/secret")],
+            ..hides(vec![
+                entry("g", Effect::Hide, "/w/proj/a/*/secret"),
+                entry("l", Effect::Hide, "/w/proj/d1/d2/P"),
+                entry("s", Effect::Show, "/w/proj/s/pub"),
+            ])
+        };
+        let got = held_ancestors(&plan, &hides);
+        let want: Vec<PathBuf> = ["a", "a/x", "d1", "d1/d2", "store", "store/wmlhost-2", "t", "t/real"]
+            .iter()
+            .map(|p| root.join(p))
+            .collect();
+        assert_eq!(got, want);
+        let profile = seatbelt_profile_with(&plan, &hides);
+        assert!(profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj/d1/d2"))), "{profile}");
+        assert!(!profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj"))), "the root itself is not held");
     }
 }

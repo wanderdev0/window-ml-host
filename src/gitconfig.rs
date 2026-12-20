@@ -19,7 +19,8 @@ pub struct RepoConfig {
     /// The work tree (the directory holding `.git`).
     pub root: PathBuf,
     pub runs_code: bool,
-    /// Each key or include that makes it so, as `key = value` or a sentence.
+    /// Each key or include that makes it so, as a sentence naming the key: never a value, which came with the
+    /// repository.
     pub reasons: Vec<String>,
     /// The repository's own git directory (a linked worktree's, for one), resolved: what the host's own git queries
     /// name as `GIT_DIR` (src/gitfacts.rs). `None` when it could not be found, which makes `runs_code` true.
@@ -162,7 +163,7 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
             || (e.section == "includeif" && e.subsection.is_some() && e.key == "path");
         if is_include {
             if v.starts_with('~') || v.is_empty() {
-                flag(format!("{full} = {v}: an include outside the repository"));
+                flag(format!("{full}: an include outside the repository"));
                 continue;
             }
             let p = if Path::new(&v).is_absolute() { PathBuf::from(&v) } else { base.join(&v) };
@@ -172,36 +173,170 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
                     scan_file(&c, trusted, chain, reads, flag);
                     chain.pop();
                 }
-                Ok(c) => flag(format!("{full} = {v}: an include outside the repository ({})", c.display())),
+                Ok(_) => flag(format!("{full}: an include outside the repository")),
                 // git ignores a missing include; so does the host, since nothing is read from it.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 // Any other failure (a directory it may not search, a file where a directory should be) git refuses.
-                Err(e) => flag(format!("{full} = {v}: the include could not be resolved: {e}")),
+                Err(e) => flag(format!("{full}: the include could not be resolved: {e}")),
             }
         }
     }
 }
 
-/// Whether one entry makes git run a program, and why.
-fn runs_code(e: &Entry) -> Option<String> {
-    let v = e.value.clone().unwrap_or_default();
-    let shown = || format!("{} = {v}", e.name());
-    let falsy = matches!(v.to_ascii_lowercase().as_str(), "" | "false" | "no" | "off" | "0");
-    let sub = e.subsection.is_some();
-    let hit = match (e.section.as_str(), e.key.as_str()) {
-        ("core", "fsmonitor") => !falsy || e.value.is_none(),
-        ("core", "pager") => !(v.is_empty() || v == "cat"),
-        ("core", "hookspath" | "sshcommand" | "askpass" | "gitproxy") => true,
-        ("diff", "external") => !sub,
-        ("diff", "textconv" | "command") => sub,
-        ("filter", _) => sub,
-        ("credential", "helper") => true,
-        ("alias", _) => v.trim_start().starts_with('!'),
-        ("gpg", "program") => true,
-        ("remote", "uploadpack" | "receivepack") => sub,
+/// When a program key's value is one git runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    /// Any value, a bare key included.
+    Always,
+    /// Unless it is false (`core.fsmonitor`: `true` starts the built-in daemon, a bare key is true).
+    UnlessFalse,
+    /// Unless it is empty or `cat` (`core.pager`).
+    UnlessCat,
+    /// Unless it is a boolean, which turns paging on or off (`pager.<cmd>`); any other value is the pager.
+    UnlessBool,
+    /// Only with a leading `!`, which git hands to the shell.
+    Bang,
+    /// Only as an absolute path, a program git runs; any other value is a host name.
+    AbsolutePath,
+    /// Only as `<scheme>::<address>`, which runs `git remote-<scheme>` (`ext::` runs its command).
+    HelperUrl,
+}
+
+/// A family of repository config keys whose value git runs as a program, and when it does. A key pattern is
+/// `section.key` (no subsection), `section.*.key` (any subsection), `section.?.key` (with or without one) or a literal
+/// `section.sub.key`; `*` as the key is any key. Section and key are lower case, as `Entry` holds them.
+struct ProgramKeys {
+    family: &'static str,
+    keys: &'static [&'static str],
+    runs: Runs,
+}
+
+/// Every repository config key whose value git runs as a program (git 2.56's `git-config(1)`, `git-send-email(1)` and
+/// `gitattributes(5)`), and the keys that let a remote URL run a helper. `uploadpack.packObjectsHook` is not here: git
+/// reads it only from the person's own config, never the repository's.
+const PROGRAM_KEYS: &[ProgramKeys] = &[
+    ProgramKeys { family: "fsmonitor", keys: &["core.?.fsmonitor"], runs: Runs::UnlessFalse },
+    ProgramKeys { family: "pager", keys: &["core.?.pager"], runs: Runs::UnlessCat },
+    ProgramKeys { family: "pager", keys: &["pager.*"], runs: Runs::UnlessBool },
+    ProgramKeys { family: "editor", keys: &["core.editor", "sequence.editor"], runs: Runs::Always },
+    ProgramKeys {
+        family: "core program",
+        keys: &[
+            "core.?.hookspath",
+            "core.?.sshcommand",
+            "core.?.askpass",
+            "core.?.gitproxy",
+            "core.alternaterefscommand",
+        ],
+        runs: Runs::Always,
+    },
+    ProgramKeys {
+        family: "diff and merge driver",
+        keys: &["diff.external", "diff.*.textconv", "diff.*.command", "merge.*.driver", "interactive.difffilter"],
+        runs: Runs::Always,
+    },
+    ProgramKeys { family: "filter", keys: &["filter.*.*"], runs: Runs::Always },
+    ProgramKeys { family: "credential helper", keys: &["credential.?.helper"], runs: Runs::Always },
+    ProgramKeys { family: "alias", keys: &["alias.*", "alias.*.*"], runs: Runs::Bang },
+    ProgramKeys { family: "signing", keys: &["gpg.?.program", "gpg.*.defaultkeycommand"], runs: Runs::Always },
+    ProgramKeys { family: "hook", keys: &["hook.*.command", "gc.recentobjectshook"], runs: Runs::Always },
+    ProgramKeys {
+        family: "tool and viewer command",
+        keys: &[
+            "difftool.*.cmd",
+            "difftool.*.path",
+            "mergetool.*.cmd",
+            "mergetool.*.path",
+            "guitool.*.cmd",
+            "man.*.cmd",
+            "man.*.path",
+            "browser.*.cmd",
+            "browser.*.path",
+        ],
+        runs: Runs::Always,
+    },
+    ProgramKeys {
+        family: "remote program",
+        keys: &["remote.*.uploadpack", "remote.*.receivepack", "remote.*.vcs"],
+        runs: Runs::Always,
+    },
+    ProgramKeys {
+        family: "remote helper",
+        keys: &["remote.*.url", "remote.*.pushurl", "submodule.*.url"],
+        runs: Runs::HelperUrl,
+    },
+    ProgramKeys {
+        family: "transport enabler",
+        keys: &["url.*.insteadof", "url.*.pushinsteadof", "protocol.*.allow", "protocol.allow"],
+        runs: Runs::Always,
+    },
+    ProgramKeys { family: "submodule update", keys: &["submodule.*.update"], runs: Runs::Bang },
+    ProgramKeys {
+        family: "mail",
+        keys: &[
+            "sendemail.?.tocmd",
+            "sendemail.?.cccmd",
+            "sendemail.?.headercmd",
+            "sendemail.?.sendmailcmd",
+            "imap.tunnel",
+        ],
+        runs: Runs::Always,
+    },
+    ProgramKeys { family: "mail", keys: &["sendemail.?.smtpserver"], runs: Runs::AbsolutePath },
+    ProgramKeys { family: "trailer", keys: &["trailer.*.cmd", "trailer.*.command"], runs: Runs::Always },
+];
+
+/// Whether `pattern` (a `PROGRAM_KEYS` key) names this entry's key.
+fn key_matches(pattern: &str, e: &Entry) -> bool {
+    let parts: Vec<&str> = pattern.split('.').collect();
+    let (section, sub, key) = match parts.as_slice() {
+        [s, k] => (*s, None, *k),
+        [s, sub, k] => (*s, Some(*sub), *k),
+        _ => return false,
+    };
+    let sub_ok = match (sub, &e.subsection) {
+        (None, None) | (Some("?" | "*"), Some(_)) | (Some("?"), None) => true,
+        (Some(want), Some(got)) => want == got,
         _ => false,
     };
-    hit.then(shown)
+    section == e.section && sub_ok && (key == "*" || key == e.key)
+}
+
+/// Whether git runs this value of a key in a family with these `runs` terms. `None` is a bare key, which git reads as
+/// true.
+fn value_runs(runs: Runs, value: Option<&str>) -> bool {
+    let boolean =
+        |v: &str| matches!(v, "" | "true" | "false" | "yes" | "no" | "on" | "off") || v.parse::<i64>().is_ok();
+    let Some(v) = value else { return matches!(runs, Runs::Always | Runs::UnlessFalse) };
+    let lower = v.to_ascii_lowercase();
+    match runs {
+        Runs::Always => true,
+        Runs::UnlessFalse => !matches!(lower.as_str(), "" | "false" | "no" | "off" | "0"),
+        Runs::UnlessCat => !matches!(v, "" | "cat"),
+        Runs::UnlessBool => !boolean(&lower),
+        Runs::Bang => v.trim_start().starts_with('!'),
+        Runs::AbsolutePath => v.starts_with('/'),
+        Runs::HelperUrl => helper_scheme(v),
+    }
+}
+
+/// Whether a URL is `<scheme>::<address>`, which git hands to `git remote-<scheme>` (transport.c: a run of URL scheme
+/// characters, starting with a letter, then `::`).
+fn helper_scheme(url: &str) -> bool {
+    let n = url
+        .bytes()
+        .enumerate()
+        .take_while(|&(i, b)| b.is_ascii_alphabetic() || (i > 0 && (b.is_ascii_digit() || b"+-.".contains(&b))))
+        .count();
+    n > 0 && url[n..].starts_with("::")
+}
+
+/// Whether one entry makes git run a program; the reason names the key, never its value.
+fn runs_code(e: &Entry) -> Option<String> {
+    PROGRAM_KEYS
+        .iter()
+        .find(|f| f.keys.iter().any(|k| key_matches(k, e)) && value_runs(f.runs, e.value.as_deref()))
+        .map(|f| format!("{} runs a program ({})", e.name(), f.family))
 }
 
 /// One `key = value` of a config file. Section and key are lower-cased (git compares them case-insensitively);
@@ -807,6 +942,92 @@ mod tests {
             let r = inspect(&root).unwrap();
             assert!(r.runs_code, "{cfg}");
             assert!(r.reasons[0].starts_with(key), "{cfg}: {:?}", r.reasons);
+        }
+    }
+
+    /// What a test writes for a key of each `Runs`: a value git runs, and one it does not (`None` when every value runs).
+    /// Each running value carries `SECRET`, so a reason that names a value byte is caught.
+    fn samples(runs: Runs) -> (&'static str, Option<&'static str>) {
+        match runs {
+            Runs::Always => ("/opt/SECRET", None),
+            Runs::UnlessFalse => ("/opt/SECRET", Some("false")),
+            Runs::UnlessCat => ("SECRET -R", Some("cat")),
+            Runs::UnlessBool => ("SECRET -R", Some("true")),
+            Runs::Bang => ("!SECRET", Some("SECRET")),
+            Runs::AbsolutePath => ("/opt/SECRET", Some("smtp.example.com")),
+            Runs::HelperUrl => ("ext::SECRET", Some("https://example.com/SECRET")),
+        }
+    }
+
+    /// Every key of every family in `PROGRAM_KEYS` asks for a value git runs, written with the section and key upper
+    /// case (git compares them case-insensitively), and names the key, never the value; a value git does not run asks
+    /// nothing.
+    #[test]
+    fn every_program_key_in_the_table_asks_and_names_only_the_key() {
+        let mut seen = 0;
+        for f in PROGRAM_KEYS {
+            let (runs, clean) = samples(f.runs);
+            for pattern in f.keys {
+                let parts: Vec<&str> = pattern.split('.').collect();
+                let (section, subs, key): (_, &[Option<&str>], _) = match parts.as_slice() {
+                    [s, k] => (*s, &[None], *k),
+                    [s, "*", k] => (*s, &[Some("s")], *k),
+                    [s, "?", k] => (*s, &[None, Some("s")], *k),
+                    [s, sub, k] => (*s, &[Some(*sub)], *k),
+                    _ => panic!("{pattern}"),
+                };
+                let key = if key == "*" { "anykey" } else { key };
+                for sub in subs {
+                    let header = match sub {
+                        Some(s) => format!("[{} \"{s}\"]", section.to_ascii_uppercase()),
+                        None => format!("[{}]", section.to_ascii_uppercase()),
+                    };
+                    let name = match sub {
+                        Some(s) => format!("{section}.{s}.{key}"),
+                        None => format!("{section}.{key}"),
+                    };
+                    let (_d, root) = repo_with(&format!("{header}\n\t{} = {runs}\n", key.to_ascii_uppercase()));
+                    let r = inspect(&root).unwrap();
+                    assert!(r.runs_code, "{pattern} ({name}) = {runs}");
+                    assert_eq!(r.reasons, [format!("{name} runs a program ({})", f.family)], "{pattern}");
+                    if let Some(clean) = clean {
+                        let (_d, root) = repo_with(&format!("{header}\n\t{key} = {clean}\n"));
+                        let r = inspect(&root).unwrap();
+                        assert!(!r.runs_code, "{pattern} ({name}) = {clean}: {:?}", r.reasons);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= 50, "the table was enumerated ({seen} keys)");
+    }
+
+    /// git reads `uploadpack.packObjectsHook` only from the person's own config, never the repository's, so a
+    /// repository that sets it runs nothing by it.
+    #[test]
+    fn upload_pack_hook_in_a_repository_config_asks_nothing() {
+        let (_d, root) = repo_with("[uploadpack]\n\tpackObjectsHook = /opt/x\n");
+        let r = inspect(&root).unwrap();
+        assert!(!r.runs_code, "{:?}", r.reasons);
+    }
+
+    /// The value terms: a pager key's boolean, a remote URL's scheme, a submodule's `!`.
+    #[test]
+    fn program_key_values_git_does_not_run_ask_nothing() {
+        for cfg in [
+            "[pager]\n\tlog = off\n\tdiff = 0\n\tshow\n\tbranch = YES\n",
+            "[remote \"o\"]\n\turl = git@example.com:a/b.git\n\tpushurl = file:///srv/x\n",
+            "[remote \"o\"]\n\turl = 1x::y\n",
+            "[submodule \"m\"]\n\tupdate = rebase\n",
+            "[sendemail]\n\tsmtpServer = mail.example.com\n",
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            assert!(!r.runs_code, "{cfg}: {:?}", r.reasons);
+        }
+        for cfg in ["[remote \"o\"]\n\turl = my-vcs+x.1::host/p\n", "[submodule \"m\"]\n\turl = ext::sh -c x\n"] {
+            let (_d, root) = repo_with(cfg);
+            assert!(inspect(&root).unwrap().runs_code, "{cfg}");
         }
     }
 

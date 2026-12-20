@@ -199,10 +199,14 @@ impl Store {
 
 /// Whether `dir` is (made, if missing) a directory this user owns that nobody else may enter.
 fn private_dir(dir: &Path) -> bool {
+    private_dir_of(dir, rustix::process::getuid().as_raw())
+}
+
+/// Whether `dir` is (made, if missing) a directory `uid` owns that nobody else may enter.
+fn private_dir_of(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    std::fs::symlink_metadata(dir)
-        .is_ok_and(|m| m.is_dir() && m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o077 == 0)
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
 }
 
 /// An exclusive lock over the record, released when dropped; `None` (the write still goes in one rename) when it
@@ -283,6 +287,51 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(Store::open(&dir).err(), Some(Unkept::Unreadable));
+    }
+
+    #[test]
+    fn an_unreadable_record_is_unkept_and_left_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::getuid().is_root() {
+            return; // root reads a 000 file
+        }
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("state");
+        let root = d.path().to_path_buf();
+        let (s, _) = Store::open(&dir).unwrap();
+        s.update(|m| m.files.push(File { dev: 1, ino: 2, root: root.clone() })).unwrap();
+        let before = std::fs::read(dir.join(FILE)).unwrap();
+        std::fs::set_permissions(dir.join(FILE), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(Store::open(&dir).err(), Some(Unkept::Unreadable));
+        assert_eq!(
+            s.update(|m| m.files.clear()).err(),
+            Some(Unkept::Unreadable),
+            "an update does not read it as empty"
+        );
+        std::fs::set_permissions(dir.join(FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), before, "the file is left as it was");
+    }
+
+    #[test]
+    fn a_state_dir_another_user_owns_is_not_used() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("state");
+        let me = rustix::process::getuid().as_raw();
+        assert!(private_dir_of(&dir, me));
+        assert!(!private_dir_of(&dir, me.wrapping_add(1)), "a 0700 dir of another user is not private to this one");
+    }
+
+    #[test]
+    fn two_hosts_on_one_record_keep_each_others_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("state");
+        let root = d.path().to_path_buf();
+        let (a, _) = Store::open(&dir).unwrap();
+        let (b, _) = Store::open(&dir).unwrap();
+        a.update(|m| m.files.push(File { dev: 1, ino: 2, root: root.clone() })).unwrap();
+        b.update(|m| m.files.push(File { dev: 1, ino: 3, root: root.clone() })).unwrap();
+        let (_, m) = Store::open(&dir).unwrap();
+        assert_eq!(m.files, [File { dev: 1, ino: 2, root: root.clone() }, File { dev: 1, ino: 3, root }]);
     }
 
     #[test]

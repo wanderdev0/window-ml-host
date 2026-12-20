@@ -943,3 +943,27 @@ fn the_default_record_location_is_hidden_from_calls() {
     assert_eq!(out.trim(), "done", "the call saw the record: {out}");
     h.close();
 }
+
+/// Without `WMLHOST_STATE_DIR`, the owners ledgers live in the host's temp dir, apart from the record; no call reads
+/// them either.
+#[test]
+fn the_default_owners_location_is_hidden_from_calls() {
+    let (_d, r) = root();
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let tmp = home.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let mut h =
+        Host::start_with(tempfile::tempdir().unwrap(), &[("HOME", home.as_os_str()), ("TMPDIR", tmp.as_os_str())]);
+    if !h.sandbox_available() {
+        h.close();
+        return;
+    }
+    h.ok("configure", json!({ "roots": [&r] }));
+    let dir = tmp.join(format!("wmlhost-owners-{}", rustix::process::getuid().as_raw()));
+    assert!(std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()), "no ledger at {}", dir.display());
+    let script = format!("ls -A '{d}' 2>/dev/null; cat '{d}'/* 2>/dev/null; echo done", d = dir.display());
+    let (_, out) = sh(&mut h, &r, &json!([]), &script);
+    assert_eq!(out.trim(), "done", "the call saw the owners ledgers: {out}");
+    h.close();
+}

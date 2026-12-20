@@ -2085,4 +2085,15 @@ mod tests {
         assert!(profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj/d1/d2"))), "{profile}");
         assert!(!profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj"))), "the root itself is not held");
     }
+
+    #[test]
+    fn a_hide_patterns_prefix_is_held_when_the_walk_found_nothing_under_it() {
+        let root = PathBuf::from("/w/proj");
+        let plan = Plan { roots: vec![root.clone()], tmp: PathBuf::from("/t/wmlhost-1/tmp"), ..plan() };
+        let hides =
+            hides(vec![entry("g", Effect::Hide, "/w/proj/a/*/secret"), entry("l", Effect::Hide, "/w/proj/d1/d2/P")]);
+        let got = held_ancestors(&plan, &hides);
+        let want: Vec<PathBuf> = ["a", "d1", "d1/d2"].iter().map(|p| root.join(p)).collect();
+        assert_eq!(got, want, "a glob's prefix is held itself; a literal's prefix is the path, held by its parents");
+    }
 }

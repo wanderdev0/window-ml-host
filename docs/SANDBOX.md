@@ -339,24 +339,39 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   `host-sandbox`; its calls are then inside both. Found by the red-team session, 2026-10-22.
 - **The child reopens its arguments by name**, so a symlink swapped between `spawn` (facts) and `start` can redirect it.
   The sandbox bounds where that redirect can WRITE; on the plain host nothing does, and every call asks there anyway.
-- **On Linux a call can rename or remove a held-name link in a writable root, and the template it pointed at stays held
-  for the rest of the session, not past it.** `mv .env y` or `rm .env` with `.env -> .env.example` succeeds: bubblewrap
-  masks the link's target, since a bind lands there, and cannot mask the link itself. A hardlink of the link (`ln .env
-  l`) succeeds too, a second symlink with the same relative target. In the same call the template's read is refused
-  (EACCES) after each of the three, through `y`, `l` or `.env.example` (measured, window-ml-host's CI run 46724317536).
-  The host remembers, by device and inode, each file it held at a root's top during a session, and holds a root-top name
-  with a remembered inode in that session's later calls, whether or not a held name still reaches it. A `show` does not
-  release such a file in that session once no held name reaches it: a standing `show .env.example` would otherwise apply
-  after the call removed `.env`, and the next call would read the template; the show is reported in `unappliedShows`
-  with `heldEarlier`. The stages of a pipe all resolve against the memory as it was before the pipe, and their changes
-  to it apply together, held winning: a file any stage held is remembered, and one is forgotten only if a stage showed
-  it and no stage held it, so the order of the stages does not matter. A pipe stage that started counts even if a later
-  stage fails to start; a call that never started leaves the memory as it was. Not covered: a session started after the
-  change, a change made by another session's call in the same root, a file whose inode changes (a copy, an editor's
-  replace), a file the person released by showing both names before a call removed the link and then hid again by
-  removing the shows (it was forgotten when released, so it reads), and anything below a root's top. macOS refuses the
-  rename and the removal (the link's `deny file-write*` literal). The rows are in tests/redteam_linked_template.rs
+- **On Linux a call can rename or remove a held-name link in a writable root; the template it pointed at stays held
+  while the host's record of it lasts.** `mv .env y` or `rm .env` with `.env -> .env.example` succeeds: bubblewrap masks
+  the link's target, since a bind lands there, and cannot mask the link itself. A hardlink of the link (`ln .env l`)
+  succeeds too: `l` is the same link under a second name. In the same call the template's read is refused (EACCES) after
+  each of the three, through `y`, `l` or `.env.example`. macOS refuses the rename and the removal (the link's `deny
+  file-write*` literal). On macOS a call can rename the folder that holds a dotenv file below a root's top, and the file
+  stays unreadable under its new path, since macOS holds a dotenv file by name at any depth; on Linux such a file is not
+  held at all ("Credential stores" above). The rows are in tests/redteam_linked_template.rs
   (`a_call_with_no_rules_cannot_move_or_link_a_linked_template_out_of_its_hold` and its neighbours).
+- **The record of what the hides held.** The host keeps `held.json` in a private per-user state directory (macOS
+  `~/Library/Application Support/wmlhost`, Linux `$XDG_STATE_HOME/wmlhost` or `~/.local/state/wmlhost`, or
+  `WMLHOST_STATE_DIR`), which no call reads, lists or writes. It holds each root-top file a call was held from, by
+  device and inode, and each target a `hide` on a symlink reached. A session reads it when it opens and writes it back
+  after each call, so a recorded file stays held in later calls of every session and after the host restarts, whether or
+  not a held name still reaches it. The hold lasts while the record file exists and holds the entry. The record matters
+  in two cases, and only these: (a) a `hide` names a symlink, and the link is renamed, removed or pointed elsewhere: its
+  old target stays held while that hide is in the list unchanged and the file at the target's path is the inode
+  recorded; (b) a held name at a root's top, a dotenv-named symlink or a dotenv-named file with a plain-named hardlink
+  beside it, is renamed or removed: the target or the hardlink stays held. A file hidden by its own path is not in the
+  record and needs none: a call cannot rename it (a deny on macOS, a mount point on Linux), and renamed outside a call
+  it is readable under its new name, record or not. A `show` does not release a recorded file once no held name reaches
+  it; the show is reported in `unappliedShows` with `heldEarlier`. The stages of a pipe all resolve against the record
+  as it was before the pipe, and their changes apply together, held winning: a file any stage held is recorded, and one
+  is dropped only if a stage showed it and no stage held it. A pipe stage that started counts even if a later stage
+  fails to start; a call that never started leaves the record as it was. An entry is dropped when its hide is removed or
+  edited, when a different file is at the path, and when its root is gone.
+- **Where the record does not hold.** Missing, it is empty. Unreadable, corrupt or of a newer format, it is left
+  untouched and not written, and the host holds in memory only, until it restarts; with no state directory at all (no
+  `HOME` and no `WMLHOST_STATE_DIR`) the same. `hello`'s `held` says which (`kept` false, with `why`). Not covered
+  either way: a file whose inode changes (a copy, an editor's replace), a root-top hold renamed outside every call
+  before any call was held from it, and, for case (b), anything below a root's top. A file the person released and then
+  hid again is not held either: if both names were shown, a call removed the link, and the shows were then removed, the
+  file reads, since the record dropped it when it was released.
 
 ## Container mode: what each runner would need on macOS (not chosen, not built)
 

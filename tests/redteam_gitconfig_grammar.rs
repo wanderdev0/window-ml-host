@@ -568,6 +568,12 @@ fn editors_pagers_and_shell_filters_ask() {
     asks_any(&runs_of("[pager]\n\tdiff = /x/pager\n"));
     clean(&runs_of("[pager]\n\tdiff = true\n"));
     clean(&runs_of("[pager]\n\tdiff = false\n"));
+    // Suffixed pager integers whose product overflows git's int are the pager command.
+    asks_any(&runs_of("[pager]\n\tlog = 2097152k\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 2048m\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 2g\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 2147483647k\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 2G\n"));
     // interactive.diffFilter: git add -p and friends pipe the diff through the shell command.
     asks_any(&runs_of("[interactive]\n\tdiffFilter = /x/filter\n"));
     // core.alternateRefsCommand: fetch negotiation in a repository with alternates runs it.
@@ -622,6 +628,7 @@ fn mail_tunnel_and_submodule_commands_ask() {
 #[test]
 fn remote_transports_that_spawn_a_helper_ask() {
     asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::cmd\n"));
     asks_any(&runs_of("[remote \"origin\"]\n\tpushurl = ext::true\n"));
     asks_any(&runs_of("[remote \"origin\"]\n\tvcs = myvcs\n"));
     asks_any(&runs_of("[remote \"origin\"]\n\turl = myvcs::whatever\n"));
@@ -640,4 +647,10 @@ fn transport_enablers_beside_a_remote_ask() {
     // A repository-local protocol policy beside an ext:: remote lets it run.
     asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n[protocol \"ext\"]\n\tallow = always\n"));
     asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n[protocol]\n\tallow = always\n"));
+    asks_any(&runs_of(
+        "[url \"1a::addr\"]\n\tinsteadOf = https://example.com/\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    ));
+    asks_any(&runs_of(
+        "[url \"zz://h/\"]\n\tinsteadOf = https://example.com/\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    ));
 }

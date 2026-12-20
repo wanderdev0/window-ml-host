@@ -697,3 +697,32 @@ fn a_url_with_a_non_builtin_scheme_asks() {
     clean(&runs_of("[remote \"origin\"]\n\turl = git@host:path\n"));
     clean(&runs_of("[remote \"origin\"]\n\turl = \" zz://host/path\"\n"));
 }
+
+// F3: a pager value that is an integer outside git's int range is the pager command, not a boolean.
+#[test]
+fn a_pager_value_outside_gits_integer_range_asks() {
+    // Measured on a tty with git 2.56.0: each value below ran `unable to execute pager '<value>'`.
+    asks_any(&runs_of("[pager]\n\tlog = 2147483648\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -2147483649\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 4294967296\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 9223372036854775807\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -9223372036854775808\n"));
+    // Small suffixed integers (0k, 1k, 2k, 1048576k, 0g, 2M, 2K, -2g): git reads them as booleans; the host may ask.
+    // Inside int (2147483647, -2147483648) git reads a boolean and runs no command.
+    clean(&runs_of("[pager]\n\tlog = 2147483647\n"));
+    clean(&runs_of("[pager]\n\tlog = -2147483648\n"));
+    clean(&runs_of("[pager]\n\tlog = +1\n"));
+    clean(&runs_of("[pager]\n\tlog = 00\n"));
+    clean(&runs_of("[pager]\n\tlog = -0\n"));
+    clean(&runs_of("[pager]\n\tlog = +0\n"));
+    clean(&runs_of("[pager]\n\tlog = 1\n"));
+    clean(&runs_of("[pager]\n\tlog = 0\n"));
+    clean(&runs_of("[pager]\n\tlog = 2\n"));
+    clean(&runs_of("[pager]\n\tlog = -1\n"));
+    clean(&runs_of("[pager]\n\tlog = true\n"));
+    clean(&runs_of("[pager]\n\tlog = false\n"));
+    clean(&runs_of("[pager]\n\tlog = yes\n"));
+    clean(&runs_of("[pager]\n\tlog = no\n"));
+    clean(&runs_of("[pager]\n\tlog = on\n"));
+    clean(&runs_of("[pager]\n\tlog = off\n"));
+}

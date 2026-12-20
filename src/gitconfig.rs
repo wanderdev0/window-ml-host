@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 /// The most bytes read from one config file, and the deepest include chain followed.
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 const MAX_INCLUDE_DEPTH: usize = 10;
+/// How many config files one repository's includes may make the host read, a diamond's shared file counted each time.
+const MAX_INCLUDE_READS: usize = 64;
 
 /// What the host found about the repository a call runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,10 +106,10 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         .into_iter()
         .flatten()
         .collect();
-    let mut seen = Vec::new();
+    let (mut chain, mut reads) = (Vec::new(), 0usize);
     for f in [common.join("config"), gitdir.join("config.worktree")] {
         if f.exists() {
-            scan_file(&f, &trusted, 0, &mut seen, &mut flag);
+            scan_file(&f, &trusted, &mut chain, &mut reads, &mut flag);
         }
     }
     r.git_dir = git_dir;
@@ -115,23 +117,30 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     Some(r)
 }
 
-fn scan_file(f: &Path, trusted: &[PathBuf], depth: usize, seen: &mut Vec<PathBuf>, flag: &mut dyn FnMut(String)) {
+/// Reads one config file and the includes it names, flagging what runs code. `chain` is the include path from the
+/// repository's own config to this file: a file already on it is a cycle, which git refuses past its depth limit, so it
+/// asks. A file reached twice by different paths (a diamond) is read each time, as git does.
+fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mut usize, flag: &mut dyn FnMut(String)) {
     let Ok(real) = f.canonicalize() else {
         return flag(format!("an included config {} does not resolve", f.display()));
     };
-    if seen.contains(&real) {
-        return;
-    }
-    seen.push(real.clone());
-    if depth > MAX_INCLUDE_DEPTH {
+    if chain.contains(&real) || chain.len() > MAX_INCLUDE_DEPTH {
         return flag("config includes nest deeper than the host follows".into());
     }
+    *reads += 1;
+    if *reads > MAX_INCLUDE_READS {
+        return flag("config includes read more files than the host follows".into());
+    }
     let text = match std::fs::metadata(&real) {
+        // A FIFO or a device would block the read, or never end: it is not opened.
+        Ok(m) if !m.is_file() => return flag(format!("{} is not a regular file", real.display())),
         Ok(m) if m.len() > MAX_CONFIG_BYTES => {
             return flag(format!("{} is larger than the host reads", real.display()));
         }
-        Ok(_) => match std::fs::read(&real) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Ok(_) => match std::fs::read(&real).map(String::from_utf8) {
+            Ok(Ok(t)) => t,
+            // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
+            Ok(Err(_)) => return flag(format!("{} is not UTF-8 text the host reads", real.display())),
             Err(e) => return flag(format!("{} could not be read: {e}", real.display())),
         },
         Err(e) => return flag(format!("{}: {e}", real.display())),
@@ -158,10 +167,16 @@ fn scan_file(f: &Path, trusted: &[PathBuf], depth: usize, seen: &mut Vec<PathBuf
             }
             let p = if Path::new(&v).is_absolute() { PathBuf::from(&v) } else { base.join(&v) };
             match p.canonicalize() {
-                Ok(c) if trusted.iter().any(|t| c.starts_with(t)) => scan_file(&c, trusted, depth + 1, seen, flag),
+                Ok(c) if trusted.iter().any(|t| c.starts_with(t)) => {
+                    chain.push(real.clone());
+                    scan_file(&c, trusted, chain, reads, flag);
+                    chain.pop();
+                }
                 Ok(c) => flag(format!("{full} = {v}: an include outside the repository ({})", c.display())),
                 // git ignores a missing include; so does the host, since nothing is read from it.
-                Err(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Any other failure (a directory it may not search, a file where a directory should be) git refuses.
+                Err(e) => flag(format!("{full} = {v}: the include could not be resolved: {e}")),
             }
         }
     }
@@ -210,7 +225,8 @@ impl Entry {
     }
 }
 
-/// Why a config file is not read: the 1-based line git's own reader stops at.
+/// Why a config file is not read: the 1-based line git's own reader names when it stops (the line its last read
+/// character ended, the end of the file counting as one more).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unparsed {
     pub line: usize,
@@ -248,15 +264,14 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, Unparsed> {
             comment = true;
             continue;
         }
-        let at = cs.line;
         if c == '[' {
-            base = cs.base_var().ok_or(Unparsed { line: at })?;
+            base = cs.base_var().ok_or(Unparsed { line: cs.line })?;
             continue;
         }
         if !c.is_ascii_alphabetic() {
-            return Err(Unparsed { line: at });
+            return Err(Unparsed { line: cs.line });
         }
-        let (key, value) = cs.value(c).ok_or(Unparsed { line: at })?;
+        let (key, value) = cs.value(c).ok_or(Unparsed { line: cs.line })?;
         out.push(Entry { section: base.0.clone(), subsection: base.1.clone(), key, value });
     }
 }
@@ -326,11 +341,17 @@ impl Source<'_> {
         }
     }
 
+    /// A header that ran off its line: git names the line it was on, not the one after (`error_incomplete_line`).
+    fn incomplete_line<T>(&mut self) -> Option<T> {
+        self.line -= 1;
+        None
+    }
+
     /// `[name "sub"]` after the name: the subsection as written (`get_extended_base_var`).
     fn extended_base_var(&mut self, mut c: char) -> Option<String> {
         loop {
             if c == '\n' {
-                return None;
+                return self.incomplete_line();
             }
             c = self.next();
             if !is_space(c) {
@@ -344,7 +365,7 @@ impl Source<'_> {
         loop {
             let mut c = self.next();
             if c == '\n' {
-                return None;
+                return self.incomplete_line();
             }
             if c == '"' {
                 break;
@@ -352,11 +373,13 @@ impl Source<'_> {
             if c == '\\' {
                 c = self.next();
                 if c == '\n' {
-                    return None;
+                    return self.incomplete_line();
                 }
             }
             sub.push(c);
         }
+        // As a value does, a subsection ends at its first NUL.
+        sub.truncate(sub.find('\0').unwrap_or(sub.len()));
         (self.next() == ']').then_some(sub)
     }
 
@@ -391,7 +414,14 @@ impl Source<'_> {
         loop {
             let mut c = self.next();
             if c == '\n' {
-                return (!quote).then_some(v);
+                if quote {
+                    // git reports the line the open quote ran off, not the one after it.
+                    self.line -= 1;
+                    return None;
+                }
+                // git hands a value on as a C string: it ends at the first NUL.
+                v.truncate(v.find('\0').unwrap_or(v.len()));
+                return Some(v);
             }
             if comment {
                 continue;
@@ -524,6 +554,135 @@ mod tests {
                 assert!(!r.reasons[0].contains(leak), "{cfg}: {:?}", r.reasons);
             }
         }
+    }
+
+    /// Where git stops on a line that runs on or a file that ends early, the host names the same line.
+    #[test]
+    fn a_refused_file_names_the_line_git_names() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, text) in [
+            "[core]\nk = \"a\\\n\"b\"\n",
+            "[core]\nk = \"a\\\n",
+            "[core]\n[",
+            "[s \" a\"\n\u{fc}\"]\nk = v\n",
+            "[core\n\tk = v\n",
+            "[d \"x\n\"]\n",
+            "[core]\n\tk = a\\qb\n\tj = c\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let f = d.path().join(format!("{i}.cfg"));
+            std::fs::write(&f, text).unwrap();
+            let Some(want) = git_reads(&f) else {
+                eprintln!("skipped: no git on PATH, so the lines were not compared against git");
+                return;
+            };
+            let got = parse(text).map(|es| es.iter().map(|e| (e.name(), e.value.clone())).collect::<Vec<_>>());
+            assert_eq!(got.map_err(|u| u.line), want, "{text:?}");
+        }
+    }
+
+    /// git hands a value and a subsection on as C strings: each ends at its first NUL.
+    #[test]
+    fn a_value_or_subsection_ends_at_its_first_nul() {
+        let e = parse("[core]\n\tpager = less\0-R\n[user \"a\0b\"]\n\tname = v\n").unwrap();
+        let pairs: Vec<(String, Option<String>)> = e.iter().map(|e| (e.name(), e.value.clone())).collect();
+        assert_eq!(pairs, [("core.pager".into(), Some("less".into())), ("user.a.name".into(), Some("v".into()))]);
+    }
+
+    /// A repository whose `.git` holds `files` besides its config.
+    fn repo_with_files(config: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let (d, root) = repo_with(config);
+        for (name, text) in files {
+            let p = root.join(".git").join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        (d, root)
+    }
+
+    /// An include path is read as git reads it, up to its first NUL, so what it names is followed.
+    #[test]
+    fn an_include_path_is_read_up_to_its_first_nul() {
+        let (_d, root) =
+            repo_with_files("[include]\n\tpath = extra.cfg\0x\n", &[("extra.cfg", "[core]\n\tfsmonitor = /x\n")]);
+        let r = inspect(&root).unwrap();
+        assert!(r.runs_code && r.reasons.iter().any(|w| w.starts_with("core.fsmonitor")), "{:?}", r.reasons);
+        let (_d, root) = repo_with("[include]\n\tpath = \0extra.cfg\n");
+        assert!(inspect(&root).unwrap().runs_code, "an include that is empty up to its NUL asks");
+    }
+
+    /// An include that comes back to a file on its own chain is a cycle git refuses, so it asks; one file included by
+    /// two others (a diamond) is read twice by git and is not a cycle.
+    #[test]
+    fn an_include_cycle_asks_and_a_diamond_does_not() {
+        for (cfg, files) in [
+            ("[include]\n\tpath = config\n", vec![]),
+            (
+                "[include]\n\tpath = a.cfg\n",
+                vec![("a.cfg", "[include]\n\tpath = b.cfg\n"), ("b.cfg", "[include]\n\tpath = a.cfg\n")],
+            ),
+        ] {
+            let (_d, root) = repo_with_files(cfg, &files);
+            let r = inspect(&root).unwrap();
+            assert!(r.runs_code, "{cfg}");
+            assert!(r.reasons.iter().any(|w| w.contains("nest deeper")), "{:?}", r.reasons);
+        }
+        let (_d, root) = repo_with_files(
+            "[include]\n\tpath = a.cfg\n\tpath = b.cfg\n",
+            &[
+                ("a.cfg", "[include]\n\tpath = c.cfg\n"),
+                ("b.cfg", "[include]\n\tpath = c.cfg\n"),
+                ("c.cfg", "[user]\n\tname = x\n"),
+            ],
+        );
+        let r = inspect(&root).unwrap();
+        assert!(!r.runs_code, "{:?}", r.reasons);
+    }
+
+    /// Only an include that is not there is missing; one the host cannot resolve for any other reason asks.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_that_cannot_be_resolved_asks_and_a_missing_one_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, root) =
+            repo_with_files("[include]\n\tpath = locked/x.cfg\n", &[("locked/x.cfg", "[core]\n\tfsmonitor = /x\n")]);
+        let locked = root.join(".git/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = inspect(&root).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Run as root the directory stays searchable, the include is read, and the key it names asks instead.
+        assert!(r.runs_code, "{:?}", r.reasons);
+        let (_d, root) = repo_with("[include]\n\tpath = missing.cfg\n");
+        assert!(!inspect(&root).unwrap().runs_code);
+    }
+
+    /// A config or an include that is not a regular file (a FIFO) asks without being opened, so it never blocks.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_not_a_regular_file_asks_without_being_opened() {
+        let (_d, root) = repo_with("[include]\n\tpath = pipe\n");
+        let ok = std::process::Command::new("mkfifo").arg(root.join(".git/pipe")).status().is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipped: no mkfifo");
+            return;
+        }
+        let r = inspect(&root).unwrap();
+        assert!(r.runs_code && r.reasons.iter().any(|w| w.ends_with("is not a regular file")), "{:?}", r.reasons);
+    }
+
+    /// git reads raw bytes and the host reads text: a config that is not UTF-8 asks.
+    #[test]
+    fn a_config_that_is_not_utf8_asks() {
+        let (_d, root) = repo_with("");
+        std::fs::write(root.join(".git/config"), b"[include]\n\tpath = extra\xff.cfg\n").unwrap();
+        let r = inspect(&root).unwrap();
+        assert!(
+            r.runs_code && r.reasons.iter().any(|w| w.ends_with("is not UTF-8 text the host reads")),
+            "{:?}",
+            r.reasons
+        );
     }
 
     // --- the keys that run a program ---

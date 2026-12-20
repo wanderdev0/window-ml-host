@@ -779,3 +779,63 @@ fn a_leading_zero_integer_with_digits_outside_octal_asks() {
     clean(&runs_of("[pager]\n\tlog = 2147483647\n"));
     clean(&runs_of("[pager]\n\tlog = -2147483648\n"));
 }
+
+// Repair probe at 191c4b0: the octal pager integer edges, signs, zero runs and unquoted whitespace around the value,
+// measured on a tty with git 2.56.0 (run_command trace): each ask below ran `unable to execute pager '<value>'` and
+// each clean one ran the default pager or none, as a boolean.
+#[test]
+fn the_octal_pager_integer_edges_follow_gits_parse() {
+    asks_any(&runs_of("[pager]\n\tlog = 020000000000\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -020000000001\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0008\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0108\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 008\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -08\n"));
+    asks_any(&runs_of("[pager]\n\tlog = +08\n"));
+    clean(&runs_of("[pager]\n\tlog = 017777777777\n"));
+    clean(&runs_of("[pager]\n\tlog = -020000000000\n"));
+    clean(&runs_of("[pager]\n\tlog = +010\n"));
+    clean(&runs_of("[pager]\n\tlog = +0010\n"));
+    clean(&runs_of("[pager]\n\tlog = -010\n"));
+    clean(&runs_of("[pager]\n\tlog = -0010\n"));
+    clean(&runs_of("[pager]\n\tlog = +0\n"));
+    clean(&runs_of("[pager]\n\tlog = -0\n"));
+    clean(&runs_of("[pager]\n\tlog =    5\n"));
+    clean(&runs_of("[pager]\n\tlog = 5   \n"));
+    clean(&runs_of("[pager]\n\tlog =    5   \n"));
+    clean(&runs_of("[pager]\n\tlog = \t5\n"));
+    clean(&runs_of("[pager]\n\tlog = 5\t\n"));
+}
+
+// Repair probe at 191c4b0: git's base-0 parse reads 0x as hexadecimal, so these three are commands in git 2.56.0
+// (`unable to execute pager '<value>'`).
+#[test]
+fn hex_pager_values_outside_gits_integer_range_ask() {
+    asks_any(&runs_of("[pager]\n\tlog = 0x80000000\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -0x80000001\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0x\n"));
+}
+
+// Repair probe at 191c4b0: every scheme case form (lower, upper, mixed) with :: and ://, measured with git 2.56.0 and
+// PATH stubs: `::` always dispatches git-remote-<scheme> as written; `://` dispatches a helper unless the scheme is
+// git, file, ssh, git+ssh or ssh+git as written, or http, https, ftp or ftps in any case.
+#[test]
+fn every_scheme_case_form_with_colons_or_slashes_matches_git() {
+    let variants = |s: &str| {
+        let mut c = s.chars();
+        let mixed = format!("{}{}", c.next().unwrap().to_ascii_uppercase(), c.as_str());
+        [s.to_string(), s.to_ascii_uppercase(), mixed]
+    };
+    let curl = ["http", "https", "ftp", "ftps"];
+    for s in ["git", "http", "https", "ftp", "ftps", "file", "ssh", "git+ssh", "ssh+git"] {
+        for (i, v) in variants(s).into_iter().enumerate() {
+            asks_any(&runs_of(&format!("[remote \"origin\"]\n\turl = {v}::y\n")));
+            let cfg = format!("[remote \"origin\"]\n\turl = {v}://host/path\n");
+            if i == 0 || curl.contains(&s) {
+                clean(&runs_of(&cfg));
+            } else {
+                asks_any(&runs_of(&cfg));
+            }
+        }
+    }
+}

@@ -272,8 +272,22 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, Unparsed> {
             return Err(Unparsed { line: cs.line });
         }
         let (key, value) = cs.value(c).ok_or(Unparsed { line: cs.line })?;
-        out.push(Entry { section: base.0.clone(), subsection: base.1.clone(), key, value });
+        out.push(entry(&base, key, value));
     }
+}
+
+/// The entry git records for `key` under `base`. git builds the whole name `section.sub.key` and hands it on as a C
+/// string, so a NUL in the subsection cuts the NAME there, the variable included: `[user "a\0b"] name = v` is the
+/// key `user.a`. The cut name is split again as git splits a key, at its first and last dot.
+fn entry(base: &(String, Option<String>), key: String, value: Option<String>) -> Entry {
+    let (section, subsection) = (base.0.clone(), base.1.clone());
+    let Some(cut) = subsection.as_deref().and_then(|s| s.find('\0').map(|i| &s[..i])) else {
+        return Entry { section, subsection, key, value };
+    };
+    let name = format!("{section}.{cut}");
+    let (first, last) = (name.find('.').unwrap_or(0), name.rfind('.').unwrap_or(0));
+    let sub = (first < last).then(|| name[first + 1..last].to_string());
+    Entry { section: name[..first].to_string(), subsection: sub, key: name[last + 1..].to_string(), value }
 }
 
 /// git's `isspace`: space, tab, newline and carriage return, nothing else.
@@ -378,8 +392,6 @@ impl Source<'_> {
             }
             sub.push(c);
         }
-        // As a value does, a subsection ends at its first NUL.
-        sub.truncate(sub.find('\0').unwrap_or(sub.len()));
         (self.next() == ']').then_some(sub)
     }
 
@@ -583,12 +595,43 @@ mod tests {
         }
     }
 
-    /// git hands a value and a subsection on as C strings: each ends at its first NUL.
+    /// git hands a value on as a C string: it ends at its first NUL.
     #[test]
-    fn a_value_or_subsection_ends_at_its_first_nul() {
-        let e = parse("[core]\n\tpager = less\0-R\n[user \"a\0b\"]\n\tname = v\n").unwrap();
-        let pairs: Vec<(String, Option<String>)> = e.iter().map(|e| (e.name(), e.value.clone())).collect();
-        assert_eq!(pairs, [("core.pager".into(), Some("less".into())), ("user.a.name".into(), Some("v".into()))]);
+    fn a_value_ends_at_its_first_nul() {
+        let e = parse("[core]\n\tpager = less\0-R\n").unwrap();
+        assert_eq!((e[0].name(), e[0].value.as_deref()), ("core.pager".into(), Some("less")));
+    }
+
+    /// git hands the whole name `section.sub.key` on as a C string, so a NUL in a subsection cuts the name there,
+    /// variable included. Each expected name is what `git config --list` printed for that file.
+    #[test]
+    fn a_nul_in_a_subsection_cuts_the_whole_name_as_git_does() {
+        for (text, want) in [
+            ("[user \"a\0b\"]\n\tname = v\n", "user.a"),
+            ("[core \"fsmonitor\0x\"]\n\tk = /bin/x\n", "core.fsmonitor"),
+            ("[remote \"o.url\0z\"]\n\tk = ext::sh\n", "remote.o.url"),
+            ("[core \"Pager\0\"]\n\tk = less\n", "core.Pager"),
+            ("[user \"\0\"]\n\tk = v\n", "user."),
+            ("[a \"b.c.d\0e\"]\n\tk = v\n", "a.b.c.d"),
+        ] {
+            let e = parse(text).unwrap();
+            assert_eq!(e.iter().map(Entry::name).collect::<Vec<_>>(), [want], "{text:?}");
+        }
+        let e = parse("[remote \"o.url\0z\"]\n\tk = ext::sh\n").unwrap();
+        assert_eq!(
+            (e[0].section.as_str(), e[0].subsection.as_deref(), e[0].key.as_str()),
+            ("remote", Some("o"), "url")
+        );
+    }
+
+    /// A key git runs as a program, reached by cutting a subsection at a NUL, makes the repository ask: git reads
+    /// `[core "fsmonitor\0x"] k = /bin/x` as `core.fsmonitor = /bin/x`.
+    #[test]
+    fn a_program_key_reached_through_a_subsection_nul_asks() {
+        let (_d, root) = repo_with("[core \"fsmonitor\0x\"]\n\tk = /bin/x\n");
+        assert!(inspect(&root).unwrap().runs_code, "core.fsmonitor cut out of a subsection asks");
+        let (_d, root) = repo_with("[user \"a\0b\"]\n\tname = v\n");
+        assert!(!inspect(&root).unwrap().runs_code, "a harmless cut key does not ask");
     }
 
     /// A repository whose `.git` holds `files` besides its config.

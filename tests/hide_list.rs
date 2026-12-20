@@ -743,3 +743,22 @@ fn a_directory_above_a_hidden_path_is_not_removed_and_a_mode_change_reads_nothin
     assert!(!out.contains("SECRET-MODE"), "{out}");
     h.close();
 }
+
+// --- what the host keeps about calls ---
+
+/// No call reads, lists or writes the host's own state dir (the owners ledgers, which name each running call), even
+/// while its own entry is in it.
+#[test]
+fn a_call_cannot_read_list_or_write_the_hosts_state_dir() {
+    let (_d, r) = root();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let dir = h.state.path().join("owners");
+    let script = format!(
+        "ls -A '{d}' 2>/dev/null; cat '{d}'/* 2>/dev/null; touch '{d}/planted' 2>/dev/null; echo done",
+        d = dir.display()
+    );
+    let (_, out) = sh(&mut h, &r, &json!([]), &script);
+    assert_eq!(out.trim(), "done", "the call saw the host's state: {out}");
+    assert!(!dir.join("planted").exists(), "the call wrote into the host's state dir");
+    h.close();
+}

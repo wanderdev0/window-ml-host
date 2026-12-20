@@ -1284,11 +1284,13 @@ impl Session {
             let plan = Plan {
                 roots: p.config.roots.clone(),
                 tmp: tmp.clone(),
-                hidden: vec![
-                    store.out_dir().to_path_buf(),
-                    store.sock_dir().to_path_buf(),
-                    store.snap_dir().to_path_buf(),
-                ],
+                // The session's held output, sockets and snapshots, and the host's own state dir (the owners
+                // ledgers): no call reads or writes what the host keeps about calls.
+                hidden: [store.out_dir(), store.sock_dir(), store.snap_dir()]
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .chain(self.host.owners_dir.as_ref().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())))
+                    .collect(),
                 allow_read: p.named_secrets.clone(),
                 home: (self.host.host_env)("HOME").map(PathBuf::from),
                 outlives_host: matches!(p.owner_loss, OwnerLoss::Orphan(_)),

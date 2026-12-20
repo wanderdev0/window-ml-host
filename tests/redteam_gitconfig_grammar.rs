@@ -726,3 +726,34 @@ fn a_pager_value_outside_gits_integer_range_asks() {
     clean(&runs_of("[pager]\n\tlog = on\n"));
     clean(&runs_of("[pager]\n\tlog = off\n"));
 }
+
+// F4: git matches only the curl transports (http, https, ftp, ftps) case-insensitively; an uppercase or mixed-case
+// git, ssh, file, git+ssh or ssh+git scheme is handed to git-remote-<scheme>.
+#[test]
+fn an_uppercase_or_mixed_case_non_curl_scheme_asks() {
+    // Measured with git 2.56.0 and PATH stubs: each shape below invoked git-remote-GIT, git-remote-Git,
+    // git-remote-SSH, git-remote-Ssh, git-remote-FILE, git-remote-File, git-remote-GIT+SSH, git-remote-Git+Ssh,
+    // git-remote-SSH+GIT, git-remote-Ssh+Git.
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = GIT://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = Git://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = SSH://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = Ssh://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = FILE:///x\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = File:///x\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = GIT+SSH://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = Git+Ssh://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = SSH+GIT://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = Ssh+Git://host/path\n"));
+    asks_any(&runs_of("[submodule \"s\"]\n\turl = SSH://host/path\n"));
+    // The curl transports match in any case; the lowercase git, ssh, file and git+ssh/ssh+git forms are builtin.
+    clean(&runs_of("[remote \"origin\"]\n\turl = HTTP://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = HtTpS://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = FTP://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = Ftp://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = FTPS://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = ssh://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = file:///tmp/x\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git+ssh://host/path\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = ssh+git://host/path\n"));
+}

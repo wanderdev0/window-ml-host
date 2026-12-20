@@ -140,7 +140,7 @@ const MAX_URL: usize = 2048;
 
 /// The remotes the repository's own config files name, each parsed by [`canonical_remote`], or why there are none to
 /// report. A config whose remote URLs could mean something other than they say is `Err`: an include (followed or
-/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a remote with more than one URL, or a URL
+/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a remote with no URL or more than one, or a URL
 /// the host does not read. Each reason names the remote and the cause, never the URL or any part of it.
 pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
     let mut urls: Vec<(String, Vec<String>)> = Vec::new();
@@ -159,6 +159,11 @@ pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
                     return Err("the repository's config rewrites remote URLs (url.*.insteadOf)".into());
                 }
                 ("remote", "pushurl", Some(n)) => return Err(format!("remote {} has a push URL", shown_name(n))),
+                ("remote", _, Some(n)) if e.key != "url" => {
+                    if !urls.iter().any(|(m, _)| m == n) {
+                        urls.push((n.clone(), vec![]));
+                    }
+                }
                 ("remote", "url", Some(n)) => {
                     let v = e.value.clone().unwrap_or_default();
                     match urls.iter_mut().find(|(m, _)| m == n) {
@@ -172,6 +177,10 @@ pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
     }
     let mut out = Vec::new();
     for (name, list) in urls {
+        if list.is_empty() {
+            // git reads a remote with no URL as its name, so a list without it is not the one git would use.
+            return Err(format!("remote {} has no URL", shown_name(&name)));
+        }
         if list.len() > 1 {
             return Err(format!("remote {} has more than one URL", shown_name(&name)));
         }
@@ -655,7 +664,7 @@ mod tests {
     #[test]
     fn the_remotes_of_a_repository_are_reported_by_name_host_and_target() {
         let (_d, root) = repo_with(
-            "[remote \"origin\"]\n\turl = git@github.com:Me/Proj.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/them/proj\n[remote \"nourl\"]\n\tfetch = x\n",
+            "[remote \"origin\"]\n\turl = git@github.com:Me/Proj.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/them/proj\n",
         );
         let r = inspect(&root).unwrap();
         assert_eq!(
@@ -693,6 +702,10 @@ mod tests {
                 "includes another file",
             ),
             ("[includeIf \"gitdir:/x/\"]\npath = a.cfg", "includes another file"),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[remote \"second\"]\nfetch = +refs/heads/*:refs/x/*",
+                "remote second has no URL",
+            ),
             (
                 "[remote \"origin\"]\nurl = https://x-access-token:SECRET@github.com/o/r",
                 "remote origin's URL carries credentials",

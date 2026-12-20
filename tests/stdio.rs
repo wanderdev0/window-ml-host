@@ -1335,6 +1335,24 @@ fn a_planted_fsmonitor_does_not_run_and_the_facts_say_the_config_runs_code() {
     h.close();
 }
 
+/// The host reads a repository's config by git's own grammar; a file git would refuse is not read, so the facts say it
+/// runs code and the call asks.
+#[test]
+fn a_config_git_would_refuse_says_the_config_runs_code() {
+    let (_d, r) = root();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+    let cfg = r.join(".git/config");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("[core]\n\tk = \"open\n");
+    std::fs::write(&cfg, text).unwrap();
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(f["repoConfigRunsCode"], true, "{f}");
+    assert!(f["repo"]["reasons"][0].as_str().unwrap().contains("is not a config git reads"), "{f}");
+    h.close();
+}
+
 #[test]
 fn a_plain_repository_runs_no_code_and_a_plain_directory_is_no_repository() {
     let (_d, r) = root();

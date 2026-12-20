@@ -484,7 +484,6 @@ fn a_remote_with_an_empty_url_nulls_the_fact() {
 }
 
 #[test]
-#[ignore = "repo.remotes: a remote with no URL nulls the whole fact"]
 fn a_remote_with_no_url_nulls_the_fact() {
     let (d, base) = tmp();
     // One clean remote and one entry with no URL at all: null, never a partial list with a guessed target for it.

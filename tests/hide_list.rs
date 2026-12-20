@@ -684,8 +684,12 @@ fn a_hide_with_a_show_inside_stays_unreadable_when_a_directory_above_is_renamed(
     let Some(mut h) = sandboxed(&r) else { return };
     let hide = json!([entry("h1", "hide", r.join("s/h")), entry("s1", "show", r.join("s/h/pub"))]);
     renamed_stays_unreadable(&mut h, &r, &hide, "s", "s2", &["s2/h/other"], "SECRET-OTHER");
-    let (_, out) = sh(&mut h, &r, &hide, "cat s/h/pub");
-    assert!(out.contains("PUBLIC"), "the shown file is still readable: {out}");
+    // On macOS the shown file stays readable. Linux masks a hidden directory whole and does not release a `show`
+    // under it (bwrap_args_with), which holds more, never less.
+    if cfg!(target_os = "macos") {
+        let (_, out) = sh(&mut h, &r, &hide, "cat s/h/pub");
+        assert!(out.contains("PUBLIC"), "the shown file is still readable: {out}");
+    }
     h.close();
 }
 

@@ -757,3 +757,25 @@ fn an_uppercase_or_mixed_case_non_curl_scheme_asks() {
     clean(&runs_of("[remote \"origin\"]\n\turl = git+ssh://host/path\n"));
     clean(&runs_of("[remote \"origin\"]\n\turl = ssh+git://host/path\n"));
 }
+
+// F5: git parses a leading-zero pager integer as base-0 (octal), so a digit 8 or 9 makes it a command, not a boolean.
+#[test]
+fn a_leading_zero_integer_with_digits_outside_octal_asks() {
+    // Measured on a tty with git 2.56.0: each value below ran `unable to execute pager '<value>'`, and
+    // `git config --type=bool` rejects it as a bad boolean. `08` is the first failing shape.
+    asks_any(&runs_of("[pager]\n\tlog = 08\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 09\n"));
+    asks_any(&runs_of("[pager]\n\tlog = +09\n"));
+    asks_any(&runs_of("[pager]\n\tlog = -09\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0009\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0002147483647\n"));
+    asks_any(&runs_of("[pager]\n\tlog = 0000000000000000000000000000000000000009\n"));
+    // Octal digits inside int, and long leading zeros resolving inside int, are booleans in git.
+    clean(&runs_of("[pager]\n\tlog = 07\n"));
+    clean(&runs_of("[pager]\n\tlog = 010\n"));
+    clean(&runs_of("[pager]\n\tlog = 01234567\n"));
+    clean(&runs_of("[pager]\n\tlog = 00\n"));
+    clean(&runs_of("[pager]\n\tlog = 0000000000000000000001\n"));
+    clean(&runs_of("[pager]\n\tlog = 2147483647\n"));
+    clean(&runs_of("[pager]\n\tlog = -2147483648\n"));
+}

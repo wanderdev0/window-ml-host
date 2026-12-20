@@ -27,6 +27,7 @@ async fn an_unavailable_sandbox_is_reported_and_nothing_runs_without_start() {
         store: Arc::new(Store::create(base.path()).unwrap()),
         host_env: Box::new(|k| std::env::var(k).ok()),
         owners_dir: None,
+        held_dir: None,
         warden: None,
         transport: Default::default(),
         home: None,

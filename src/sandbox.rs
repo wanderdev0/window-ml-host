@@ -754,6 +754,9 @@ pub struct Hides {
     pub unapplied: Vec<Unapplied>,
     /// The root-top files the session held in its earlier calls ([`Earlier`]): held in this one too.
     pub earlier: Earlier,
+    /// What this call's list did to the record of hidden links' targets ([`crate::held`]): `None` where the list was
+    /// not resolved, which leaves the record as it is.
+    pub links: Option<crate::held::LinkRecall>,
 }
 
 /// A `show` that decided a member of a held group but could not release it (PROTOCOL.md, "The hide list").
@@ -812,7 +815,23 @@ pub fn resolve_hides_with(
     strict: bool,
     earlier: &Earlier,
 ) -> Result<Hides, (String, String)> {
+    resolve_hides_held(list, roots, named, strict, earlier, &[])
+}
+
+/// [`resolve_hides_with`], with `links` the targets hidden symlinks reached in earlier calls ([`crate::held`]). A
+/// target whose hide is still in the list unchanged, and whose path is still the recorded file, is held whatever became
+/// of the link: renamed, removed or pointed elsewhere, it would otherwise have widened this call's access.
+pub fn resolve_hides_held(
+    list: Vec<Entry>,
+    roots: &[PathBuf],
+    named: &[PathBuf],
+    strict: bool,
+    earlier: &Earlier,
+    links: &[crate::held::Link],
+) -> Result<Hides, (String, String)> {
+    use std::os::unix::fs::MetadataExt;
     let mut h = Hides { earlier: earlier.clone(), ..Hides::default() };
+    let mut recall = crate::held::LinkRecall::default();
     for e in list.iter().filter(|e| e.effect == Effect::Hide) {
         let (found, stopped) = hide_list::walk(&e.pattern, HIDE_MATCHES_MAX + 1, HIDE_WALK_CAP);
         for m in found {
@@ -825,10 +844,21 @@ pub fn resolve_hides_with(
             match std::fs::symlink_metadata(&m) {
                 Ok(md) if md.file_type().is_symlink() => {
                     // What opening the link reaches is its target: hold that too, wherever it is.
-                    if let Some(t) =
-                        real.as_ref().filter(|t| !own(t) && t.metadata().is_ok_and(|x| x.is_file() || x.is_dir()))
+                    if let Some((t, md)) = real
+                        .as_ref()
+                        .filter(|t| !own(t))
+                        .and_then(|t| t.metadata().ok().filter(|x| x.is_file() || x.is_dir()).map(|md| (t, md)))
                     {
                         h.masks.push(t.clone());
+                        let root = roots.iter().find(|r| m.starts_with(r)).cloned();
+                        recall.found.push(crate::held::Link {
+                            hide: e.id.clone(),
+                            pattern: crate::held::pattern_key(&e.pattern),
+                            target: t.clone(),
+                            dev: md.dev(),
+                            ino: md.ino(),
+                            root: root.or_else(|| m.parent().map(Path::to_path_buf)).unwrap_or_default(),
+                        });
                     }
                 }
                 Ok(md) if md.is_file() || md.is_dir() => h.masks.push(m.clone()),
@@ -855,6 +885,25 @@ pub fn resolve_hides_with(
             ));
         }
     }
+    // The targets hidden links reached before: held while their hide stands and the file is the one recorded.
+    let hides: Vec<(String, String)> = list
+        .iter()
+        .filter(|e| e.effect == Effect::Hide)
+        .map(|e| (e.id.clone(), crate::held::pattern_key(&e.pattern)))
+        .collect();
+    for l in links.iter().filter(|l| hides.contains(&(l.hide.clone(), l.pattern.clone()))) {
+        match std::fs::symlink_metadata(&l.target) {
+            Ok(md) if md.dev() == l.dev && md.ino() == l.ino => {
+                if !h.masks.contains(&l.target) {
+                    h.masks.push(l.target.clone());
+                }
+                h.targets.push(l.target.clone());
+            }
+            _ => recall.gone.push(l.clone()),
+        }
+    }
+    recall.hides = hides;
+    h.links = Some(recall);
     // A group is released only when every held member (a held name, or one a `hide` decides) is decided `show`; the
     // other members go with them. Otherwise each `show` that decided a member is reported against each member still
     // holding the file, and the group stays held.

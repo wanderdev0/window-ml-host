@@ -397,6 +397,8 @@ impl<'a> Serving<'a> {
                 };
                 match (self.make_host)(transport) {
                     Ok(mut host) => {
+                        // A caller's record of what its hides held is its own, beside its ledgers.
+                        host.held_dir = Some(owners_dir.clone());
                         host.owners_dir = Some(owners_dir);
                         if events && !self.streams.contains_key(&opened.from) {
                             let start = now_ms.saturating_mul(1_000).max(self.floor);

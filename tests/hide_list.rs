@@ -21,8 +21,20 @@ impl Host {
     fn start() -> Host {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("owners");
+        Host::start_with(state, &[("WMLHOST_STATE_DIR", dir.as_os_str())])
+    }
+
+    /// A host whose state dir is `dir`, which an earlier host may have left its record in.
+    fn start_in(dir: &Path) -> Host {
+        Host::start_with(tempfile::tempdir().unwrap(), &[("WMLHOST_STATE_DIR", dir.as_os_str())])
+    }
+
+    fn start_with(state: tempfile::TempDir, env: &[(&str, &std::ffi::OsStr)]) -> Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_wmlhost"));
-        c.env("WMLHOST_STATE_DIR", &dir);
+        c.env_remove("WMLHOST_STATE_DIR").env_remove("XDG_STATE_HOME");
+        for (k, v) in env {
+            c.env(k, v);
+        }
         c.arg("chrome-extension://abcdefghijklmnopabcdefghijklmnop/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -760,5 +772,174 @@ fn a_call_cannot_read_list_or_write_the_hosts_state_dir() {
     let (_, out) = sh(&mut h, &r, &json!([]), &script);
     assert_eq!(out.trim(), "done", "the call saw the host's state: {out}");
     assert!(!dir.join("planted").exists(), "the call wrote into the host's state dir");
+    h.close();
+}
+
+// --- what the hides held outlives the host process ---
+
+/// A state dir the host may use: one it makes itself (0700) inside a temp dir.
+fn private_state() -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("state");
+    (d, p)
+}
+
+/// A configured host on `r` whose state dir is `dir`; `None` (closed) where there is no sandbox.
+fn sandboxed_in(dir: &Path, r: &Path) -> Option<Host> {
+    let mut h = Host::start_in(dir);
+    if !h.sandbox_available() {
+        h.close();
+        return None;
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    Some(h)
+}
+
+fn reads(names: &[&str]) -> String {
+    names.iter().map(|n| format!("cat '{n}' 2>/dev/null")).collect::<Vec<_>>().join("; ")
+}
+
+/// A hidden link's target stays unreadable after the link is renamed and the host restarts: the record of what the
+/// link reached is in the state dir, not in the host process.
+#[test]
+fn a_hidden_links_target_stays_unreadable_after_the_link_is_renamed_and_the_host_restarts() {
+    let (_d, r) = root();
+    let (_s, state) = private_state();
+    std::fs::create_dir_all(r.join("t/real")).unwrap();
+    std::fs::write(r.join("t/real/secret"), "SECRET-HELD\n").unwrap();
+    std::os::unix::fs::symlink(r.join("t/real/secret"), r.join("t/link")).unwrap();
+    let hide = json!([entry("h1", "hide", r.join("t/link"))]);
+    let Some(mut h) = sandboxed_in(&state, &r) else { return };
+    let (_, out) = sh(&mut h, &r, &hide, &reads(&["t/link", "t/real/secret"]));
+    assert!(!out.contains("SECRET-HELD"), "{out}");
+    h.close();
+    // What a call on Linux can do to a link (a plain entry), done here so it holds on both platforms.
+    std::fs::rename(r.join("t/link"), r.join("t/linkx")).unwrap();
+    let Some(mut h) = sandboxed_in(&state, &r) else { return };
+    let (_, out) = sh(&mut h, &r, &hide, &reads(&["t/linkx", "t/real/secret"]));
+    assert!(!out.contains("SECRET-HELD"), "read the target after the restart: {out}");
+    h.close();
+}
+
+/// A root-top dotenv link's target, held by inode, stays unreadable after a call under `write: "roots"` renames the
+/// link and the host restarts.
+#[test]
+fn a_root_top_links_target_stays_unreadable_after_the_link_is_renamed_and_the_host_restarts() {
+    let (_d, r) = root();
+    let (_s, state) = private_state();
+    std::fs::write(r.join("env.template"), "SECRET-TOP\n").unwrap();
+    std::os::unix::fs::symlink(r.join("env.template"), r.join(".env")).unwrap();
+    let Some(mut h) = sandboxed_in(&state, &r) else { return };
+    let (_, out) = sh(&mut h, &r, &json!([]), &reads(&[".env", "env.template"]));
+    assert!(!out.contains("SECRET-TOP"), "{out}");
+    let args = json!({ "argv": ["sh", "-c", "mv .env plain"], "cwd": r, "hideList": [] });
+    let facts = h.ok("spawn", args);
+    let id = facts["id"].as_str().unwrap().to_string();
+    h.ok("start", json!({ "id": id, "envelope": { "write": "roots", "exec": "any" } }));
+    h.done(&id);
+    h.close();
+    if r.join(".env").exists() {
+        std::fs::rename(r.join(".env"), r.join("plain")).unwrap();
+    }
+    let Some(mut h) = sandboxed_in(&state, &r) else { return };
+    let (_, out) = sh(&mut h, &r, &json!([]), &reads(&["plain", "env.template"]));
+    assert!(!out.contains("SECRET-TOP"), "read the template after the restart: {out}");
+    h.close();
+}
+
+/// A link pointed elsewhere holds both its old target and its new one.
+#[test]
+fn a_retargeted_hidden_link_holds_its_old_and_its_new_target() {
+    let (_d, r) = root();
+    let (_s, state) = private_state();
+    std::fs::write(r.join("a"), "SECRET-OLD\n").unwrap();
+    std::fs::write(r.join("b"), "SECRET-NEW\n").unwrap();
+    std::os::unix::fs::symlink(r.join("a"), r.join("link")).unwrap();
+    let hide = json!([entry("h1", "hide", r.join("link"))]);
+    let Some(mut h) = sandboxed_in(&state, &r) else { return };
+    sh(&mut h, &r, &hide, "true");
+    std::fs::remove_file(r.join("link")).unwrap();
+    std::os::unix::fs::symlink(r.join("b"), r.join("link")).unwrap();
+    let (_, out) = sh(&mut h, &r, &hide, &reads(&["a", "b", "link"]));
+    assert!(!out.contains("SECRET-OLD") && !out.contains("SECRET-NEW"), "{out}");
+    h.close();
+}
+
+/// A hide removed from the list, or edited, releases what its link reached; so does a different file at the path.
+#[test]
+fn a_hide_removed_or_edited_or_a_changed_file_releases_the_held_target() {
+    for case in ["removed", "edited", "file changed"] {
+        let (_d, r) = root();
+        let (_s, state) = private_state();
+        std::fs::create_dir_all(r.join("t")).unwrap();
+        std::fs::write(r.join("t/secret"), "SECRET-GONE\n").unwrap();
+        std::os::unix::fs::symlink(r.join("t/secret"), r.join("link")).unwrap();
+        let hide = json!([entry("h1", "hide", r.join("link"))]);
+        let Some(mut h) = sandboxed_in(&state, &r) else { return };
+        sh(&mut h, &r, &hide, "true");
+        std::fs::rename(r.join("link"), r.join("linkx")).unwrap();
+        let (_, out) = sh(&mut h, &r, &hide, &reads(&["t/secret"]));
+        assert!(!out.contains("SECRET-GONE"), "{case}: held before: {out}");
+        let next = match case {
+            "removed" => json!([entry("h2", "hide", r.join("other"))]),
+            "edited" => json!([entry("h1", "hide", r.join("link2"))]),
+            _ => {
+                // Written before the old file is freed, so it is another inode (a freed number is reused at once
+                // on Linux, and a reused inode number over-holds: docs/SANDBOX.md).
+                std::fs::write(r.join("t/secret.new"), "SECRET-GONE\n").unwrap();
+                std::fs::rename(r.join("t/secret.new"), r.join("t/secret")).unwrap();
+                hide.clone()
+            }
+        };
+        let (_, out) = sh(&mut h, &r, &next, &reads(&["t/secret"]));
+        assert!(out.contains("SECRET-GONE"), "{case}: still held: {out}");
+        // Released for good: the hide as it was first does not bring it back, the link being gone.
+        let (_, out) = sh(&mut h, &r, &hide, &reads(&["t/secret"]));
+        assert!(out.contains("SECRET-GONE"), "{case}: held again: {out}");
+        h.close();
+    }
+}
+
+/// `hello` says whether what the hides held is kept; a record this host cannot read is left untouched.
+#[test]
+fn hello_says_whether_the_record_is_kept_and_a_corrupt_one_is_left_untouched() {
+    let (_s, state) = private_state();
+    let mut h = Host::start_in(&state);
+    assert_eq!(h.ok("hello", json!({}))["held"], json!({ "kept": true }));
+    h.close();
+    std::fs::write(state.join("held.json"), "{not json").unwrap();
+    let mut h = Host::start_in(&state);
+    assert_eq!(h.ok("hello", json!({}))["held"], json!({ "kept": false, "why": "corrupt" }));
+    h.close();
+    assert_eq!(std::fs::read(state.join("held.json")).unwrap(), b"{not json");
+}
+
+/// Without `WMLHOST_STATE_DIR`, the record lives in the platform's per-user state location, which no call reads.
+#[test]
+fn the_default_record_location_is_hidden_from_calls() {
+    let (_d, r) = root();
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let tmp = home.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(r.join("secret"), "SECRET-DEF\n").unwrap();
+    std::os::unix::fs::symlink(r.join("secret"), r.join("link")).unwrap();
+    let mut h =
+        Host::start_with(tempfile::tempdir().unwrap(), &[("HOME", home.as_os_str()), ("TMPDIR", tmp.as_os_str())]);
+    if !h.sandbox_available() {
+        h.close();
+        return;
+    }
+    h.ok("configure", json!({ "roots": [&r] }));
+    sh(&mut h, &r, &json!([entry("h1", "hide", r.join("link"))]), "true");
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/wmlhost")
+    } else {
+        home.join(".local/state/wmlhost")
+    };
+    assert!(dir.join("held.json").is_file(), "no record at {}", dir.display());
+    let script = format!("ls -A '{d}' 2>/dev/null; cat '{d}'/* 2>/dev/null; echo done", d = dir.display());
+    let (_, out) = sh(&mut h, &r, &json!([]), &script);
+    assert_eq!(out.trim(), "done", "the call saw the record: {out}");
     h.close();
 }

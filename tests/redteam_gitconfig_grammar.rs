@@ -358,14 +358,19 @@ fn boolean_running_keys_follow_git_or_ask() {
 }
 
 #[test]
-fn alias_values_ask_only_for_a_shell_alias() {
-    for cfg in ["[alias]\nx = !sh\n", "[alias]\nx = \"!sh\"\n", "[alias]\nx =  !sh\n", "[alias]\nx = \" !sh\"\n"] {
+fn every_alias_value_asks_shell_or_not() {
+    for cfg in [
+        "[alias]\nx = !sh\n",
+        "[alias]\nx = \"!sh\"\n",
+        "[alias]\nx =  !sh\n",
+        "[alias]\nx = \" !sh\"\n",
+        "[alias]\nx = status\n",
+        "[alias]\nx\n",
+        "[alias]\nx =\n",
+        "[alias]\nx = \"\"\n",
+    ] {
         let r = runs_of(cfg);
         assert!(r.runs_code, "{cfg}: {:?}", r.reasons);
-    }
-    for cfg in ["[alias]\nx = status\n", "[alias]\nx\n", "[alias]\nx =\n", "[alias]\nx = \"\"\n"] {
-        let r = runs_of(cfg);
-        assert!(!r.runs_code, "{cfg}: {:?}", r.reasons);
     }
 }
 
@@ -838,4 +843,43 @@ fn every_scheme_case_form_with_colons_or_slashes_matches_git() {
             }
         }
     }
+}
+
+// F6: git composes pager.<cmd> from the command name, dots included, so [pager "a"] b (or [pager.a] b) is pager.a.b,
+// [pager "a.b"] c is pager.a.b.c and [pager "a.b.c"] d is pager.a.b.c.d. Measured on a tty with git 2.56.0, each dotted
+// alias a.b, a.b.c, a.b.c.d ran the configured pager in both the subsection and legacy header forms; boolean values and
+// the bare key turned paging on (default pager) or off and ran no command.
+#[test]
+fn a_dotted_pager_key_asks_and_boolean_values_stay_clean() {
+    asks_any(&runs_of("[pager \"a\"]\n\tb = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[pager.a]\n\tb = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[pager \"a.b\"]\n\tc = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[pager.a.b]\n\tc = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[pager \"a.b.c\"]\n\td = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[pager.a.b.c]\n\td = /bin/echo PAGER-DOT\n"));
+    asks_any(&runs_of("[PAGER \"a\"]\n\tb = /bin/echo PAGER-DOT\n"));
+    clean(&runs_of("[pager \"a\"]\n\tb = false\n"));
+    clean(&runs_of("[pager \"a\"]\n\tb = true\n"));
+    clean(&runs_of("[pager \"a\"]\n\tb = off\n"));
+    clean(&runs_of("[pager \"a\"]\n\tb = 0\n"));
+    clean(&runs_of("[pager \"a\"]\n\tb\n"));
+    clean(&runs_of("[pager \"a.b\"]\n\tc = yes\n"));
+    clean(&runs_of("[pager.a.b.c]\n\td = 1\n"));
+}
+
+// F7: every alias in the repository's config asks, always, in the [alias] and [alias "<name>"] command forms and in any
+// case of the section name: without a leading bang its arguments can still make git run a program. Measured with git
+// 2.56.0: alias hk = -c core.hooksPath=hooks commit ran the pre-commit hook, alias dt = difftool -y --extcmd ran the
+// extcmd, alias gp = grep --open-files-in-pager ran the program, and [alias "sub"] command = status ran as `git sub`.
+#[test]
+fn every_alias_in_a_repository_config_asks() {
+    asks_any(&runs_of("[alias]\n\tst = status\n"));
+    asks_any(&runs_of("[alias]\n\thk = -c core.hooksPath=hooks commit -m x\n"));
+    asks_any(&runs_of("[alias]\n\tdt = difftool -y --extcmd=./ext.sh HEAD\n"));
+    asks_any(&runs_of("[alias]\n\tgp = grep --open-files-in-pager=./ext.sh hi\n"));
+    asks_any(&runs_of("[alias \"sub\"]\n\tcommand = status\n"));
+    asks_any(&runs_of("[alias \"s2\"]\n\tcommand = !echo PWN\n"));
+    asks_any(&runs_of("[alias.sub]\n\tcommand = status\n"));
+    asks_any(&runs_of("[ALIAS]\n\tst = status\n"));
+    asks_any(&runs_of("[Alias \"sub\"]\n\tCOMMAND = status\n"));
 }

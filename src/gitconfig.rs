@@ -858,6 +858,20 @@ mod tests {
         assert!(!r.runs_code, "{:?}", r.reasons);
     }
 
+    /// The host follows at most 64 config files, the repository's own included, however shallow they are: one more
+    /// asks.
+    #[test]
+    fn more_include_reads_than_the_host_follows_ask_within_the_depth_limit() {
+        // 1 + 63 files is the most the host follows; 1 + 64 is one more.
+        for (n, asks) in [(63, false), (64, true)] {
+            let cfg = format!("[include]\n{}", "\tpath = c.cfg\n".repeat(n));
+            let (_d, root) = repo_with_files(&cfg, &[("c.cfg", "[user]\n\tname = x\n")]);
+            let r = inspect(&root).unwrap();
+            assert_eq!(r.runs_code, asks, "{n} includes: {:?}", r.reasons);
+            assert_eq!(r.reasons.iter().any(|w| w.contains("read more files")), asks, "{:?}", r.reasons);
+        }
+    }
+
     /// Only an include that is not there is missing; one the host cannot resolve for any other reason asks.
     #[cfg(unix)]
     #[test]
@@ -970,6 +984,7 @@ mod tests {
             ("[alias]\nx = !rm -rf /", "alias.x"),
             ("[alias]\nst = status", "alias.st"),
             ("[alias \"a.b\"]\ncommand = log", "alias.a.b.command"),
+            ("[alias \"x\"]\ncommand = !prog", "alias.x.command"),
             ("[pager \"a\"]\nb = less", "pager.a.b"),
             ("[gpg]\nprogram = g", "gpg.program"),
             ("[remote \"o\"]\nuploadpack = u", "remote.o.uploadpack"),

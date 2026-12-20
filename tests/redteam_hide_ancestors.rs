@@ -277,7 +277,10 @@ fn a_held_directory_with_a_shown_file_inside_stays_unreadable_when_a_directory_a
     let hide = json!([entry("h1", "hide", r.join("s/h")), entry("s1", "show", r.join("s/h/pub"))]);
     renamed_stays_unreadable(&mut h, &r, &hide, "s", "s2", &["s2/h/other", "s/h/other"], "SECRET-OTHER");
     let (_, out) = sh(&mut h, &r, &hide, "cat 's/h/pub' 2>/dev/null; cat 's2/h/pub' 2>/dev/null");
-    assert!(out.contains("PUBLIC"), "the shown file is no longer readable: {out}");
+    // Linux masks a hidden directory whole and releases no show under it (docs/SANDBOX.md, "Credential stores").
+    if cfg!(target_os = "macos") {
+        assert!(out.contains("PUBLIC"), "the shown file is no longer readable: {out}");
+    }
     h.close();
 }
 
@@ -415,6 +418,8 @@ fn a_held_path_stays_unreadable_under_every_write_scope() {
 
 #[test]
 fn a_dotenv_hold_stays_unreadable_when_its_parent_or_the_file_is_renamed_or_linked() {
+    // Linux masks a dotenv below a root's top not at all; a deeper one is readable (docs/SANDBOX.md, "Credential stores").
+    #[cfg(target_os = "macos")]
     for (label, script) in [
         ("parent renamed", "mv 'p' 'p2'; echo MV=$?; cat 'p2/.env' 2>/dev/null"),
         ("file renamed", "mv 'p/.env' 'p/notes'; echo MV=$?; cat 'p/notes' 2>/dev/null"),

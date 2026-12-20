@@ -279,11 +279,12 @@ fn a_refusal_reason_carries_no_value_byte() {
         assert!(!r4.reasons[0].contains(c), "{:?} carries {c:?}", r4.reasons);
     }
 
-    // Positive control: a readable value IS named in its reason.
+    // Positive control: a readable key IS named in its reason, and its value is not.
     let (d5, root5) = repo(b"[core]\nfsmonitor = /x\n", &[]);
     let r5 = inspect_root(&root5);
     assert!(r5.runs_code, "{:?}", r5.reasons);
-    assert!(r5.reasons.iter().any(|w| w.contains("core.fsmonitor = /x")), "{:?}", r5.reasons);
+    assert!(r5.reasons.iter().any(|w| w.contains("core.fsmonitor")), "{:?}", r5.reasons);
+    assert!(!r5.reasons.iter().any(|w| w.contains("/x")), "{:?} names the value", r5.reasons);
 
     drop((d4, d5));
 }

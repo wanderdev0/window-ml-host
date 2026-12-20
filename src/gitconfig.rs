@@ -306,8 +306,7 @@ fn key_matches(pattern: &str, e: &Entry) -> bool {
 /// Whether git runs this value of a key in a family with these `runs` terms. `None` is a bare key, which git reads as
 /// true.
 fn value_runs(runs: Runs, value: Option<&str>) -> bool {
-    let boolean =
-        |v: &str| matches!(v, "" | "true" | "false" | "yes" | "no" | "on" | "off") || v.parse::<i32>().is_ok();
+    let boolean = |v: &str| matches!(v, "" | "true" | "false" | "yes" | "no" | "on" | "off") || git_int(v).is_some();
     let Some(v) = value else { return matches!(runs, Runs::Always | Runs::UnlessFalse) };
     let lower = v.to_ascii_lowercase();
     match runs {
@@ -321,12 +320,16 @@ fn value_runs(runs: Runs, value: Option<&str>) -> bool {
     }
 }
 
-/// The schemes git reaches a `<scheme>://` URL with on its own, never through `git remote-<scheme>`, compared case
-/// insensitively.
-const BUILTIN_SCHEMES: &[&str] = &["git", "http", "https", "ftp", "ftps", "file", "ssh", "git+ssh", "ssh+git"];
+/// The schemes git reaches a `<scheme>://` URL with on its own, never through `git remote-<scheme>`, compared as
+/// written.
+const BUILTIN_SCHEMES: &[&str] = &["git", "file", "ssh", "git+ssh", "ssh+git"];
+
+/// The schemes git reaches through curl, compared case insensitively, as curl does.
+const CURL_SCHEMES: &[&str] = &["http", "https", "ftp", "ftps"];
 
 /// Whether git hands a URL to `git remote-<scheme>` (transport.c): a run of URL scheme characters (a letter or digit,
-/// then letters, digits and `+-.`) followed by `::`, or by `://` when the scheme is not one of `BUILTIN_SCHEMES`.
+/// then letters, digits and `+-.`) followed by `::`, or by `://` when the scheme is neither one of `BUILTIN_SCHEMES` as
+/// written nor one of `CURL_SCHEMES` in any case.
 fn helper_scheme(url: &str) -> bool {
     let n = url
         .bytes()
@@ -336,7 +339,27 @@ fn helper_scheme(url: &str) -> bool {
     let rest = &url[n..];
     n > 0
         && (rest.starts_with("::")
-            || (rest.starts_with("://") && !BUILTIN_SCHEMES.iter().any(|b| b.eq_ignore_ascii_case(&url[..n]))))
+            || (rest.starts_with("://")
+                && !BUILTIN_SCHEMES.contains(&&url[..n])
+                && !CURL_SCHEMES.iter().any(|b| b.eq_ignore_ascii_case(&url[..n]))))
+}
+
+/// A plain integer as git's boolean parser reads one: an optional sign, then decimal digits, or octal ones after a
+/// leading `0`, inside the 32-bit range. A hexadecimal or unit-suffixed value is `None`, which makes it ask: git reads
+/// some of those as booleans too, and asking is the safe side.
+fn git_int(v: &str) -> Option<i32> {
+    let (neg, digits) = match v.as_bytes().first() {
+        Some(b'-') => (true, &v[1..]),
+        Some(b'+') => (false, &v[1..]),
+        _ => (false, v),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let radix = if digits.len() > 1 && digits.starts_with('0') { 8 } else { 10 };
+    let significant = digits.trim_start_matches('0');
+    let n = if significant.is_empty() { 0 } else { i64::from_str_radix(significant, radix).ok()? };
+    i32::try_from(if neg { -n } else { n }).ok()
 }
 
 /// Whether one entry makes git run a program; the reason names the key, never its value.
@@ -1030,6 +1053,8 @@ mod tests {
             "[remote \"o\"]\n\turl = git://example.com/x\n\tpushurl = \" zz://host/p\"\n",
             "[remote \"o\"]\n\turl = git+ssh://example.com/x\n\tpushurl = HTTPS://example.com/x\n",
             "[pager]\n\tlog = 2147483647\n\tdiff = -2147483648\n",
+            "[pager]\n\tlog = 07\n\tdiff = 010\n\tshow = 00\n\tbranch = -017777777777\n",
+            "[remote \"o\"]\n\turl = HtTpS://example.com/x\n\tpushurl = FTP://example.com/x\n",
             "[submodule \"m\"]\n\tupdate = rebase\n",
             "[sendemail]\n\tsmtpServer = mail.example.com\n",
         ] {
@@ -1047,6 +1072,13 @@ mod tests {
             "[submodule \"m\"]\n\turl = 9a://host/p\n",
             "[pager]\n\tlog = 2147483648\n",
             "[pager]\n\tlog = -2147483649\n",
+            "[pager]\n\tlog = 08\n",
+            "[pager]\n\tlog = -09\n",
+            "[pager]\n\tlog = 0002147483647\n",
+            "[remote \"o\"]\n\turl = GIT://host/p\n",
+            "[remote \"o\"]\n\turl = Ssh+Git://host/p\n",
+            "[submodule \"m\"]\n\turl = SSH://host/p\n",
+            "[remote \"o\"]\n\tpushurl = File:///x\n",
         ] {
             let (_d, root) = repo_with(cfg);
             assert!(inspect(&root).unwrap().runs_code, "{cfg}");

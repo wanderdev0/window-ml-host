@@ -623,13 +623,11 @@ fn sh(h: &mut Host, r: &Path, hide: &Value, script: &str) -> (i64, String) {
 }
 
 /// Renames `from` to `to` in one call, then reads `file` under each of `names` in the next: the content is never read.
-/// On macOS the rename itself is refused, so nothing moved; on Linux the mask is a mount and moves with the directory.
+/// The rename itself is refused, so nothing moved: macOS denies the directory's name, and on Linux it is a mount point.
 fn renamed_stays_unreadable(h: &mut Host, r: &Path, hide: &Value, from: &str, to: &str, names: &[&str], secret: &str) {
     let (code, _) = sh(h, r, hide, &format!("mv '{from}' '{to}'"));
-    if cfg!(target_os = "macos") {
-        assert_ne!(code, 0, "renaming {from} succeeded");
-        assert!(r.join(from).exists() && !r.join(to).exists(), "{from} moved");
-    }
+    assert_ne!(code, 0, "renaming {from} succeeded");
+    assert!(r.join(from).exists() && !r.join(to).exists(), "{from} moved");
     let reads = names.iter().map(|n| format!("cat '{n}' 2>/dev/null")).collect::<Vec<_>>().join("; ");
     let (_, out) = sh(h, r, hide, &reads);
     assert!(!out.contains(secret), "read {secret} after renaming {from}: {out}");
@@ -721,5 +719,23 @@ fn directories_above_a_hidden_path_still_take_new_names_and_their_siblings_still
     );
     assert_eq!(code, 0);
     assert!(r.join("d1/new.txt").exists() && r.join("d1/d2/newdir").is_dir() && r.join("d1/side2").is_dir());
+    h.close();
+}
+
+/// A directory above a hidden path is not removed, and a mode change to it (allowed on Linux, where the directory is a
+/// mount point and keeps its mode bits writable) still leaves the hidden content unreadable.
+#[test]
+fn a_directory_above_a_hidden_path_is_not_removed_and_a_mode_change_reads_nothing() {
+    let (_d, r) = root();
+    std::fs::create_dir_all(r.join("d1/empty")).unwrap();
+    std::fs::create_dir_all(r.join("d1/d2/P")).unwrap();
+    std::fs::write(r.join("d1/d2/P/f"), "SECRET-MODE\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("h1", "hide", r.join("d1/d2/P")), entry("h2", "hide", r.join("d1/empty/x"))]);
+    let (code, _) = sh(&mut h, &r, &hide, "rmdir d1/empty");
+    assert_ne!(code, 0, "an empty directory above a hidden path was removed");
+    assert!(r.join("d1/empty").is_dir());
+    let (_, out) = sh(&mut h, &r, &hide, "chmod 777 d1/d2 2>/dev/null; cat d1/d2/P/f 2>/dev/null");
+    assert!(!out.contains("SECRET-MODE"), "{out}");
     h.close();
 }

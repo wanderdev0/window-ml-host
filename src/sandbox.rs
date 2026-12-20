@@ -904,7 +904,8 @@ pub fn resolve_hides_with(
     Ok(h)
 }
 
-/// Every directory above a path the call holds, strictly inside a root or the call's temp dir: above each held path
+/// Every directory above a path the call holds, strictly inside a root or the call's temp dir (macOS denies each a
+/// write as a name; Linux binds each onto itself): above each held path
 /// the walk found, each held path's realpath, each of the plan's own hidden paths, and each `hide` pattern's literal
 /// prefix (the prefix itself too when the pattern has a glob below it, since it then holds what the glob matches). A
 /// root and the temp dir themselves are not in it, nor anything above them: a call cannot write there.
@@ -1166,6 +1167,15 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     push(&[&s("--ro-bind"), &s("/"), &s("/"), &s("--dev"), &s("/dev"), &s("--proc"), &s("/proc")]);
     for r in plan.roots.iter().chain(std::iter::once(&plan.tmp)) {
         push(&[&s("--bind"), &r.clone().into(), &r.clone().into()]);
+    }
+    // A held path stays unreadable under any name a call can give it. A mask is found by path when the sandbox is
+    // built, so each directory above a held path inside a root or the temp dir is bound onto itself: a mount point,
+    // which no call can rename or remove. Parents come first (the list is sorted), and everything bound later (the
+    // protected names, the masks) lands on top of these.
+    for d in held_ancestors(plan, hides) {
+        if std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
+            push(&[&s("--bind"), &d.clone().into(), &d.into()]);
+        }
     }
     for r in &plan.roots {
         // Every protected name, from the lists the grants and the tripwire read, so a name added there is bound here.
@@ -1976,6 +1986,27 @@ mod tests {
         }
     }
     // --- a hidden path's directories, held as names ---
+
+    #[test]
+    fn bwrap_binds_each_directory_above_a_held_path_onto_itself_before_any_mask() {
+        let r = tempfile::tempdir().unwrap();
+        let r = r.path().canonicalize().unwrap();
+        std::fs::create_dir_all(r.join("d1/d2/P")).unwrap();
+        let plan = Plan { roots: vec![r.clone()], ..plan() };
+        let hides = Hides { held: vec![r.join("d1/d2/P")], masks: vec![r.join("d1/d2/P")], ..Hides::default() };
+        let args: Vec<String> =
+            bwrap_args_with(&plan, &r, &hides).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = |w: [&str; 3]| args.windows(3).position(|x| x == w).unwrap_or_else(|| panic!("{w:?}: {args:?}"));
+        let (d1, d2) = (r.join("d1").display().to_string(), r.join("d1/d2").display().to_string());
+        let p = r.join("d1/d2/P").display().to_string();
+        let mask = args.windows(2).position(|x| x == ["--tmpfs", p.as_str()]).expect("the held directory is masked");
+        assert!(at(["--bind", &d1, &d1]) < at(["--bind", &d2, &d2]), "parents first: {args:?}");
+        assert!(at(["--bind", &d2, &d2]) < mask, "a later bind would cover the mask: {args:?}");
+        assert!(
+            !args.windows(3).any(|x| x == ["--bind", p.as_str(), p.as_str()]),
+            "the held path itself is masked, not bound"
+        );
+    }
 
     #[test]
     fn the_directories_above_a_held_path_inside_a_root_are_held_and_nothing_else() {

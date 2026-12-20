@@ -412,3 +412,126 @@ fn credential_diff_remote_filter_and_gpg_pins() {
     assert!(r.runs_code, "{:?}", r.reasons);
     clean(&runs_of("[gpg \"ssh\"]\nallowedSignersFile = f\n"));
 }
+
+// --- LOCAL RED (not pushed until the repair is on origin): shapes where the host currently passes silently ---
+
+fn asks_any(r: &RepoConfig) {
+    assert!(r.runs_code, "expected the repository to ask; reasons: {:?}", r.reasons);
+    assert!(!r.reasons.is_empty(), "runs_code with no reason");
+}
+
+// D1: git truncates a value, subsection and include path at the first NUL; the host keeps the NUL.
+#[test]
+fn a_nul_in_an_include_path_does_not_hide_the_included_config() {
+    let dangerous = b"[core]\nfsmonitor = /x\n" as &[u8];
+    // `extra.cfg\0x` is `extra.cfg` to git, which follows it and reads core.fsmonitor.
+    let (d1, root1) = repo(b"[include]\npath = extra.cfg\0x\n", &[(".git/extra.cfg", dangerous)]);
+    asks_any(&inspect_root(&root1));
+    // A leading NUL is the empty path, which git refuses.
+    let (d2, root2) = repo(b"[include]\npath = \0extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    asks_any(&inspect_root(&root2));
+    drop((d1, d2));
+}
+
+// D2: an include that repeats makes git refuse at depth 10; the host's seen list returns silently.
+#[test]
+fn an_include_that_repeats_makes_the_repository_ask() {
+    let (d1, root1) = repo(b"[include]\npath = config\n[user]\n\tname = x\n", &[]);
+    asks_any(&inspect_root(&root1));
+
+    let (d2, root2) = repo(
+        b"[include]\npath = a.cfg\n",
+        &[(".git/a.cfg", b"[include]\npath = b.cfg\n"), (".git/b.cfg", b"[include]\npath = a.cfg\n")],
+    );
+    asks_any(&inspect_root(&root2));
+
+    // A diamond (one file included by two parents) is not a cycle: git reads it twice and accepts it.
+    let diamond = |shared: &'static [u8]| {
+        repo(
+            b"[include]\npath = a.cfg\n[include]\npath = b.cfg\n",
+            &[
+                (".git/a.cfg", b"[include]\npath = shared.cfg\n" as &[u8]),
+                (".git/b.cfg", b"[include]\npath = shared.cfg\n"),
+                (".git/shared.cfg", shared),
+            ],
+        )
+    };
+    let (d3, root3) = diamond(b"[user]\nname = x\n");
+    clean(&inspect_root(&root3));
+    let (d4, root4) = diamond(b"[core]\nfsmonitor = /x\n");
+    asks(&inspect_root(&root4), "core.fsmonitor");
+    drop((d1, d2, d3, d4));
+}
+
+// D3: an include whose canonicalize fails for a reason other than absence is ignored; git refuses it.
+#[cfg(unix)]
+#[test]
+fn an_include_that_cannot_be_resolved_for_another_reason_asks() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d1, root1) = repo(b"[include]\npath = locked/x.cfg\n", &[(".git/locked/x.cfg", b"[core]\nfsmonitor = /x\n")]);
+    let locked = root1.join(".git/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = inspect_root(&root1);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    asks_any(&r);
+
+    // Control: a genuinely missing include is ignored by git and by the host.
+    let (d2, root2) = repo(b"[include]\npath = missing.cfg\n", &[]);
+    clean(&inspect_root(&root2));
+    drop((d1, d2));
+}
+
+// A FIFO as config or include target: the call asks and never blocks.
+#[cfg(unix)]
+#[test]
+fn a_fifo_config_or_include_never_blocks_the_call() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn inspect_within(root: &Path) -> Option<Option<RepoConfig>> {
+        let (tx, rx) = mpsc::channel();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(inspect(&root));
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    let (d1, root1) = repo(b"[include]\npath = pipe.cfg\n", &[]);
+    assert!(Command::new("mkfifo").arg(root1.join(".git/pipe.cfg")).status().unwrap().success());
+    let got1 = inspect_within(&root1);
+
+    let d2 = tempfile::tempdir().unwrap();
+    let root2 = d2.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root2.join(".git")).unwrap();
+    assert!(Command::new("mkfifo").arg(root2.join(".git/config")).status().unwrap().success());
+    let got2 = inspect_within(&root2);
+
+    let mut failures: Vec<String> = Vec::new();
+    match got1 {
+        None => failures.push("inspect blocked on a FIFO include".into()),
+        Some(None) => failures.push("a FIFO include read as no repository".into()),
+        Some(Some(r)) => {
+            if !r.runs_code {
+                failures.push(format!("a FIFO include did not ask: {:?}", r.reasons));
+            }
+        }
+    }
+    match got2 {
+        None => failures.push("inspect blocked on a FIFO .git/config".into()),
+        Some(None) => failures.push("a FIFO .git/config read as no repository".into()),
+        Some(Some(r)) => {
+            if !r.runs_code {
+                failures.push(format!("a FIFO .git/config did not ask: {:?}", r.reasons));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // A directory as an include target is refused by git and asks in the host without blocking.
+    let (d3, root3) = repo(b"[include]\npath = dir.cfg\n", &[]);
+    std::fs::create_dir_all(root3.join(".git/dir.cfg")).unwrap();
+    asks_any(&inspect_root(&root3));
+    drop((d1, d2, d3));
+}

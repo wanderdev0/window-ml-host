@@ -3494,7 +3494,8 @@ fn a_credentialed_gh_reaches_only_its_proxy_and_the_proxy_only_the_listed_hosts(
     ]);
     assert_eq!(
         f["credential"],
-        json!({ "provider": "github", "ports": [443], "hosts": hosts, "profile": "credentialed:github" })
+        json!({ "provider": "github", "ports": [443], "hosts": hosts, "profile": "credentialed:github",
+                "scopeEnforced": false })
     );
     assert_eq!(f["placement"], "host-sandbox");
     let out = text(&h.read_all(&d["stdout"]));

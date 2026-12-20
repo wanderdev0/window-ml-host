@@ -131,7 +131,7 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "repoConfigRunsCode": false,                  // the repository's own config makes git run a program; false with no repository
   "paths": [{ "arg": 3, "given": "HEAD~1", "path": "/Users/me/src/proj/HEAD~1",
               "inRoot": true, "secret": false, "exists": false }],
-  "credential": null,                           // { provider, ports, profile } when the spawn asked for one and it is honoured
+  "credential": null,                           // { provider, ports, hosts, profile, scopeEnforced } when the spawn asked for one and it is honoured
   "effects": "unknown",                         // from the program manifest once one exists (root F); "unknown" until then
   "mode": "host",
   "sandboxed": true,
@@ -338,7 +338,10 @@ one that answers anonymously without saying so:
 - Not over the hub (`CredentialRefused`): only a connection on this machine may send the person's token.
 
 The facts then carry `"credential": { "provider": "github", "ports": [443], "hosts": [<names>], "profile":
-"credentialed:github" }`.
+"credentialed:github", "scopeEnforced": false }`. `scopeEnforced` says whether the credential itself is held to the
+resource a policy allowed. github's is `false`: `gh auth token` is the person's own token, which reaches every
+repository they can write to, so the repository a policy names is decided by the policy and the describer and not
+narrowed on the wire.
 At `start`, after the verdict and before the program runs, the host obtains the token by running the call's own
 resolved binary unconfined with the provider's arguments (`gh auth token --hostname github.com`), in an environment of
 the host's `HOME`, `USER`, `LOGNAME`, the call's `PATH` and the person's own `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,

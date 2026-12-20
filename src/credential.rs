@@ -40,6 +40,10 @@ pub struct Provider {
     pub fixed_env: &'static [(&'static str, &'static str)],
     /// The host's own variables the TOKEN FETCH sees (where the person's program keeps its config); never the call.
     pub fetch_pass: &'static [&'static str],
+    /// Whether the credential itself is held to the call's resource scope (the repository a policy allowed), reported
+    /// as `credential.scopeEnforced`. `false` when the token reaches every resource the person can: the scope is then
+    /// decided by the policy and the describer, and nothing on the wire narrows it.
+    pub scope_enforced: bool,
 }
 
 /// Every provider this host holds.
@@ -61,6 +65,8 @@ pub const PROVIDERS: &[Provider] = &[Provider {
     config_env: "GH_CONFIG_DIR",
     fixed_env: &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_TELEMETRY", "0")],
     fetch_pass: &["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN"],
+    // `gh auth token` is the person's own OAuth token: every repository they can write to.
+    scope_enforced: false,
 }];
 
 /// The manifests a credential is honoured for: byte copies of window-ml's shipped ones, pinned with the rest of

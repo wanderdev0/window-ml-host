@@ -832,7 +832,7 @@ impl Session {
             "env": { "set": env.plain.keys().chain(env.secrets.keys()).collect::<Vec<_>>(),
                      "secrets": env.secrets.values().collect::<Vec<_>>(),
                      "free": env::is_free(&env) },
-            "repo": repo.as_ref().map(|r| json!({ "root": r.root, "reasons": r.reasons })),
+            "repo": repo.as_ref().map(repo_fact),
             // No repository encloses the call, so no repository config runs code: false. null is kept for a fact
             // the host could compute nothing of (PROTOCOL.md).
             "repoConfigRunsCode": repo.as_ref().is_some_and(|r| r.runs_code),
@@ -2300,6 +2300,16 @@ fn opt_bool(a: &Map<String, Value>, k: &str) -> Result<Option<bool>, Fail> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => fail("BadRequest", format!("{k} is a boolean")),
+    }
+}
+
+/// The `repo` fact: the work tree, the reasons its config runs code, and its remotes by name, host and canonical
+/// target, or `null` with `remotesWhy` (PROTOCOL.md, "spawn"). No remote URL is ever in it.
+fn repo_fact(r: &gitconfig::RepoConfig) -> Value {
+    match &r.remotes {
+        Ok(list) => json!({ "root": r.root, "reasons": r.reasons,
+            "remotes": list.iter().map(|m| json!({ "name": m.name, "host": m.host, "target": m.target })).collect::<Vec<_>>() }),
+        Err(why) => json!({ "root": r.root, "reasons": r.reasons, "remotes": null, "remotesWhy": why }),
     }
 }
 

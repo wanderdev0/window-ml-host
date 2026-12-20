@@ -126,7 +126,8 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
                "fingerprint": "16777234:1152921500312187:134512:1760000000123456789" },
   "cwd": { "path": "/Users/me/src/proj", "inRoot": true },  // + "containsSecret" with walkCwd
   "env": { "set": ["LC_ALL"], "secrets": [], "free": true }, // names only; free: every name is on the FREE list
-  "repo": { "root": "/Users/me/src/proj", "reasons": [] },  // null outside a git repository
+  "repo": { "root": "/Users/me/src/proj", "reasons": [],    // null outside a git repository
+            "remotes": [{ "name": "origin", "host": "github.com", "target": "me/proj" }] },  // or null + "remotesWhy"
   "repoConfigRunsCode": false,                  // the repository's own config makes git run a program; false with no repository
   "paths": [{ "arg": 3, "given": "HEAD~1", "path": "/Users/me/src/proj/HEAD~1",
               "inRoot": true, "secret": false, "exists": false }],
@@ -197,6 +198,24 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   repository; `reasons` lists each. A `.git` the host cannot stat, a worktree's `commondir` it cannot read or resolve,
   or a config or include it cannot read, is `true` with the reason. With no repository around `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no
   repository config to run. The person's global config is not read.
+- **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
+  in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
+  is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's
+  PROGRAM_MANIFEST.md, "Resources"). The host knows no manifest; which hosts count is the describer's rule. Read forms:
+  `https://host[:443]/o/r`, `ssh://git@host[:22]/o/r` and `git@host:o/r`, each with an optional `.git`. A repository
+  with no remote is `[]`.
+  - `remotes` is `null` when the host could not tell, and `remotesWhy` says why. Causes:
+    - any `include` or `includeIf`;
+    - a `url.*.insteadOf` or `pushInsteadOf`;
+    - a `remote.<n>.pushurl`;
+    - a remote with more than one URL;
+    - a config it cannot read;
+    - a URL that is longer than 2048 characters, or outside printable ASCII;
+    - a percent-escape, another port, or a path that is not exactly two segments;
+    - a URL that carries any userinfo other than the plain ssh user `git`.
+  - **No remote URL ever leaves the host**, because a URL can hold a token. The URL is not in this fact, not in
+    `remotesWhy` (which names the remote and the cause: "remote origin's URL carries credentials"), and not in any
+    error. A remote whose name is not plain characters is named "a remote".
 - **`env.free`**: every variable the call sets is one of `LANG`, `LC_*`, `TZ`, `NO_COLOR`, `COLUMNS`, or `TERM=dumb`.
 - **`secret`** is the host's name check (`.env`, `*.pem`, `id_*`, `.ssh/`, …; the list is `SECRET_PATTERNS` in
   `src/facts.rs`) on the resolved path and on the path as given.

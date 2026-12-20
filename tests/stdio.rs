@@ -1350,6 +1350,58 @@ fn a_plain_repository_runs_no_code_and_a_plain_directory_is_no_repository() {
     h.close();
 }
 
+// --- the repository's remotes, by name, host and canonical target (window-ml PROGRAM_MANIFEST.md, "Resources") ---
+
+#[test]
+fn spawn_reports_each_remote_by_name_host_and_target_and_never_its_url() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:Me/Proj.git"]);
+    git(&["remote", "add", "fork", "https://GitLab.example/Them/proj"]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([
+            { "name": "origin", "host": "github.com", "target": "me/proj" },
+            { "name": "fork", "host": "gitlab.example", "target": "them/proj" },
+        ]),
+        "{f}"
+    );
+    assert_eq!(f["repo"].get("remotesWhy"), None);
+    h.close();
+}
+
+#[test]
+fn a_remote_url_with_a_token_nulls_the_remotes_and_no_byte_of_it_reaches_the_facts() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://x-access-token:SECRET123@github.com/o/r.git"]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(f["repo"]["remotes"], Value::Null, "{f}");
+    assert_eq!(f["repo"]["remotesWhy"], "remote origin's URL carries credentials");
+    let all = f.to_string();
+    for leak in ["SECRET123", "x-access-token", "https://"] {
+        assert!(!all.contains(leak), "{leak} in {all}");
+    }
+    h.close();
+}
+
+#[test]
+fn a_repository_with_no_remote_reports_an_empty_list() {
+    let (_d, r) = root();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    assert_eq!(h.ok("spawn", json!({ "argv": ["true"], "cwd": r }))["repo"]["remotes"], json!([]));
+    h.close();
+}
+
 #[test]
 fn a_walked_argument_or_cwd_reports_the_secrets_beneath_it() {
     let (_d, r) = root();

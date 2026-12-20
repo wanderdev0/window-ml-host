@@ -554,3 +554,75 @@ fn a_nul_cut_subsection_does_not_hide_a_program_key() {
     clean(&runs_of("[core \"sshCommand\0junk\"]\n\tanything = /x\n"));
     clean(&runs_of("[core \"Pager\0junk\"]\n\tanything = /x\n"));
 }
+
+// SCOPE: keys whose value git executes or passes to a shell, outside the ones the host already reads.
+
+#[test]
+fn editors_pagers_and_shell_filters_ask() {
+    // core.editor: an editor is launched by commit/tag/rebase when no message flag is given.
+    asks_any(&runs_of("[core]\n\teditor = /x/ed\n"));
+    // sequence.editor: git rebase -i launches it for the todo list.
+    asks_any(&runs_of("[sequence]\n\teditor = /x/ed\n"));
+    // pager.<cmd>: a boolean only turns pagination on or off; anything else is the pager command.
+    asks_any(&runs_of("[pager]\n\tdiff = /x/pager\n"));
+    clean(&runs_of("[pager]\n\tdiff = true\n"));
+    clean(&runs_of("[pager]\n\tdiff = false\n"));
+    // interactive.diffFilter: git add -p and friends pipe the diff through the shell command.
+    asks_any(&runs_of("[interactive]\n\tdiffFilter = /x/filter\n"));
+    // core.alternateRefsCommand: fetch negotiation in a repository with alternates runs it.
+    asks_any(&runs_of("[core]\n\talternateRefsCommand = /x/alt\n"));
+}
+
+#[test]
+fn program_hooks_outside_filter_and_alias_ask() {
+    // gpg.ssh.defaultKeyCommand: commit -S with gpg.format=ssh runs it.
+    asks_any(&runs_of("[gpg \"ssh\"]\n\tdefaultKeyCommand = /x/key\n"));
+    // merge.<driver>.driver: a low-level merge driver command.
+    asks_any(&runs_of("[merge \"d\"]\n\tdriver = /x/m %O %A %B\n"));
+    // trailer.<alias>.cmd and the deprecated .command: interpret-trailers and commit --trailer run them.
+    asks_any(&runs_of("[trailer \"sig\"]\n\tcmd = /x/tr\n"));
+    asks_any(&runs_of("[trailer \"sig\"]\n\tcommand = /x/tr\n"));
+    clean(&runs_of("[trailer \"sig\"]\n\tkey = Signed\n"));
+    // gc.recentObjectsHook: gc and repack run it.
+    asks_any(&runs_of("[gc]\n\trecentObjectsHook = /x/gc\n"));
+    // hook.<name>.command: a hook defined in config, with its event in hook.<name>.event.
+    asks_any(&runs_of("[hook \"h\"]\n\tcommand = /x/hook\n\tevent = pre-commit\n"));
+    // uploadpack.packObjectsHook: git honours it only in protected configuration, never from the repository.
+    clean(&runs_of("[uploadpack]\n\tpackObjectsHook = /x/up\n"));
+}
+
+#[test]
+fn tool_sections_and_viewer_commands_ask() {
+    asks_any(&runs_of("[difftool \"t\"]\n\tcmd = /x/dt\n"));
+    asks_any(&runs_of("[difftool \"t\"]\n\tpath = /x/dt\n"));
+    asks_any(&runs_of("[mergetool \"t\"]\n\tcmd = /x/mt\n"));
+    asks_any(&runs_of("[mergetool \"t\"]\n\tpath = /x/mt\n"));
+    asks_any(&runs_of("[guitool \"t\"]\n\tcmd = /x/gui\n"));
+    asks_any(&runs_of("[man \"t\"]\n\tcmd = /x/man\n"));
+    asks_any(&runs_of("[man \"t\"]\n\tpath = /x/man\n"));
+    asks_any(&runs_of("[browser \"t\"]\n\tcmd = /x/br\n"));
+    asks_any(&runs_of("[browser \"t\"]\n\tpath = /x/br\n"));
+}
+
+#[test]
+fn mail_tunnel_and_submodule_commands_ask() {
+    asks_any(&runs_of("[sendemail]\n\ttoCmd = /x/to\n"));
+    asks_any(&runs_of("[sendemail]\n\tccCmd = /x/cc\n"));
+    asks_any(&runs_of("[sendemail]\n\theaderCmd = /x/h\n"));
+    asks_any(&runs_of("[sendemail]\n\tsendmailCmd = /x/sm\n"));
+    asks_any(&runs_of("[sendemail]\n\tsmtpServer = /x/sendmail\n"));
+    clean(&runs_of("[sendemail]\n\tsmtpServer = smtp.example.com\n"));
+    asks_any(&runs_of("[sendemail \"me\"]\n\ttoCmd = /x/to\n"));
+    asks_any(&runs_of("[imap]\n\ttunnel = /x/imap\n"));
+    asks_any(&runs_of("[submodule \"s\"]\n\tupdate = !/x/sub\n"));
+    clean(&runs_of("[submodule \"s\"]\n\tupdate = checkout\n"));
+}
+
+#[test]
+fn remote_transports_that_spawn_a_helper_ask() {
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\tpushurl = ext::true\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\tvcs = myvcs\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = myvcs::whatever\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = https://example.com/r.git\n"));
+}

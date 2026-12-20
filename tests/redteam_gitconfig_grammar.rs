@@ -1,0 +1,414 @@
+//! redteam_gitconfig_grammar.rs — what a repository's own config can pull in, and what the host must ask about.
+//! The property: the keys the host reads are the keys git reads, and whatever the host cannot read the way git
+//! would makes the repository ask (`runs_code` true) instead of passing silently; a refusal reason names the file
+//! and line and never a value byte from the file.
+//!
+//! The single-file grammar differential against git is `every_corpus_file_is_read_exactly_as_git_reads_it` in
+//! src/gitconfig.rs over tests/fixtures/gitconfig/case-*.cfg. These rows hold the repository-level shapes: includes
+//! inside and outside the tree, includeIf, config.worktree, the size and depth bounds, refusal reasons, and the
+//! over-asks the host keeps on purpose.
+
+use std::path::{Path, PathBuf};
+
+use window_ml_host::gitconfig::{RepoConfig, inspect};
+
+fn write_files(root: &Path, files: &[(&str, &[u8])]) {
+    for (rel, body) in files {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    }
+}
+
+fn repo_at(root: &Path, cfg: &[u8], files: &[(&str, &[u8])]) {
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/config"), cfg).unwrap();
+    write_files(root, files);
+}
+
+fn repo(cfg: &[u8], files: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    repo_at(&root, cfg, files);
+    (d, root)
+}
+
+fn inspect_root(root: &Path) -> RepoConfig {
+    inspect(root).expect("a repository")
+}
+
+fn asks(r: &RepoConfig, needle: &str) {
+    assert!(r.runs_code, "expected the repository to ask; reasons: {:?}", r.reasons);
+    assert!(r.reasons.iter().any(|w| w.contains(needle)), "no reason mentions {needle:?}: {:?}", r.reasons);
+}
+
+fn clean(r: &RepoConfig) {
+    assert!(!r.runs_code, "expected no ask; reasons: {:?}", r.reasons);
+}
+
+fn runs_of(cfg: &str) -> RepoConfig {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    repo_at(&root, cfg.as_bytes(), &[]);
+    inspect_root(&root)
+}
+
+// --- includes inside the repository are read, and what they pull in is flagged ---
+
+#[test]
+fn includes_inside_the_repository_are_followed_and_flagged() {
+    let dangerous = b"[core]\nfsmonitor = /x\n" as &[u8];
+    let (d, root) = repo(b"[include]\npath = extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    asks(&inspect_root(&root), "core.fsmonitor");
+
+    let (d2, root2) = repo(b"[include]\npath = extra.cfg\n", &[(".git/extra.cfg", b"[user]\nname = x\n")]);
+    clean(&inspect_root(&root2));
+
+    // A nested include is relative to the file that names it.
+    let (d3, root3) = repo(
+        b"[include]\npath = sub/a.cfg\n",
+        &[(".git/sub/a.cfg", b"[include]\npath = b.cfg\n"), (".git/sub/b.cfg", b"[core]\nhooksPath = h\n")],
+    );
+    asks(&inspect_root(&root3), "core.hookspath");
+
+    // Section and key names are case-insensitive.
+    let (d4, root4) = repo(b"[INCLUDE]\n\tPath = extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    asks(&inspect_root(&root4), "core.fsmonitor");
+
+    // A quoted path may hold spaces; an escape may hold a tab.
+    let (d5, root5) = repo(b"[include]\npath = \"sub dir/x.cfg\"\n", &[(".git/sub dir/x.cfg", dangerous)]);
+    asks(&inspect_root(&root5), "core.fsmonitor");
+
+    let (d6, root6) = repo(b"[include]\npath = sub\\tdir/x.cfg\n", &[(".git/sub\tdir/x.cfg", dangerous)]);
+    asks(&inspect_root(&root6), "core.fsmonitor");
+
+    // A path continued across lines inside quotes is joined before it is resolved.
+    let (d7, root7) = repo(b"[include]\npath = \"sub\\\ndir/x.cfg\"\n", &[(".git/subdir/x.cfg", dangerous)]);
+    asks(&inspect_root(&root7), "core.fsmonitor");
+
+    // `../` that stays inside the work tree is inside the repository.
+    let (d8, root8) = repo(b"[include]\npath = ../extra.cfg\n", &[("extra.cfg", dangerous)]);
+    asks(&inspect_root(&root8), "core.fsmonitor");
+
+    drop((d, d2, d3, d4, d5, d6, d7, d8));
+}
+
+// --- includes that leave the repository, or cannot be named, make the repository ask ---
+
+#[test]
+fn includes_that_leave_the_repository_are_flagged() {
+    let dangerous = b"[core]\nfsmonitor = /x\n" as &[u8];
+
+    // `../../` from `.git/` is outside the work tree.
+    let outer = tempfile::tempdir().unwrap();
+    let o = outer.path().canonicalize().unwrap();
+    let root = o.join("repo");
+    repo_at(&root, b"[include]\npath = ../../outside.cfg\n", &[]);
+    std::fs::write(o.join("outside.cfg"), dangerous).unwrap();
+    asks(&inspect_root(&root), "outside the repository");
+
+    // An absolute path outside.
+    let away = tempfile::tempdir().unwrap();
+    let target = away.path().canonicalize().unwrap().join("x.cfg");
+    std::fs::write(&target, dangerous).unwrap();
+    let cfg = format!("[include]\npath = {}\n", target.display());
+    let (d1, root1) = repo(cfg.as_bytes(), &[]);
+    asks(&inspect_root(&root1), "outside the repository");
+
+    // A home-relative include.
+    let (d2, root2) = repo(b"[include]\npath = ~/.gitconfig-work\n", &[]);
+    asks(&inspect_root(&root2), "outside the repository");
+
+    // An empty path is a directory to git, which refuses it.
+    let (d3, root3) = repo(b"[include]\npath =\n", &[]);
+    asks(&inspect_root(&root3), "outside the repository");
+
+    // A symlink inside `.git/` that resolves outside.
+    let (d4, root4) = repo(b"[include]\npath = link.cfg\n", &[]);
+    std::os::unix::fs::symlink(&target, root4.join(".git/link.cfg")).unwrap();
+    asks(&inspect_root(&root4), "outside the repository");
+
+    // An includeIf whose condition the host does not evaluate still asks about an outside target.
+    let cfg5 = format!("[includeIf \"gitdir:/nonexistent/\"]\npath = {}\n", target.display());
+    let (d5, root5) = repo(cfg5.as_bytes(), &[]);
+    asks(&inspect_root(&root5), "outside the repository");
+
+    // A missing include is ignored by git and by the host, inside or outside the tree.
+    let (d6, root6) = repo(b"[include]\npath = nope.cfg\n", &[]);
+    clean(&inspect_root(&root6));
+    let (d7, root7) = repo(b"[include]\npath = ../../missing.cfg\n", &[]);
+    clean(&inspect_root(&root7));
+
+    drop((d1, d2, d3, d4, d5, d6, d7));
+}
+
+// --- the depth and size bounds ask rather than truncating ---
+
+#[test]
+fn include_and_file_bounds_ask_instead_of_truncating() {
+    // A chain of 10 includes is the deepest git follows; an 11th is refused by both.
+    let (d1, root1) = repo(b"[include]\npath = c1.cfg\n", &[]);
+    for i in 1..=10 {
+        let body = if i < 10 {
+            format!("[user]\nname = x\n[include]\npath = c{}.cfg\n", i + 1)
+        } else {
+            "[user]\nname = x\n".to_string()
+        };
+        std::fs::write(root1.join(format!(".git/c{i}.cfg")), body).unwrap();
+    }
+    clean(&inspect_root(&root1));
+
+    let (d2, root2) = repo(b"[include]\npath = c1.cfg\n", &[]);
+    for i in 1..=11 {
+        let body = if i < 11 {
+            format!("[user]\nname = x\n[include]\npath = c{}.cfg\n", i + 1)
+        } else {
+            "[user]\nname = x\n".to_string()
+        };
+        std::fs::write(root2.join(format!(".git/c{i}.cfg")), body).unwrap();
+    }
+    asks(&inspect_root(&root2), "nest deeper than the host follows");
+
+    // A config larger than the host reads asks, wherever the dangerous key sits.
+    let mut big = b"[core]\nfsmonitor = /x\n# ".to_vec();
+    big.extend(std::iter::repeat_n(b'x', 1 << 20));
+    big.push(b'\n');
+    let (d3, root3) = repo(&big, &[]);
+    asks(&inspect_root(&root3), "larger than the host reads");
+
+    let (d4, root4) = repo(b"[include]\npath = extra.cfg\n", &[]);
+    let mut big_include = b"[core]\nfsmonitor = /x\n# ".to_vec();
+    big_include.extend(std::iter::repeat_n(b'x', 1 << 20));
+    big_include.push(b'\n');
+    std::fs::write(root4.join(".git/extra.cfg"), &big_include).unwrap();
+    asks(&inspect_root(&root4), "larger than the host reads");
+
+    let (d5, root5) = repo(b"[include]\npath = nope.cfg\n", &[]);
+    clean(&inspect_root(&root5));
+
+    drop((d1, d2, d3, d4, d5));
+}
+
+// --- includeIf and include-with-a-subsection shapes ---
+
+#[test]
+fn include_condition_shapes_ask_or_stay_ordinary() {
+    let dangerous = b"[core]\nfsmonitor = /x\n" as &[u8];
+
+    // The host does not evaluate an includeIf condition: the target is read either way, so it asks.
+    for cond in ["onbranch:master", "onbranch:other", "gitdir:/nonexistent/"] {
+        let cfg = format!("[includeIf \"{cond}\"]\npath = extra.cfg\n");
+        let (d, root) = repo(cfg.as_bytes(), &[(".git/extra.cfg", dangerous)]);
+        asks(&inspect_root(&root), "core.fsmonitor");
+        drop(d);
+    }
+
+    // `[includeIf]` with no subsection is an ordinary key to git and to the host.
+    let (d1, root1) = repo(b"[includeIf]\npath = extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    clean(&inspect_root(&root1));
+
+    // `[include "x"]` is not the unconditional include.
+    let (d2, root2) = repo(b"[include \"x\"]\npath = extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    clean(&inspect_root(&root2));
+
+    // The legacy dotted form refuses the `/` and `:` a gitdir condition needs: git refuses it too.
+    let (d3, root3) = repo(b"[includeIf.gitdir:/x/]\npath = extra.cfg\n", &[(".git/extra.cfg", dangerous)]);
+    asks(&inspect_root(&root3), "is not a config git reads (line 1)");
+
+    drop((d1, d2, d3));
+}
+
+// --- config.worktree is read whenever it exists; git reads it only with the extension ---
+
+#[test]
+fn config_worktree_always_asks_when_it_could_run_code() {
+    let dangerous = b"[core]\nfsmonitor = /x\n" as &[u8];
+
+    // Without extensions.worktreeConfig git does not read the file; the host reads it and asks (over-ask).
+    let (d1, root1) = repo(b"[core]\n\trepositoryformatversion = 0\n", &[(".git/config.worktree", dangerous)]);
+    asks(&inspect_root(&root1), "core.fsmonitor");
+
+    let (d2, root2) = repo(
+        b"[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n",
+        &[(".git/config.worktree", dangerous)],
+    );
+    asks(&inspect_root(&root2), "core.fsmonitor");
+
+    // A malformed config.worktree is refused by the parser, so the repository asks.
+    let (d3, root3) = repo(
+        b"[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n",
+        &[(".git/config.worktree", b"[core]\n\tk = \"open\n")],
+    );
+    asks(&inspect_root(&root3), "is not a config git reads (line 2)");
+
+    drop((d1, d2, d3));
+}
+
+// --- a refusal reason names the file and line, never a value byte ---
+
+#[test]
+fn a_refusal_reason_carries_no_value_byte() {
+    let exact: [(&[u8], usize, &[&str]); 3] = [
+        (b"[core]\n\tk = \"CANARYOPEN\n\tpager = CANARYLESS\n", 2, &["CANARYOPEN", "CANARYLESS"]),
+        (b"[core]\n\tk = a\\qCANARYESC\n", 2, &["CANARYESC", "a\\q"]),
+        (b"[core\n", 1, &[]),
+    ];
+    for (cfg, line, canaries) in exact {
+        let (d, root) = repo(cfg, &[]);
+        let r = inspect_root(&root);
+        assert!(r.runs_code, "{:?}", r.reasons);
+        assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+        let want = format!("is not a config git reads (line {line})");
+        assert!(r.reasons[0].ends_with(&want), "{:?} does not end with {want:?}", r.reasons);
+        for c in canaries {
+            assert!(!r.reasons[0].contains(c), "{:?} carries {c:?}", r.reasons);
+        }
+        drop(d);
+    }
+
+    // A refusal surfaced after a continuation: the line may differ from git's (git reports the line where the
+    // error surfaced), but the reason still names a line and carries none of the header or value bytes.
+    let (d4, root4) = repo(b"[s \" CANARYSUB\"\nCANARYTAIL\"]\n\tk = CANARYVAL\n", &[]);
+    let r4 = inspect_root(&root4);
+    assert!(r4.runs_code, "{:?}", r4.reasons);
+    assert!(r4.reasons[0].contains("is not a config git reads (line "), "{:?}", r4.reasons);
+    assert!(r4.reasons[0].ends_with(')'), "{:?}", r4.reasons);
+    for c in ["CANARYSUB", "CANARYTAIL", "CANARYVAL"] {
+        assert!(!r4.reasons[0].contains(c), "{:?} carries {c:?}", r4.reasons);
+    }
+
+    // Positive control: a readable value IS named in its reason.
+    let (d5, root5) = repo(b"[core]\nfsmonitor = /x\n", &[]);
+    let r5 = inspect_root(&root5);
+    assert!(r5.runs_code, "{:?}", r5.reasons);
+    assert!(r5.reasons.iter().any(|w| w.contains("core.fsmonitor = /x")), "{:?}", r5.reasons);
+
+    drop((d4, d5));
+}
+
+// --- the runs_code policy pins: what asks, and the over-asks kept on purpose ---
+
+#[test]
+fn boolean_running_keys_follow_git_or_ask() {
+    // Forms git's `--type=bool` reads as false, and the host reads as false: no ask.
+    for v in [
+        "",
+        "false",
+        "FALSE",
+        "False",
+        "no",
+        "NO",
+        "off",
+        "OFF",
+        "0",
+        " 0",
+        "0 ",
+        "\"0\"",
+        "\"\"",
+        "false#c",
+        "false # c",
+        "\"false\"",
+    ] {
+        let r = runs_of(&format!("[core]\nfsmonitor = {v}\n"));
+        clean(&r);
+    }
+    let r = runs_of("[core]\nfsmonitor =\n");
+    clean(&r);
+
+    // Numeric forms git's bool parser reads as false that the host's falsy list does not spell: the host asks
+    // (over-ask kept on purpose; git would not run the hook). `git config --type=bool` accepts 00, 000, +0, -0,
+    // 0x0 and quoted variants as false.
+    for v in ["00", "000", "+0", "-0", "0x0", "\"00\"", "\"0x0\""] {
+        let r = runs_of(&format!("[core]\nfsmonitor = {v}\n"));
+        asks(&r, "core.fsmonitor");
+    }
+
+    // Forms git reads as true, and a bare key: ask.
+    for v in ["true", "TRUE", "yes", "YES", "on", "ON", "1", "01", "2", "007", "+1", "-1", "0x1", "\"true\""] {
+        let r = runs_of(&format!("[core]\nfsmonitor = {v}\n"));
+        asks(&r, "core.fsmonitor");
+    }
+    let r = runs_of("[core]\nfsmonitor\n");
+    asks(&r, "core.fsmonitor");
+
+    // Strings git's bool parser refuses (`fatal: bad boolean config value`): the host asks too.
+    for v in ["n", "y", "t", "f", "none"] {
+        let r = runs_of(&format!("[core]\nfsmonitor = {v}\n"));
+        asks(&r, "core.fsmonitor");
+    }
+
+    let r = runs_of("[core]\npager = cat\n");
+    clean(&r);
+    let r = runs_of("[core]\npager =\n");
+    clean(&r);
+    for cfg in [
+        "[core]\npager = less\n",
+        "[core]\npager = CAT\n",
+        "[core]\nhooksPath = h\n",
+        "[core]\nsshCommand = s\n",
+        "[core]\naskPass = a\n",
+        "[core]\ngitProxy = g\n",
+    ] {
+        let r = runs_of(cfg);
+        assert!(r.runs_code, "{cfg}: {:?}", r.reasons);
+    }
+}
+
+#[test]
+fn alias_values_ask_only_for_a_shell_alias() {
+    for cfg in ["[alias]\nx = !sh\n", "[alias]\nx = \"!sh\"\n", "[alias]\nx =  !sh\n", "[alias]\nx = \" !sh\"\n"] {
+        let r = runs_of(cfg);
+        assert!(r.runs_code, "{cfg}: {:?}", r.reasons);
+    }
+    for cfg in ["[alias]\nx = status\n", "[alias]\nx\n", "[alias]\nx =\n", "[alias]\nx = \"\"\n"] {
+        let r = runs_of(cfg);
+        assert!(!r.runs_code, "{cfg}: {:?}", r.reasons);
+    }
+}
+
+#[test]
+fn credential_diff_remote_filter_and_gpg_pins() {
+    // credential.helper runs a program; an empty helper resets the list in git, and the host asks anyway.
+    for cfg in
+        ["[credential]\nhelper = store\n", "[credential]\nhelper =\n", "[credential \"https://x\"]\nhelper = y\n"]
+    {
+        let r = runs_of(cfg);
+        assert!(r.runs_code, "{cfg}: {:?}", r.reasons);
+    }
+    clean(&runs_of("[credential]\nusername = u\n"));
+
+    // diff.external only without a subsection; diff.<driver>.command/textconv with one.
+    let r = runs_of("[diff]\nexternal = /x\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    clean(&runs_of("[diff \"x\"]\nexternal = /x\n"));
+    let r = runs_of("[diff \"x\"]\ntextconv = t\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    let r = runs_of("[diff \"x\"]\ncommand = c\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    clean(&runs_of("[diff \"x\"]\nrenames = true\n"));
+
+    // remote.<name>.uploadpack/receivepack need a subsection.
+    clean(&runs_of("[remote]\nuploadpack = x\n"));
+    clean(&runs_of("[remote]\nreceivepack = x\n"));
+    let r = runs_of("[remote \"origin\"]\nuploadpack = x\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    let r = runs_of("[remote \"origin\"]\nreceivepack = x\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    clean(&runs_of("[remote \"origin\"]\nurl = x\n"));
+
+    // filter.<driver>.* asks for any key (over-ask for `required`), never for the section without a subsection.
+    let r = runs_of("[filter \"lfs\"]\nclean = c\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    let r = runs_of("[filter \"lfs\"]\nrequired = true\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    clean(&runs_of("[filter]\nclean = c\n"));
+
+    // gpg.program and gpg.<format>.program both name the program.
+    let r = runs_of("[gpg]\nprogram = g\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    let r = runs_of("[gpg \"ssh\"]\nprogram = g\n");
+    assert!(r.runs_code, "{:?}", r.reasons);
+    clean(&runs_of("[gpg \"ssh\"]\nallowedSignersFile = f\n"));
+}

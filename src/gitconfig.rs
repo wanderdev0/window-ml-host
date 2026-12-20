@@ -137,7 +137,13 @@ fn scan_file(f: &Path, trusted: &[PathBuf], depth: usize, seen: &mut Vec<PathBuf
         Err(e) => return flag(format!("{}: {e}", real.display())),
     };
     let base = real.parent().unwrap_or(Path::new("/")).to_path_buf();
-    for e in parse(&text) {
+    // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
+    // file runs, and the call asks.
+    let entries = match parse(&text) {
+        Ok(entries) => entries,
+        Err(u) => return flag(format!("{} is not a config git reads (line {})", real.display(), u.line)),
+    };
+    for e in entries {
         let full = e.name();
         let v = e.value.clone().unwrap_or_default();
         if let Some(why) = runs_code(&e) {
@@ -198,116 +204,229 @@ impl Entry {
     fn name(&self) -> String {
         match &self.subsection {
             Some(s) => format!("{}.{s}.{}", self.section, self.key),
+            None if self.section.is_empty() => self.key.clone(),
             None => format!("{}.{}", self.section, self.key),
         }
     }
 }
 
-/// Parses git's config syntax: `[section]`, `[section "sub"]`, the legacy `[section.sub]`, `key = value` (also on
-/// the header's line), comments after `#` or `;` outside quotes, quoted values with `\" \\ \n \t \b` escapes, and a
-/// trailing backslash continuing a line. A malformed line is skipped, which only ever under-reports a key git would
-/// itself refuse to load.
-pub fn parse(text: &str) -> Vec<Entry> {
+/// Why a config file is not read: the 1-based line git's own reader stops at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unparsed {
+    pub line: usize,
+}
+
+/// Parses a config file by git's own grammar (config.c: `git_parse_source`, `get_base_var`,
+/// `get_extended_base_var`, `get_value`, `parse_value`), or says at which line git would refuse the file. A file git
+/// refuses is not read at all, so nothing is taken from it: no entry before the bad line either. The grammar:
+/// `[section]`, `[section "sub"]` (subsection kept as written, `\` taking the next character), the legacy
+/// `[section.sub]` (lowercased); `key` or `key = value` (key starts with a letter, then letters, digits and `-`);
+/// in a value, `"` toggles quoting, `\n \t \b \\ \"` are escapes and any other is an error, `\` at a line's end
+/// continues the value, `#` or `;` outside quotes starts a comment that runs to the line's end and never continues,
+/// a raw newline inside quotes is an error, and whitespace is dropped at a value's ends and kept as written between; a
+/// leading UTF-8 BOM is skipped, `\r\n` is a newline, and a key before any header has the empty section.
+pub fn parse(text: &str) -> Result<Vec<Entry>, Unparsed> {
+    let mut cs =
+        Source { chars: text.strip_prefix('\u{feff}').unwrap_or(text).chars().peekable(), line: 1, eof: false };
     let mut out = Vec::new();
-    let (mut section, mut subsection) = (String::new(), None::<String>);
-    let mut lines = text.lines();
-    while let Some(first) = lines.next() {
-        let mut line = first.to_string();
-        while line.ends_with('\\') && !line.ends_with("\\\\") {
-            line.pop();
-            match lines.next() {
-                Some(n) => line.push_str(n),
-                None => break,
+    // A key before any section header is read by git as a bare name: the empty section.
+    let mut base: (String, Option<String>) = (String::new(), None);
+    let mut comment = false;
+    loop {
+        let c = cs.next();
+        if c == '\n' {
+            if cs.eof {
+                return Ok(out);
             }
-        }
-        let mut rest = line.trim_start();
-        if rest.starts_with('[') {
-            let Some((s, sub, after)) = header(rest) else { continue };
-            section = s;
-            subsection = sub;
-            rest = after.trim_start();
-        }
-        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') || section.is_empty() {
+            comment = false;
             continue;
         }
-        let klen = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len());
-        if klen == 0 {
+        if comment || is_space(c) {
             continue;
         }
-        let key = rest[..klen].to_ascii_lowercase();
-        let tail = rest[klen..].trim_start();
-        let value = if let Some(v) = tail.strip_prefix('=') {
-            Some(value(v))
-        } else if tail.is_empty() || tail.starts_with('#') || tail.starts_with(';') {
-            None
-        } else {
+        if c == '#' || c == ';' {
+            comment = true;
             continue;
+        }
+        let at = cs.line;
+        if c == '[' {
+            base = cs.base_var().ok_or(Unparsed { line: at })?;
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            return Err(Unparsed { line: at });
+        }
+        let (key, value) = cs.value(c).ok_or(Unparsed { line: at })?;
+        out.push(Entry { section: base.0.clone(), subsection: base.1.clone(), key, value });
+    }
+}
+
+/// git's `isspace`: space, tab, newline and carriage return, nothing else.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// git's `iskeychar`.
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-'
+}
+
+/// The characters of a config file as git's `get_next_char` hands them out: `\r\n` is `\n`, and the end of the file
+/// is a `\n` with `eof` set.
+struct Source<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    line: usize,
+    eof: bool,
+}
+
+impl Source<'_> {
+    fn next(&mut self) -> char {
+        let c = match self.chars.next() {
+            Some('\r') if self.chars.peek() == Some(&'\n') => self.chars.next().unwrap(),
+            Some(c) => c,
+            None => {
+                self.eof = true;
+                '\n'
+            }
         };
-        out.push(Entry { section: section.clone(), subsection: subsection.clone(), key, value });
+        if c == '\n' {
+            self.line += 1;
+        }
+        c
     }
-    out
-}
 
-/// A section header: its name, subsection, and whatever follows the `]`.
-fn header(s: &str) -> Option<(String, Option<String>, &str)> {
-    let body = &s[1..];
-    let name_end = body.find([']', ' ', '\t', '"'])?;
-    let name = &body[..name_end];
-    let after_name = &body[name_end..];
-    if let Some(stripped) = after_name.strip_prefix(']') {
-        // `[section]` or the legacy `[section.sub]`.
-        return Some(match name.split_once('.') {
-            Some((n, sub)) => (n.to_ascii_lowercase(), Some(sub.to_ascii_lowercase()), stripped),
-            None => (name.to_ascii_lowercase(), None, stripped),
-        });
-    }
-    let q = after_name.trim_start().strip_prefix('"')?;
-    let mut sub = String::new();
-    let mut chars = q.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' => sub.push(chars.next()?.1),
-            '"' => {
-                let after = q[i + 1..].trim_start().strip_prefix(']')?;
-                return Some((name.to_ascii_lowercase(), Some(sub), after));
+    /// After a `[`: the section name and subsection, through the closing `]` (`get_base_var`).
+    fn base_var(&mut self) -> Option<(String, Option<String>)> {
+        let mut name = String::new();
+        loop {
+            let c = self.next();
+            if self.eof {
+                return None;
             }
-            _ => sub.push(c),
+            if c == ']' {
+                if name.is_empty() {
+                    return None;
+                }
+                return Some(match name.split_once('.') {
+                    Some((n, sub)) => (n.to_string(), Some(sub.to_string())),
+                    None => (name, None),
+                });
+            }
+            if is_space(c) {
+                let sub = self.extended_base_var(c)?;
+                if name.is_empty() {
+                    return None;
+                }
+                return Some((name, Some(sub)));
+            }
+            if !is_key_char(c) && c != '.' {
+                return None;
+            }
+            name.push(c.to_ascii_lowercase());
         }
     }
-    None
-}
 
-fn value(v: &str) -> String {
-    let mut out = String::new();
-    let mut quoted = false;
-    let mut pending_ws = String::new();
-    let mut chars = v.trim_start().chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => quoted = !quoted,
-            '\\' => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('b') => {
-                        out.pop();
-                    }
-                    Some(o) => out.push(o),
-                    None => {}
+    /// `[name "sub"]` after the name: the subsection as written (`get_extended_base_var`).
+    fn extended_base_var(&mut self, mut c: char) -> Option<String> {
+        loop {
+            if c == '\n' {
+                return None;
+            }
+            c = self.next();
+            if !is_space(c) {
+                break;
+            }
+        }
+        if c != '"' {
+            return None;
+        }
+        let mut sub = String::new();
+        loop {
+            let mut c = self.next();
+            if c == '\n' {
+                return None;
+            }
+            if c == '"' {
+                break;
+            }
+            if c == '\\' {
+                c = self.next();
+                if c == '\n' {
+                    return None;
                 }
             }
-            '#' | ';' if !quoted => break,
-            c if c.is_whitespace() && !quoted => pending_ws.push(c),
-            c => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                out.push(c);
+            sub.push(c);
+        }
+        (self.next() == ']').then_some(sub)
+    }
+
+    /// A key starting with `first`, and its value, through the end of its line (`get_value`).
+    fn value(&mut self, first: char) -> Option<(String, Option<String>)> {
+        let mut key = first.to_ascii_lowercase().to_string();
+        let mut c;
+        loop {
+            c = self.next();
+            if self.eof || !is_key_char(c) {
+                break;
             }
+            key.push(c.to_ascii_lowercase());
+        }
+        while c == ' ' || c == '\t' {
+            c = self.next();
+        }
+        if c == '\n' {
+            return Some((key, None));
+        }
+        if c != '=' {
+            return None;
+        }
+        Some((key, Some(self.parse_value()?)))
+    }
+
+    /// The text after `=`, through the end of its line (`parse_value`).
+    fn parse_value(&mut self) -> Option<String> {
+        let (mut quote, mut comment) = (false, false);
+        let mut space = String::new();
+        let mut v = String::new();
+        loop {
+            let mut c = self.next();
+            if c == '\n' {
+                return (!quote).then_some(v);
+            }
+            if comment {
+                continue;
+            }
+            if is_space(c) && !quote {
+                if !v.is_empty() {
+                    space.push(c);
+                }
+                continue;
+            }
+            if !quote && (c == ';' || c == '#') {
+                comment = true;
+                continue;
+            }
+            v.push_str(&space);
+            space.clear();
+            if c == '\\' {
+                c = match self.next() {
+                    '\n' => continue,
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    'n' => '\n',
+                    c @ ('\\' | '"') => c,
+                    _ => return None,
+                };
+                v.push(c);
+                continue;
+            }
+            if c == '"' {
+                quote = !quote;
+                continue;
+            }
+            v.push(c);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -320,7 +439,8 @@ mod tests {
     fn parses_sections_subsections_values_and_comments() {
         let e = parse(
             "# c\n[core]\n\tpager = \"less -R\" ; comment\n\tfsmonitor\n[diff \"Sub \\\"q\\\"\"]\n textconv=a\\\n b\n[Alias] st = !sh -c x\n[remote.origin]\nuploadpack = u\n",
-        );
+        )
+        .unwrap();
         let pairs: Vec<(String, Option<String>)> = e.iter().map(|e| (e.name(), e.value.clone())).collect();
         assert_eq!(
             pairs,
@@ -332,6 +452,78 @@ mod tests {
                 ("remote.origin.uploadpack".into(), Some("u".into())),
             ]
         );
+    }
+
+    /// One entry as read: its name and value.
+    type Read = (String, Option<String>);
+
+    /// What `git config -f <file> --list -z` reads from `file`: each entry's name and value, or `Err(line)` when git
+    /// refuses the file. `None` when there is no git to ask.
+    fn git_reads(file: &Path) -> Option<Result<Vec<Read>, usize>> {
+        let out = std::process::Command::new("git")
+            .args(["config", "--no-includes", "-f"])
+            .arg(file)
+            .args(["--list", "-z"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("LC_ALL", "C")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let line =
+                err.split("bad config line ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok());
+            return Some(Err(line.unwrap_or_else(|| panic!("{}: git failed: {err}", file.display()))));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let entries = text
+            .split_terminator('\0')
+            .map(|r| match r.split_once('\n') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (r.to_string(), None),
+            })
+            .collect();
+        Some(Ok(entries))
+    }
+
+    /// The host reads a repository's config by git's own grammar: for every file of the corpus it reads exactly the
+    /// entries git reads, and refuses exactly the files git refuses, at the same line.
+    #[test]
+    fn every_corpus_file_is_read_exactly_as_git_reads_it() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gitconfig");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        assert!(files.len() >= 30, "the corpus is at {}", dir.display());
+        let (mut read, mut refused) = (0, 0);
+        for f in &files {
+            let Some(want) = git_reads(f) else {
+                eprintln!("skipped: no git on PATH, so the corpus was not compared against git");
+                return;
+            };
+            let text = String::from_utf8_lossy(&std::fs::read(f).unwrap()).into_owned();
+            let got = parse(&text).map(|es| es.iter().map(|e| (e.name(), e.value.clone())).collect::<Vec<_>>());
+            let got = got.map_err(|u| u.line);
+            assert_eq!(got, want, "{}", f.display());
+            if want.is_ok() { read += 1 } else { refused += 1 }
+        }
+        assert!(read > 0 && refused > 0, "the corpus holds files git reads and files it refuses");
+    }
+
+    /// A file git would refuse is not read, so the host cannot say what it runs: the repository runs code, and the
+    /// reason names the file and line, never a value from it.
+    #[test]
+    fn a_config_git_would_refuse_makes_the_repository_ask() {
+        for (cfg, line) in [("[core]\n\tk = \"open\n\tpager = less\n", 2), ("[core]\n\tk = a\\qb\n", 2), ("[core\n", 1)]
+        {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            assert!(r.runs_code, "{cfg}");
+            assert_eq!(r.reasons.len(), 1, "{cfg}: {:?}", r.reasons);
+            assert!(r.reasons[0].ends_with(&format!("is not a config git reads (line {line})")), "{:?}", r.reasons);
+            for leak in ["open", "less", "qb"] {
+                assert!(!r.reasons[0].contains(leak), "{cfg}: {:?}", r.reasons);
+            }
+        }
     }
 
     // --- the keys that run a program ---

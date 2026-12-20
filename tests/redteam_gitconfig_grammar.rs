@@ -654,3 +654,22 @@ fn transport_enablers_beside_a_remote_ask() {
         "[url \"zz://h/\"]\n\tinsteadOf = https://example.com/\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
     ));
 }
+
+// F1: git's helper scheme may begin with a digit and still dispatches git-remote-<scheme>.
+#[test]
+fn a_helper_url_whose_scheme_starts_with_a_digit_asks() {
+    // Measured with git 2.56.0 and PATH stubs: 1a::y ran git-remote-1a, 9::y ran git-remote-9,
+    // 1a://host/path ran git-remote-1a, 9a::y ran git-remote-9a.
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = 1a::y\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = 9::y\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = 1a://host/path\n"));
+    asks_any(&runs_of("[submodule \"s\"]\n\turl = 9a::y\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\tpushurl = 1a::y\n"));
+    // git reads these as scp/ssh or builtin transports and spawns no helper.
+    clean(&runs_of("[remote \"origin\"]\n\turl = _a::y\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = a_b::y\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = +1::y\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = .1::y\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = https://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git@host:path\n"));
+}

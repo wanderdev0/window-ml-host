@@ -198,7 +198,8 @@ enum Runs {
     Bang,
     /// Only as an absolute path, a program git runs; any other value is a host name.
     AbsolutePath,
-    /// Only as `<scheme>::<address>`, which runs `git remote-<scheme>` (`ext::` runs its command).
+    /// Only as `<scheme>::<address>`, or `<scheme>://` with a scheme git has no transport of its own for, which runs
+    /// `git remote-<scheme>` (`ext::` runs its command).
     HelperUrl,
 }
 
@@ -306,7 +307,7 @@ fn key_matches(pattern: &str, e: &Entry) -> bool {
 /// true.
 fn value_runs(runs: Runs, value: Option<&str>) -> bool {
     let boolean =
-        |v: &str| matches!(v, "" | "true" | "false" | "yes" | "no" | "on" | "off") || v.parse::<i64>().is_ok();
+        |v: &str| matches!(v, "" | "true" | "false" | "yes" | "no" | "on" | "off") || v.parse::<i32>().is_ok();
     let Some(v) = value else { return matches!(runs, Runs::Always | Runs::UnlessFalse) };
     let lower = v.to_ascii_lowercase();
     match runs {
@@ -320,15 +321,22 @@ fn value_runs(runs: Runs, value: Option<&str>) -> bool {
     }
 }
 
-/// Whether a URL is `<scheme>::<address>`, which git hands to `git remote-<scheme>` (transport.c: a run of URL scheme
-/// characters, starting with a letter, then `::`).
+/// The schemes git reaches a `<scheme>://` URL with on its own, never through `git remote-<scheme>`, compared case
+/// insensitively.
+const BUILTIN_SCHEMES: &[&str] = &["git", "http", "https", "ftp", "ftps", "file", "ssh", "git+ssh", "ssh+git"];
+
+/// Whether git hands a URL to `git remote-<scheme>` (transport.c): a run of URL scheme characters (a letter or digit,
+/// then letters, digits and `+-.`) followed by `::`, or by `://` when the scheme is not one of `BUILTIN_SCHEMES`.
 fn helper_scheme(url: &str) -> bool {
     let n = url
         .bytes()
         .enumerate()
-        .take_while(|&(i, b)| b.is_ascii_alphabetic() || (i > 0 && (b.is_ascii_digit() || b"+-.".contains(&b))))
+        .take_while(|&(i, b)| b.is_ascii_alphanumeric() || (i > 0 && b"+-.".contains(&b)))
         .count();
-    n > 0 && url[n..].starts_with("::")
+    let rest = &url[n..];
+    n > 0
+        && (rest.starts_with("::")
+            || (rest.starts_with("://") && !BUILTIN_SCHEMES.iter().any(|b| b.eq_ignore_ascii_case(&url[..n]))))
 }
 
 /// Whether one entry makes git run a program; the reason names the key, never its value.
@@ -1017,7 +1025,11 @@ mod tests {
         for cfg in [
             "[pager]\n\tlog = off\n\tdiff = 0\n\tshow\n\tbranch = YES\n",
             "[remote \"o\"]\n\turl = git@example.com:a/b.git\n\tpushurl = file:///srv/x\n",
-            "[remote \"o\"]\n\turl = 1x::y\n",
+            "[remote \"o\"]\n\turl = _a::y\n\tpushurl = +1::y\n",
+            "[remote \"o\"]\n\turl = https://example.com/x\n\tpushurl = ssh://example.com/x\n",
+            "[remote \"o\"]\n\turl = git://example.com/x\n\tpushurl = \" zz://host/p\"\n",
+            "[remote \"o\"]\n\turl = git+ssh://example.com/x\n\tpushurl = HTTPS://example.com/x\n",
+            "[pager]\n\tlog = 2147483647\n\tdiff = -2147483648\n",
             "[submodule \"m\"]\n\tupdate = rebase\n",
             "[sendemail]\n\tsmtpServer = mail.example.com\n",
         ] {
@@ -1025,7 +1037,17 @@ mod tests {
             let r = inspect(&root).unwrap();
             assert!(!r.runs_code, "{cfg}: {:?}", r.reasons);
         }
-        for cfg in ["[remote \"o\"]\n\turl = my-vcs+x.1::host/p\n", "[submodule \"m\"]\n\turl = ext::sh -c x\n"] {
+        for cfg in [
+            "[remote \"o\"]\n\turl = my-vcs+x.1::host/p\n",
+            "[submodule \"m\"]\n\turl = ext::sh -c x\n",
+            "[remote \"o\"]\n\turl = 1x::y\n",
+            "[remote \"o\"]\n\tpushurl = zz://host/p\n",
+            "[remote \"o\"]\n\turl = git+https://host/p\n",
+            "[remote \"o\"]\n\turl = ZZ://host/p\n",
+            "[submodule \"m\"]\n\turl = 9a://host/p\n",
+            "[pager]\n\tlog = 2147483648\n",
+            "[pager]\n\tlog = -2147483649\n",
+        ] {
             let (_d, root) = repo_with(cfg);
             assert!(inspect(&root).unwrap().runs_code, "{cfg}");
         }

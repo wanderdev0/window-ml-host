@@ -2573,7 +2573,11 @@ fn a_sandboxed_call_cannot_touch_the_state_dir() {
     h.ok("configure", json!({ "roots": [r] }));
     let forged = dir.join("1-1.c1.ended");
     let (_, d) = h.run(json!({ "argv": ["sh", "-c", format!("echo '{{}}' > '{}'", forged.display())], "cwd": r }));
-    assert_ne!(d["code"], 0, "{d}");
+    // macOS refuses the write. Linux masks the state dir with an empty tmpfs the call may write into, and nothing
+    // reaches the real directory.
+    if cfg!(target_os = "macos") {
+        assert_ne!(d["code"], 0, "{d}");
+    }
     assert!(!forged.exists(), "a sandboxed call wrote into the ledger directory");
     h.close();
 }

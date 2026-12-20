@@ -632,6 +632,12 @@ mod tests {
         assert!(inspect(&root).unwrap().runs_code, "core.fsmonitor cut out of a subsection asks");
         let (_d, root) = repo_with("[user \"a\0b\"]\n\tname = v\n");
         assert!(!inspect(&root).unwrap().runs_code, "a harmless cut key does not ask");
+        // git follows `include.path` cut out of a subsection the same way (`git config --includes --list`).
+        let (_d, root) = repo_with_files(
+            "[include \"path\0x\"]\n\tk = extra.cfg\n",
+            &[("extra.cfg", "[core]\n\tfsmonitor = /bin/y\n")],
+        );
+        assert!(inspect(&root).unwrap().runs_code, "an include cut out of a subsection is followed");
     }
 
     /// A repository whose `.git` holds `files` besides its config.

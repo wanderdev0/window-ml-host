@@ -2579,6 +2579,19 @@ fn a_sandboxed_call_cannot_touch_the_state_dir() {
         assert_ne!(d["code"], 0, "{d}");
     }
     assert!(!forged.exists(), "a sandboxed call wrote into the ledger directory");
+    // The mask is the call's own: the next call sees neither the first one's write nor what is really in the dir.
+    std::fs::write(dir.join("real-state"), "REAL-STATE\n").unwrap();
+    let script = format!(
+        "cat '{f}' 2>/dev/null; ls -A '{d}' 2>/dev/null; cat '{d}'/* 2>/dev/null; echo done",
+        f = forged.display(),
+        d = dir.display()
+    );
+    let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r }));
+    assert_eq!(
+        text(&h.read_all(&d["stdout"])).trim(),
+        "done",
+        "a later call saw the state dir or the first call's write"
+    );
     h.close();
 }
 

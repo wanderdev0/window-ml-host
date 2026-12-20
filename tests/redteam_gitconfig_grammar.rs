@@ -626,3 +626,17 @@ fn remote_transports_that_spawn_a_helper_ask() {
     asks_any(&runs_of("[remote \"origin\"]\n\turl = myvcs::whatever\n"));
     clean(&runs_of("[remote \"origin\"]\n\turl = https://example.com/r.git\n"));
 }
+
+#[test]
+fn transport_enablers_beside_a_remote_ask() {
+    // url.<base>.insteadOf turns an inert https remote into an ext:: or helper transport.
+    asks_any(&runs_of(
+        "[url \"ext::true\"]\n\tinsteadOf = https://example.com/\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    ));
+    asks_any(&runs_of(
+        "[url \"myvcs::\"]\n\tpushInsteadOf = https://example.com/\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    ));
+    // A repository-local protocol policy beside an ext:: remote lets it run.
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n[protocol \"ext\"]\n\tallow = always\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = ext::true\n[protocol]\n\tallow = always\n"));
+}

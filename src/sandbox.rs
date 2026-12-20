@@ -754,6 +754,9 @@ pub struct Hides {
     pub unapplied: Vec<Unapplied>,
     /// The root-top files the session held in its earlier calls ([`Earlier`]): held in this one too.
     pub earlier: Earlier,
+    /// What this call's list did to the record of hidden links' targets ([`crate::held`]): `None` where the list was
+    /// not resolved, which leaves the record as it is.
+    pub links: Option<crate::held::LinkRecall>,
 }
 
 /// A `show` that decided a member of a held group but could not release it (PROTOCOL.md, "The hide list").
@@ -812,7 +815,23 @@ pub fn resolve_hides_with(
     strict: bool,
     earlier: &Earlier,
 ) -> Result<Hides, (String, String)> {
+    resolve_hides_held(list, roots, named, strict, earlier, &[])
+}
+
+/// [`resolve_hides_with`], with `links` the targets hidden symlinks reached in earlier calls ([`crate::held`]). A
+/// target whose hide is still in the list unchanged, and whose path is still the recorded file, is held whatever became
+/// of the link: renamed, removed or pointed elsewhere, it would otherwise have widened this call's access.
+pub fn resolve_hides_held(
+    list: Vec<Entry>,
+    roots: &[PathBuf],
+    named: &[PathBuf],
+    strict: bool,
+    earlier: &Earlier,
+    links: &[crate::held::Link],
+) -> Result<Hides, (String, String)> {
+    use std::os::unix::fs::MetadataExt;
     let mut h = Hides { earlier: earlier.clone(), ..Hides::default() };
+    let mut recall = crate::held::LinkRecall::default();
     for e in list.iter().filter(|e| e.effect == Effect::Hide) {
         let (found, stopped) = hide_list::walk(&e.pattern, HIDE_MATCHES_MAX + 1, HIDE_WALK_CAP);
         for m in found {
@@ -825,10 +844,21 @@ pub fn resolve_hides_with(
             match std::fs::symlink_metadata(&m) {
                 Ok(md) if md.file_type().is_symlink() => {
                     // What opening the link reaches is its target: hold that too, wherever it is.
-                    if let Some(t) =
-                        real.as_ref().filter(|t| !own(t) && t.metadata().is_ok_and(|x| x.is_file() || x.is_dir()))
+                    if let Some((t, md)) = real
+                        .as_ref()
+                        .filter(|t| !own(t))
+                        .and_then(|t| t.metadata().ok().filter(|x| x.is_file() || x.is_dir()).map(|md| (t, md)))
                     {
                         h.masks.push(t.clone());
+                        let root = roots.iter().find(|r| m.starts_with(r)).cloned();
+                        recall.found.push(crate::held::Link {
+                            hide: e.id.clone(),
+                            pattern: crate::held::pattern_key(&e.pattern),
+                            target: t.clone(),
+                            dev: md.dev(),
+                            ino: md.ino(),
+                            root: root.or_else(|| m.parent().map(Path::to_path_buf)).unwrap_or_default(),
+                        });
                     }
                 }
                 Ok(md) if md.is_file() || md.is_dir() => h.masks.push(m.clone()),
@@ -855,6 +885,25 @@ pub fn resolve_hides_with(
             ));
         }
     }
+    // The targets hidden links reached before: held while their hide stands and the file is the one recorded.
+    let hides: Vec<(String, String)> = list
+        .iter()
+        .filter(|e| e.effect == Effect::Hide)
+        .map(|e| (e.id.clone(), crate::held::pattern_key(&e.pattern)))
+        .collect();
+    for l in links.iter().filter(|l| hides.contains(&(l.hide.clone(), l.pattern.clone()))) {
+        match std::fs::symlink_metadata(&l.target) {
+            Ok(md) if md.dev() == l.dev && md.ino() == l.ino => {
+                if !h.masks.contains(&l.target) {
+                    h.masks.push(l.target.clone());
+                }
+                h.targets.push(l.target.clone());
+            }
+            _ => recall.gone.push(l.clone()),
+        }
+    }
+    recall.hides = hides;
+    h.links = Some(recall);
     // A group is released only when every held member (a held name, or one a `hide` decides) is decided `show`; the
     // other members go with them. Otherwise each `show` that decided a member is reported against each member still
     // holding the file, and the group stays held.
@@ -902,6 +951,35 @@ pub fn resolve_hides_with(
         v.dedup();
     }
     Ok(h)
+}
+
+/// Every directory above a path the call holds, strictly inside a root or the call's temp dir (macOS denies each a
+/// write as a name; Linux binds each onto itself): above each held path
+/// the walk found, each held path's realpath, each of the plan's own hidden paths, and each `hide` pattern's literal
+/// prefix (the prefix itself too when the pattern has a glob below it, since it then holds what the glob matches). A
+/// root and the temp dir themselves are not in it, nor anything above them: a call cannot write there.
+pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
+    let bases: Vec<&Path> =
+        plan.roots.iter().map(PathBuf::as_path).chain(std::iter::once(plan.tmp.as_path())).collect();
+    let inside = |a: &Path| bases.iter().any(|b| a != *b && a.starts_with(b));
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: &Path, from_self: bool| {
+        for a in p.ancestors().skip(if from_self { 0 } else { 1 }) {
+            if inside(a) {
+                out.push(a.to_path_buf());
+            }
+        }
+    };
+    for p in hides.held.iter().chain(&hides.targets).chain(&plan.hidden) {
+        add(p, false);
+    }
+    for e in hides.list.iter().filter(|e| e.effect == Effect::Hide) {
+        let prefix = e.pattern.literal_prefix();
+        add(&prefix, !e.pattern.matches(&prefix.to_string_lossy()));
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Regexes (POSIX ERE, case-insensitive by construction) for paths in a root that, written, run code later: every
@@ -1086,6 +1164,14 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         let hidden: Vec<String> = plan.hidden.iter().map(|h| format!("(subpath {})", lit(h))).collect();
         p.push(format!("(deny file-write* {})", hidden.join(" ")));
     }
+    // A held path stays unreadable under any name a call can give it. Its rules match by path, so each directory
+    // above it inside a root or the call's temp dir is held as a NAME: not renamed (a swap included), removed or
+    // re-moded. Creating or writing names inside one is checked on those names and stays as it was.
+    let above = held_ancestors(plan, hides);
+    if !above.is_empty() {
+        let names: Vec<String> = above.iter().map(|a| re(&format!("^{}$", ci(&a.to_string_lossy())))).collect();
+        p.push(format!("(deny file-write* {})", names.join(" ")));
+    }
     if let ExecScope::ProgramOnly(set) = &plan.exec {
         p.push("; exec: only the program and its interpreters".into());
         p.push("(deny process-exec)".into());
@@ -1130,6 +1216,15 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     push(&[&s("--ro-bind"), &s("/"), &s("/"), &s("--dev"), &s("/dev"), &s("--proc"), &s("/proc")]);
     for r in plan.roots.iter().chain(std::iter::once(&plan.tmp)) {
         push(&[&s("--bind"), &r.clone().into(), &r.clone().into()]);
+    }
+    // A held path stays unreadable under any name a call can give it. A mask is found by path when the sandbox is
+    // built, so each directory above a held path inside a root or the temp dir is bound onto itself: a mount point,
+    // which no call can rename or remove. Parents come first (the list is sorted), and everything bound later (the
+    // protected names, the masks) lands on top of these.
+    for d in held_ancestors(plan, hides) {
+        if std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
+            push(&[&s("--bind"), &d.clone().into(), &d.into()]);
+        }
     }
     for r in &plan.roots {
         // Every protected name, from the lists the grants and the tripwire read, so a name added there is bound here.
@@ -1938,5 +2033,67 @@ mod tests {
         for rel in protected_rels() {
             assert!(rx.contains(&format!("/{}(/|$)", ci(&rel))), "{rel} has no whole-subtree deny-write regex");
         }
+    }
+    // --- a hidden path's directories, held as names ---
+
+    #[test]
+    fn bwrap_binds_each_directory_above_a_held_path_onto_itself_before_any_mask() {
+        let r = tempfile::tempdir().unwrap();
+        let r = r.path().canonicalize().unwrap();
+        std::fs::create_dir_all(r.join("d1/d2/P")).unwrap();
+        let plan = Plan { roots: vec![r.clone()], ..plan() };
+        let hides = Hides { held: vec![r.join("d1/d2/P")], masks: vec![r.join("d1/d2/P")], ..Hides::default() };
+        let args: Vec<String> =
+            bwrap_args_with(&plan, &r, &hides).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = |w: [&str; 3]| args.windows(3).position(|x| x == w).unwrap_or_else(|| panic!("{w:?}: {args:?}"));
+        let (d1, d2) = (r.join("d1").display().to_string(), r.join("d1/d2").display().to_string());
+        let p = r.join("d1/d2/P").display().to_string();
+        let mask = args.windows(2).position(|x| x == ["--tmpfs", p.as_str()]).expect("the held directory is masked");
+        assert!(at(["--bind", &d1, &d1]) < at(["--bind", &d2, &d2]), "parents first: {args:?}");
+        assert!(at(["--bind", &d2, &d2]) < mask, "a later bind would cover the mask: {args:?}");
+        assert!(
+            !args.windows(3).any(|x| x == ["--bind", p.as_str(), p.as_str()]),
+            "the held path itself is masked, not bound"
+        );
+    }
+
+    #[test]
+    fn the_directories_above_a_held_path_inside_a_root_are_held_and_nothing_else() {
+        let root = PathBuf::from("/w/proj");
+        let plan = Plan {
+            roots: vec![root.clone()],
+            tmp: PathBuf::from("/t/wmlhost-1/tmp"),
+            hidden: vec![PathBuf::from("/t/wmlhost-1/out"), PathBuf::from("/w/proj/store/wmlhost-2/out")],
+            ..plan()
+        };
+        let hides = Hides {
+            held: vec![PathBuf::from("/w/proj/a/x/secret"), PathBuf::from("/w/proj/d1/d2/P")],
+            targets: vec![PathBuf::from("/w/proj/t/real/secret")],
+            ..hides(vec![
+                entry("g", Effect::Hide, "/w/proj/a/*/secret"),
+                entry("l", Effect::Hide, "/w/proj/d1/d2/P"),
+                entry("s", Effect::Show, "/w/proj/s/pub"),
+            ])
+        };
+        let got = held_ancestors(&plan, &hides);
+        let want: Vec<PathBuf> = ["a", "a/x", "d1", "d1/d2", "store", "store/wmlhost-2", "t", "t/real"]
+            .iter()
+            .map(|p| root.join(p))
+            .collect();
+        assert_eq!(got, want);
+        let profile = seatbelt_profile_with(&plan, &hides);
+        assert!(profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj/d1/d2"))), "{profile}");
+        assert!(!profile.contains(&format!("(regex \"^{}$\")", ci("/w/proj"))), "the root itself is not held");
+    }
+
+    #[test]
+    fn a_hide_patterns_prefix_is_held_when_the_walk_found_nothing_under_it() {
+        let root = PathBuf::from("/w/proj");
+        let plan = Plan { roots: vec![root.clone()], tmp: PathBuf::from("/t/wmlhost-1/tmp"), ..plan() };
+        let hides =
+            hides(vec![entry("g", Effect::Hide, "/w/proj/a/*/secret"), entry("l", Effect::Hide, "/w/proj/d1/d2/P")]);
+        let got = held_ancestors(&plan, &hides);
+        let want: Vec<PathBuf> = ["a", "d1", "d1/d2"].iter().map(|p| root.join(p)).collect();
+        assert_eq!(got, want, "a glob's prefix is held itself; a literal's prefix is the path, held by its parents");
     }
 }

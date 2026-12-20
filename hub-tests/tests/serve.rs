@@ -174,6 +174,7 @@ impl Desktop {
                 store: Arc::new(Store::create(&stores)?),
                 host_env: Box::new(|k| std::env::var(k).ok()),
                 owners_dir: None,
+                held_dir: None,
                 warden: None,
                 transport,
                 home: None,

@@ -673,3 +673,27 @@ fn a_helper_url_whose_scheme_starts_with_a_digit_asks() {
     clean(&runs_of("[remote \"origin\"]\n\turl = https://example.com/r.git\n"));
     clean(&runs_of("[remote \"origin\"]\n\turl = git@host:path\n"));
 }
+
+// F2: a URL with a non-builtin scheme dispatches git-remote-<scheme> over `://` as well as `::`.
+#[test]
+fn a_url_with_a_non_builtin_scheme_asks() {
+    // Measured with git 2.56.0 and PATH stubs: zz://host/path ran git-remote-zz, 1a://host/path ran
+    // git-remote-1a, git+http:// ran git-remote-git+http, git+https:// ran git-remote-git+https,
+    // ZZ://host/path ran git-remote-ZZ. Builtin schemes never use a helper; git+ssh and ssh+git rewrite to ssh.
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = zz://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = 1a://host/path\n"));
+    asks_any(&runs_of("[submodule \"s\"]\n\turl = zz://host/path\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = git+http://example.com/r.git\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = git+https://example.com/r.git\n"));
+    asks_any(&runs_of("[remote \"origin\"]\n\turl = ZZ://host/path\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = https://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = http://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = ssh://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = file:///tmp/x\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = HTTPS://example.com/r.git\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git+ssh://host/path\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = ssh+git://host/path\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = git@host:path\n"));
+    clean(&runs_of("[remote \"origin\"]\n\turl = \" zz://host/path\"\n"));
+}

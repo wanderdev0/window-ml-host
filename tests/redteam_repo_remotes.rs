@@ -175,7 +175,7 @@ fn host_with_root(root: &Path) -> Host {
 fn facts(h: &mut Host, cwd: &Path) -> Value {
     let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": cwd }));
     if let Some(id) = f["id"].as_str() {
-        let _ = h.raw_discard(id);
+        h.raw_discard(id);
     }
     f
 }
@@ -358,10 +358,7 @@ fn url_rewrites_in_repo_config_worktree_or_includes_null_the_fact() {
         ("insteadof".into(), "[url \"https://evil.example/\"]\n\tinsteadOf = git@github.com:\n".into()),
         ("pushinsteadof".into(), "[url \"https://evil.example/\"]\n\tpushInsteadOf = https://github.com/\n".into()),
         ("include-path".into(), format!("[include]\n\tpath = {}\n", base.join("extra.cfg").display())),
-        (
-            "include-if".into(),
-            "[includeIf \"gitdir:/nonexistent\"]\n\tpath = extra.cfg\n".into(),
-        ),
+        ("include-if".into(), "[includeIf \"gitdir:/nonexistent\"]\n\tpath = extra.cfg\n".into()),
     ];
     std::fs::write(base.join("extra.cfg"), "[remote \"origin\"]\n\turl = https://github.com/o/r\n").unwrap();
     for (name, config) in cases {
@@ -373,7 +370,10 @@ fn url_rewrites_in_repo_config_worktree_or_includes_null_the_fact() {
         no_text(&f, &["evil.example", "github.com", "://"]);
         // The positive control: the same repository without that line reports its remote.
         let clean = repo(&base, &format!("clean-{name}"), &one_remote("https://github.com/o/r"));
-        assert_eq!(facts(&mut h, &clean)["repo"]["remotes"].to_string(), "[{\"host\":\"github.com\",\"name\":\"origin\",\"target\":\"o/r\"}]");
+        assert_eq!(
+            facts(&mut h, &clean)["repo"]["remotes"].to_string(),
+            "[{\"host\":\"github.com\",\"name\":\"origin\",\"target\":\"o/r\"}]"
+        );
     }
     // In the linked worktree's config.worktree.
     let wt = linked_worktree(&base, &one_remote("https://github.com/o/r"));
@@ -454,11 +454,19 @@ fn config_section_and_key_casing_still_null_or_report() {
     let mut h = host_with_root(&base);
     let r = repo(&base, "upper-insteadof", "[URL \"https://evil.example/\"]\n\tInsteadOf = git@github.com:\n");
     null_remotes(&facts(&mut h, &r));
-    let r = repo(&base, "upper-pushurl", "[Remote \"origin\"]\n\tUrl = https://github.com/o/r\n\tPushURL = https://evil.example/\n");
+    let r = repo(
+        &base,
+        "upper-pushurl",
+        "[Remote \"origin\"]\n\tUrl = https://github.com/o/r\n\tPushURL = https://evil.example/\n",
+    );
     null_remotes(&facts(&mut h, &r));
     let r = repo(&base, "upper-remote", "[REMOTE \"origin\"]\n\tURL = https://github.com/Owner/Repo\n");
     let f = facts(&mut h, &r);
-    assert_eq!(f["repo"]["remotes"], json!([{ "name": "origin", "host": "github.com", "target": "owner/repo" }]), "{f}");
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([{ "name": "origin", "host": "github.com", "target": "owner/repo" }]),
+        "{f}"
+    );
     h.close();
     drop(d);
 }
@@ -609,7 +617,11 @@ fn raw_bytes_control_characters_and_over_long_urls_null_the_fact() {
     let (d, base) = tmp();
     let mut h = host_with_root(&base);
     let raw: Vec<(&str, Vec<u8>, &[&str])> = vec![
-        ("non-utf8", b"[remote \"origin\"]\n\turl = https://github.com/o/r\xff\n".to_vec(), &["\u{FFFD}", "github.com"]),
+        (
+            "non-utf8",
+            b"[remote \"origin\"]\n\turl = https://github.com/o/r\xff\n".to_vec(),
+            &["\u{FFFD}", "github.com"],
+        ),
         ("nul", b"[remote \"origin\"]\n\turl = https://github.com/o/r\0x\n".to_vec(), &["github.com"]),
         ("newline-escape", b"[remote \"origin\"]\n\turl = \"https://github.com/o/r\\nx\"\n".to_vec(), &["github.com"]),
         ("tab-escape", b"[remote \"origin\"]\n\turl = \"https://github.com/o/r\\tx\"\n".to_vec(), &["github.com"]),
@@ -811,15 +823,23 @@ fn a_config_rewritten_between_spawn_and_start_changes_nothing_the_call_was_judge
     let r = repo(&base, "proj", &one_remote("https://github.com/firstowner/firstrepo"));
     let mut h = host_with_root(&base);
     let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
-    assert_eq!(f["repo"]["remotes"], json!([{ "name": "origin", "host": "github.com", "target": "firstowner/firstrepo" }]));
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([{ "name": "origin", "host": "github.com", "target": "firstowner/firstrepo" }])
+    );
     let id = f["id"].as_str().unwrap().to_string();
     // Rewrite the repository config after the verdict: first a clean other repo, then a token-bearing URL.
     std::fs::write(r.join(".git/config"), one_remote("https://github.com/ownerB/repoB")).unwrap();
     let started = h.ok("start", json!({ "id": id }));
-    std::fs::write(r.join(".git/config"), one_remote("https://x-access-token:SENTLATE@github.com/ownerB/repoB")).unwrap();
+    std::fs::write(r.join(".git/config"), one_remote("https://x-access-token:SENTLATE@github.com/ownerB/repoB"))
+        .unwrap();
     let done = h.done(&id);
     let out = h.read_all(&done["stdout"]);
-    for (label, v) in [("start", started.to_string()), ("done", done.to_string()), ("output", String::from_utf8_lossy(&out).into_owned())] {
+    for (label, v) in [
+        ("start", started.to_string()),
+        ("done", done.to_string()),
+        ("output", String::from_utf8_lossy(&out).into_owned()),
+    ] {
         for bad in ["ownerB", "repoB", "SENTLATE", "github.com", "://"] {
             assert!(!v.contains(bad), "{label} leaks {bad:?}: {v}");
         }
@@ -842,7 +862,10 @@ fn repo_remotes_are_members_of_repo_with_exactly_three_fields_and_no_url_anywher
     let mut h = host_with_root(&base);
     let f = facts(&mut h, &r);
     let repo_obj = f["repo"].as_object().expect("repo is an object");
-    assert!(repo_obj.contains_key("remotes") && repo_obj.contains_key("root") && repo_obj.contains_key("reasons"), "{f}");
+    assert!(
+        repo_obj.contains_key("remotes") && repo_obj.contains_key("root") && repo_obj.contains_key("reasons"),
+        "{f}"
+    );
     assert!(!repo_obj.contains_key("remotesWhy"), "{f}");
     let list = remotes(&f);
     assert_eq!(list.len(), 2);
@@ -852,9 +875,13 @@ fn repo_remotes_are_members_of_repo_with_exactly_three_fields_and_no_url_anywher
         assert_eq!(keys, ["host", "name", "target"], "{m}");
         let target = m["target"].as_str().unwrap();
         let (owner, repo_name) = target.split_once('/').unwrap_or_else(|| panic!("target is owner/repo: {target}"));
-        assert!(!owner.is_empty() && owner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "{target}");
         assert!(
-            !repo_name.is_empty() && repo_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)),
+            !owner.is_empty() && owner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "{target}"
+        );
+        assert!(
+            !repo_name.is_empty()
+                && repo_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)),
             "{target}"
         );
         assert!(!target.ends_with(".git"), "{target}");

@@ -20,6 +20,7 @@ use crate::framing::{self, FrameError, MAX_OUT};
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::glob;
+use crate::held;
 use crate::hide_list::{self, Effect};
 use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
@@ -184,18 +185,21 @@ struct State {
     warden: bool,
     /// The port has closed: the ledger now holds only the orphans, and a call that still starts is killed at once.
     closed: bool,
-    /// Each root-top file a call of this session started under held, by (device, inode), and not released since: held
-    /// in the later calls under whatever root-top name it has then (docs/SANDBOX.md, "Limits, said plainly"). Never
-    /// pruned but by a `show` that releases the file: a reused inode number over-holds until the session ends.
-    held_inodes: sandbox::Earlier,
+    /// What the hides held ([`held`]): each root-top file a call started under held, by (device, inode), and not
+    /// released since, held in the later calls under whatever root-top name it has then; and each target a hidden
+    /// symlink reached, held while its hide stands (docs/SANDBOX.md, "Limits, said plainly"). Read from the record at
+    /// the start, written back after each call, so it outlives this host process; in memory only when it is not kept.
+    /// A file is forgotten only by a `show` that releases it or with its root: a reused inode number over-holds.
+    held: held::Memory,
 }
 
-/// What one call's sandbox means for the session's memory (`State::held_inodes`): the root-top files, by device and
-/// inode, it is held from, and those a `show` released for it.
+/// What one call's sandbox means for the session's memory (`State::held`): the root-top files, by device and inode,
+/// it is held from, those a `show` released for it, and what its hide list did to the hidden links' targets.
 #[derive(Default)]
 struct Recall {
-    held: sandbox::Earlier,
+    held: Vec<held::File>,
     shown: sandbox::Earlier,
+    links: Option<held::LinkRecall>,
 }
 
 /// A started call as `launch` hands it back: the process, the next stage's stdin when its stdout is piped on (or the
@@ -203,15 +207,17 @@ struct Recall {
 type Launched = (runner::Running, Option<Result<Stdio, Fail>>, Value, Recall);
 
 /// Folds recalls into a session's memory, held winning: every file any of them held is remembered, and a file is
-/// forgotten only if one of them showed it and none held it.
-fn apply_recalls(memory: &mut sandbox::Earlier, recalls: &[Recall]) {
-    let held: sandbox::Earlier = recalls.iter().flat_map(|r| r.held.iter().copied()).collect();
-    for f in recalls.iter().flat_map(|r| &r.shown) {
-        if !held.contains(f) {
-            memory.remove(f);
-        }
+/// forgotten only if one of them showed it and none held it. Each recall's links fold in after ([`held::Memory::apply_links`]).
+fn apply_recalls(memory: &mut held::Memory, recalls: &[Recall]) {
+    let held: sandbox::Earlier = recalls.iter().flat_map(|r| r.held.iter().map(|f| (f.dev, f.ino))).collect();
+    memory
+        .files
+        .retain(|f| held.contains(&(f.dev, f.ino)) || !recalls.iter().any(|r| r.shown.contains(&(f.dev, f.ino))));
+    memory.files.extend(recalls.iter().flat_map(|r| r.held.iter().cloned()));
+    for l in recalls.iter().filter_map(|r| r.links.as_ref()) {
+        memory.apply_links(l);
     }
-    memory.extend(held);
+    memory.normalize();
 }
 
 impl State {
@@ -239,6 +245,8 @@ pub struct Host {
     pub host_env: Box<HostEnv>,
     /// The owner table's ledger directory ([`owners`]); `None` keeps the table in memory only.
     pub owners_dir: Option<PathBuf>,
+    /// The directory of the record of what the hides held ([`held`]); `None` keeps it in memory only.
+    pub held_dir: Option<PathBuf>,
     /// The program started as this host's warden (`wmlhost warden …`): it reaps the calls of a host that was killed
     /// outright. `None` starts none.
     pub warden: Option<PathBuf>,
@@ -278,6 +286,11 @@ impl Host {
             store: Arc::new(Store::create(&std::env::temp_dir())?),
             host_env: Box::new(|k| std::env::var(k).ok()),
             owners_dir: Some(owners::default_dir(std::env::var("WMLHOST_STATE_DIR").ok())),
+            held_dir: held::default_dir(
+                std::env::var("WMLHOST_STATE_DIR").ok(),
+                std::env::var("XDG_STATE_HOME").ok(),
+                std::env::var_os("HOME").map(PathBuf::from),
+            ),
             warden: std::env::current_exe().ok(),
             transport: Transport::Native,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -290,6 +303,8 @@ struct Session {
     state: Mutex<State>,
     tx: mpsc::UnboundedSender<Value>,
     ledger: Option<Ledger>,
+    /// The record of what the hides held, where it is kept; else why not (`None` with no directory).
+    held: Result<held::Store, Option<held::Unkept>>,
 }
 
 /// Serves one session until the input ends or breaks the framing, then deals with every running call by its owner-loss
@@ -316,6 +331,11 @@ where
         // Calls a host killed outright left behind, whose warden did not get to them.
         owners::sweep(dir, ledger.as_ref());
     }
+    let (held, memory) = match host.held_dir.as_deref().map(held::Store::open) {
+        Some(Ok((store, memory))) => (Ok(store), memory),
+        Some(Err(why)) => (Err(Some(why)), held::Memory::default()),
+        None => (Err(None), held::Memory::default()),
+    };
     let s = Arc::new(Session {
         host,
         state: Mutex::new(State {
@@ -328,10 +348,11 @@ where
             next_id: 1,
             warden: false,
             closed: false,
-            held_inodes: sandbox::Earlier::new(),
+            held: memory,
         }),
         tx,
         ledger,
+        held,
     });
     let result = loop {
         match framing::read_frame(&mut input).await {
@@ -532,6 +553,11 @@ impl Session {
             "filesArgv": matches!(self.host.transport, Transport::Native),
             // `spawn.hideList`, the person's hiding rules (PROTOCOL.md, "The hide list").
             "hideList": true,
+            // Whether what the hides held outlives this host process (src/held.rs); `why` when it does not.
+            "held": match &self.held {
+                Ok(_) => json!({ "kept": true }),
+                Err(why) => json!({ "kept": false, "why": why.map(held::Unkept::name) }),
+            },
             "owners": { "ledger": self.ledger.is_some(),
                         "register": !matches!(self.host.transport, Transport::Hub { .. }) },
             "cpu": { "metric": procs::CPU_METRIC },
@@ -790,10 +816,10 @@ impl Session {
             .flat_map(|p| ["path", "link"].map(|k| p[k].as_str().map(PathBuf::from)))
             .flatten()
             .collect();
-        let earlier = self.state.lock().unwrap().held_inodes.clone();
+        let (earlier, links) = self.held_now();
         let hides = if sandboxed && !hide_list.is_empty() {
             let strict = self.host.sandbox.kind == Some(sandbox::Kind::Bwrap);
-            sandbox::resolve_hides_with(hide_list, &config.roots, &named_secrets, strict, &earlier)
+            sandbox::resolve_hides_held(hide_list, &config.roots, &named_secrets, strict, &earlier, &links)
                 .map_err(|(_, m)| Fail("SandboxFailed", m))?
         } else {
             sandbox::Hides { earlier, ..sandbox::Hides::default() }
@@ -989,12 +1015,8 @@ impl Session {
         let mut out = Vec::new();
         // The files the sandbox holds at each root's top, a hardlink to a dotenv file among them: a name cannot show
         // that a template (or `notes.txt`) is one, so a path among these is secret whatever it is called.
-        let held = if list.is_empty() {
-            vec![]
-        } else {
-            let earlier = self.state.lock().unwrap().held_inodes.clone();
-            sandbox::root_top_secrets_with(roots, &[], &earlier)
-        };
+        let held =
+            if list.is_empty() { vec![] } else { sandbox::root_top_secrets_with(roots, &[], &self.held_now().0) };
         for e in list {
             let i = e.get("arg").and_then(Value::as_u64).map(|i| i as usize);
             let Some(i) = i.filter(|i| (1..argv.len()).contains(i)) else {
@@ -1167,19 +1189,36 @@ impl Session {
         let held = sandbox::root_top_groups_with(&plan.roots, &unheld, &hides.earlier)
             .iter()
             .flatten()
-            .filter_map(|m| std::fs::metadata(&m.path).ok())
-            .map(|md| (md.dev(), md.ino()))
+            .filter_map(|m| {
+                let md = std::fs::metadata(&m.path).ok()?;
+                // The root the name is in, which the record is pruned with: a target outside every root, its folder.
+                let root = plan.roots.iter().find(|r| m.path.starts_with(r)).cloned();
+                let root = root.or_else(|| m.path.parent().map(Path::to_path_buf))?;
+                Some(held::File { dev: md.dev(), ino: md.ino(), root })
+            })
             .collect();
         let shown =
             hides.shown.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|md| (md.dev(), md.ino())).collect();
-        Recall { held, shown }
+        Recall { held, shown, links: hides.links.clone() }
     }
 
     /// Applies the recalls of one call, or of every stage of a pipe at once, to the session's memory. Held wins: every
     /// file any of them held is remembered, and a file is forgotten only if one of them showed it and none held it, so
     /// a pipe's memory does not depend on the order of its stages.
     fn remember(&self, recalls: &[Recall]) {
-        apply_recalls(&mut self.state.lock().unwrap().held_inodes, recalls);
+        apply_recalls(&mut self.state.lock().unwrap().held, recalls);
+        // The record as another host may have left it, with these recalls folded in, becomes the memory.
+        if let Ok(store) = &self.held
+            && let Ok(m) = store.update(|m| apply_recalls(m, recalls))
+        {
+            self.state.lock().unwrap().held = m;
+        }
+    }
+
+    /// The session's memory of held files' inodes and of hidden links' targets, as it is now.
+    fn held_now(&self) -> (sandbox::Earlier, Vec<held::Link>) {
+        let st = self.state.lock().unwrap();
+        (st.held.inodes(), st.held.links.clone())
     }
 
     /// Builds and starts one pending call: its temp directory, scrubbed environment and sandbox wrapping, with `stdin`
@@ -1284,11 +1323,18 @@ impl Session {
             let plan = Plan {
                 roots: p.config.roots.clone(),
                 tmp: tmp.clone(),
-                hidden: vec![
-                    store.out_dir().to_path_buf(),
-                    store.sock_dir().to_path_buf(),
-                    store.snap_dir().to_path_buf(),
-                ],
+                // The session's held output, sockets and snapshots, and the host's own state dir (the owners
+                // ledgers, the record of what the hides held): no call reads or writes what the host keeps about calls.
+                hidden: [store.out_dir(), store.sock_dir(), store.snap_dir()]
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .chain(
+                        [&self.host.owners_dir, &self.host.held_dir]
+                            .into_iter()
+                            .flatten()
+                            .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())),
+                    )
+                    .collect(),
                 allow_read: p.named_secrets.clone(),
                 home: (self.host.host_env)("HOME").map(PathBuf::from),
                 outlives_host: matches!(p.owner_loss, OwnerLoss::Orphan(_)),
@@ -1306,14 +1352,15 @@ impl Session {
             // Linux masks only what exists, so the hides are walked again now: a file made since the spawn is held
             // too, and only one the call itself makes is not (PROTOCOL.md, "The hide list").
             // The session's memory as it is now: a call since the spawn may have held more.
-            let earlier = self.state.lock().unwrap().held_inodes.clone();
+            let (earlier, links) = self.held_now();
             let hides = if self.host.sandbox.kind == Some(sandbox::Kind::Bwrap) && !p.hides.list.is_empty() {
-                match sandbox::resolve_hides_with(
+                match sandbox::resolve_hides_held(
                     p.hides.list.clone(),
                     &p.config.roots,
                     &p.named_secrets,
                     true,
                     &earlier,
+                    &links,
                 ) {
                     Ok(h) => h,
                     Err((_, m)) => return failed(Fail("SandboxFailed", m)),
@@ -1826,7 +1873,10 @@ impl Session {
         let limits = mounts::Limits {
             reserved: mounts::RESERVED.iter().map(PathBuf::from).collect(),
             home,
-            forbidden: mounts::Limits::forbidden_dirs(home, self.host.owners_dir.as_deref()),
+            forbidden: mounts::Limits::forbidden_dirs(home, self.host.owners_dir.as_deref())
+                .into_iter()
+                .chain(self.host.held_dir.iter().flat_map(|d| [Some(d.clone()), d.canonicalize().ok()]).flatten())
+                .collect(),
             roots: &config.roots,
         };
         let other_paths: Vec<&Path> = others.iter().map(|m| m.path.as_path()).collect();
@@ -2326,21 +2376,22 @@ mod tests {
 
     #[test]
     fn a_pipe_keeps_a_file_one_stage_held_and_another_showed_whatever_the_order_of_its_stages() {
-        let file = (1u64, 7u64);
-        let other = (1u64, 9u64);
-        let plain = || Recall { held: [file].into(), shown: Default::default() };
-        let both_shown = || Recall { held: Default::default(), shown: [file, other].into() };
+        let d = tempfile::tempdir().unwrap();
+        let f = |ino: u64| held::File { dev: 1, ino, root: d.path().to_path_buf() };
+        let inodes = |m: &held::Memory| m.inodes();
+        let plain = || Recall { held: vec![f(7)], ..Default::default() };
+        let both_shown = || Recall { shown: [(1, 7), (1, 9)].into(), ..Default::default() };
         for order in [vec![plain(), both_shown()], vec![both_shown(), plain()]] {
-            let mut memory: sandbox::Earlier = [other].into();
+            let mut memory = held::Memory { files: vec![f(9)], links: vec![] };
             apply_recalls(&mut memory, &order);
-            assert_eq!(memory, [file].into(), "held wins over a show; a show with no hold forgets");
+            assert_eq!(inodes(&memory), [(1, 7)].into(), "held wins over a show; a show with no hold forgets");
         }
         // Alone, the show forgets what it released; alone, the hold records.
-        let mut memory: sandbox::Earlier = [file].into();
+        let mut memory = held::Memory { files: vec![f(7)], links: vec![] };
         apply_recalls(&mut memory, &[both_shown()]);
-        assert!(memory.is_empty());
+        assert!(memory.files.is_empty());
         apply_recalls(&mut memory, &[plain()]);
-        assert_eq!(memory, [file].into());
+        assert_eq!(inodes(&memory), [(1, 7)].into());
     }
 
     // --- register over the hub: refused before anything is looked at ---
@@ -2354,6 +2405,7 @@ mod tests {
             store: Arc::new(Store::create(dir.path()).unwrap()),
             host_env: Box::new(|_| None),
             owners_dir: Some(dir.path().join("owners")),
+            held_dir: None,
             warden: None,
             transport,
             home: None,
@@ -2472,7 +2524,7 @@ mod tests {
             next_id: 1,
             warden: false,
             closed: false,
-            held_inodes: sandbox::Earlier::new(),
+            held: held::Memory::default(),
         };
         let mk = |id: &str| {
             let fd = put::open_parent(&real).unwrap();

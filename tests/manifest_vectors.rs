@@ -409,6 +409,27 @@ fn a_resource_with_an_unknown_missing_or_doubled_member_fails_to_parse() {
     }
 }
 
+/// An effect key joins them with `:`, so `a` with family `b:c` and `a:b` with family `c` would share one.
+#[test]
+fn a_resource_name_or_family_with_a_colon_is_refused() {
+    let refused = |m: serde_json::Value, why: &str| {
+        let e = serde_json::from_value::<Manifest>(m).expect_err(why).to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    let mut m = with_resources();
+    m["command"]["effects"][0]["family"] = json!("pr:merge");
+    refused(m, "the family \"pr:merge\" holds a `:`");
+    let mut m = with_resources();
+    m["command"]["flags"]["--view"]["effects"][0]["family"] = json!("pr:view");
+    refused(m, "the family \"pr:view\" holds a `:`");
+    // Declared, and named by an effect or not.
+    let mut m = with_resources();
+    m["resources"]["a:b"] = m["resources"]["repo"].clone();
+    refused(m.clone(), "the resource name \"a:b\" holds a `:`");
+    m["command"]["effects"][0]["resource"] = json!("a:b");
+    refused(m, "the resource name \"a:b\" holds a `:`");
+}
+
 #[test]
 fn an_effect_naming_an_undeclared_resource_is_refused_wherever_it_sits() {
     let term = json!([{ "resource": "gist", "family": "edit", "op": "write" }]);

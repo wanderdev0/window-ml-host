@@ -570,21 +570,21 @@ struct RawManifest {
     command: CommandSpec,
 }
 
-/// The first resource a command tree's effects name that `declared` does not hold.
-fn undeclared_resource<'a>(c: &'a CommandSpec, declared: &dyn Fn(&str) -> bool) -> Option<&'a str> {
-    let missing = |effects: &'a [ProgramEffect]| {
+/// The first resource term in a command tree's effects that `bad` picks.
+fn find_resource_term<'a>(c: &'a CommandSpec, bad: &dyn Fn(&ResourceTerm) -> bool) -> Option<&'a ResourceTerm> {
+    let pick = |effects: &'a [ProgramEffect]| {
         effects.iter().find_map(|e| match e {
-            ProgramEffect::Resource(t) if !declared(&t.resource) => Some(t.resource.as_str()),
+            ProgramEffect::Resource(t) if bad(t) => Some(t),
             _ => None,
         })
     };
     let overlays = c.flavour.iter().flat_map(|f| [&f.gnu, &f.bsd]).flatten().filter_map(|o| o.flags.as_ref());
-    missing(&c.effects)
+    pick(&c.effects)
         .or_else(|| {
-            std::iter::once(&c.flags).chain(overlays).flat_map(|t| t.iter()).find_map(|(_, f)| missing(&f.effects))
+            std::iter::once(&c.flags).chain(overlays).flat_map(|t| t.iter()).find_map(|(_, f)| pick(&f.effects))
         })
-        .or_else(|| c.primaries.iter().flat_map(|t| t.iter()).find_map(|(_, p)| missing(&p.effects)))
-        .or_else(|| c.subcommands.iter().flat_map(|t| t.iter()).find_map(|(_, s)| undeclared_resource(s, declared)))
+        .or_else(|| c.primaries.iter().flat_map(|t| t.iter()).find_map(|(_, p)| pick(&p.effects)))
+        .or_else(|| c.subcommands.iter().flat_map(|t| t.iter()).find_map(|(_, s)| find_resource_term(s, bad)))
 }
 
 impl TryFrom<RawManifest> for Manifest {
@@ -605,8 +605,16 @@ impl TryFrom<RawManifest> for Manifest {
             _ => {}
         }
         let declared = |name: &str| r.resources.as_ref().is_some_and(|m| m.get(name).is_some());
-        if let Some(name) = undeclared_resource(&r.command, &declared) {
-            return Err(format!("an effect names the resource {name:?}, which the manifest does not declare"));
+        if let Some(t) = find_resource_term(&r.command, &|t| !declared(&t.resource)) {
+            return Err(format!("an effect names the resource {:?}, which the manifest does not declare", t.resource));
+        }
+        // An effect key joins the two with `:` (`write:api:repo:pr.merge:?`), so neither may hold one.
+        let named = r.resources.iter().flat_map(|m| m.iter()).map(|(name, _)| name);
+        if let Some(name) = named.into_iter().find(|n| n.contains(':')) {
+            return Err(format!("the resource name {name:?} holds a `:`"));
+        }
+        if let Some(t) = find_resource_term(&r.command, &|t| t.family.contains(':')) {
+            return Err(format!("the family {:?} holds a `:`", t.family));
         }
         Ok(Manifest {
             program: r.program,
@@ -626,8 +634,8 @@ impl TryFrom<RawManifest> for Manifest {
 }
 
 /// A program manifest: the program, its versions (or, for an interpreted script, its entrypoint) and its command tree.
-/// Every deserialisation checks that exactly one of `version` and `entrypoint` is present, and that every resource an
-/// effect names is declared.
+/// Every deserialisation checks that exactly one of `version` and `entrypoint` is present, that every resource an
+/// effect names is declared, and that no resource name or family holds a `:`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "RawManifest")]
 pub struct Manifest {

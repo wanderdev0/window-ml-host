@@ -195,9 +195,11 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   `core.pager` other than `cat`, `pager.<cmd>` other than a boolean, `core.hooksPath`, `core.sshCommand`,
   `diff.*.textconv`, any `filter.*`, `credential.helper`, any `alias.*`, `gpg.program`, `remote.*.uploadpack`, a
   remote URL git hands to a helper, and the rest of that table), and for any include from outside the repository;
-  `reasons` lists each. A `.git` the host cannot stat, a worktree's `commondir` it cannot read or resolve,
-  or a config or include it cannot read, is `true` with the reason. With no repository around `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no
-  repository config to run. The person's global config is not read.
+  `reasons` lists each by its key, never its value, with a subsection only when it is plain characters (letters, digits
+  and `._-/`, at most 64), else `*`; an included file is never named by its path. A `.git` the host cannot stat, a
+  worktree's `commondir` it cannot read or resolve, or a config or include it cannot read, is `true` with the reason.
+  With no repository around `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no repository config to
+  run. The person's global config is not read.
 - **`env.free`**: every variable the call sets is one of `LANG`, `LC_*`, `TZ`, `NO_COLOR`, `COLUMNS`, or `TERM=dumb`.
 - **`secret`** is the host's name check (`.env`, `*.pem`, `id_*`, `.ssh/`, …; the list is `SECRET_PATTERNS` in
   `src/facts.rs`) on the resolved path and on the path as given.

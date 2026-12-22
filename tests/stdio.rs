@@ -1353,6 +1353,32 @@ fn a_config_git_would_refuse_says_the_config_runs_code() {
     h.close();
 }
 
+/// A reason names a key, and a subsection only when it is plain characters: no part of a URL one is written as is
+/// anywhere in the answer.
+#[test]
+fn no_part_of_a_subsection_that_is_a_url_reaches_the_facts() {
+    for (header, line, shown) in [
+        ("url \"https://USER:PART@h.example/\"", "insteadOf = https://github.com/", "url.*.insteadof"),
+        ("credential \"https://USER:PART@h.example\"", "helper = PART", "credential.*.helper"),
+        ("remote \"https://USER:PART@h.example/r\"", "uploadpack = PART", "remote.*.uploadpack"),
+        ("includeIf \"hasconfig:remote.*.url:https://USER:PART@h.example/**\"", "path = ~/PART", "includeif.*.path"),
+    ] {
+        let (_d, r) = root();
+        std::fs::create_dir(r.join(".git")).unwrap();
+        std::fs::write(r.join(".git/config"), format!("[{header}]\n\t{line}\n")).unwrap();
+        let mut h = Host::start();
+        h.ok("configure", json!({ "roots": [r], "sandbox": false }));
+        let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+        assert_eq!(f["repoConfigRunsCode"], true, "{f}");
+        assert!(f["repo"]["reasons"][0].as_str().unwrap().starts_with(shown), "{f}");
+        let all = f.to_string().to_lowercase();
+        for part in ["user:", "part", "h.example"] {
+            assert!(!all.contains(part), "{shown}: {f}");
+        }
+        h.close();
+    }
+}
+
 #[test]
 fn a_plain_repository_runs_no_code_and_a_plain_directory_is_no_repository() {
     let (_d, r) = root();

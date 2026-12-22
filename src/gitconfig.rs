@@ -123,7 +123,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
 /// asks. A file reached twice by different paths (a diamond) is read each time, as git does.
 fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mut usize, flag: &mut dyn FnMut(String)) {
     let Ok(real) = f.canonicalize() else {
-        return flag(format!("an included config {} does not resolve", f.display()));
+        return flag("a config the repository includes does not resolve".into());
     };
     if chain.contains(&real) || chain.len() > MAX_INCLUDE_DEPTH {
         return flag("config includes nest deeper than the host follows".into());
@@ -132,29 +132,32 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
     if *reads > MAX_INCLUDE_READS {
         return flag("config includes read more files than the host follows".into());
     }
+    // An include's path is a config value, so a reason names an included file as one and only the repository's own config
+    // by its path.
+    let at = if chain.is_empty() { real.display().to_string() } else { "a config the repository includes".to_string() };
     let text = match std::fs::metadata(&real) {
         // A FIFO or a device would block the read, or never end: it is not opened.
-        Ok(m) if !m.is_file() => return flag(format!("{} is not a regular file", real.display())),
+        Ok(m) if !m.is_file() => return flag(format!("{} is not a regular file", at)),
         Ok(m) if m.len() > MAX_CONFIG_BYTES => {
-            return flag(format!("{} is larger than the host reads", real.display()));
+            return flag(format!("{} is larger than the host reads", at));
         }
         Ok(_) => match std::fs::read(&real).map(String::from_utf8) {
             Ok(Ok(t)) => t,
             // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
-            Ok(Err(_)) => return flag(format!("{} is not UTF-8 text the host reads", real.display())),
-            Err(e) => return flag(format!("{} could not be read: {e}", real.display())),
+            Ok(Err(_)) => return flag(format!("{} is not UTF-8 text the host reads", at)),
+            Err(e) => return flag(format!("{} could not be read: {e}", at)),
         },
-        Err(e) => return flag(format!("{}: {e}", real.display())),
+        Err(e) => return flag(format!("{}: {e}", at)),
     };
     let base = real.parent().unwrap_or(Path::new("/")).to_path_buf();
     // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
     // file runs, and the call asks.
     let entries = match parse(&text) {
         Ok(entries) => entries,
-        Err(u) => return flag(format!("{} is not a config git reads (line {})", real.display(), u.line)),
+        Err(u) => return flag(format!("{at} is not a config git reads (line {})", u.line)),
     };
     for e in entries {
-        let full = e.name();
+        let full = e.shown();
         let v = e.value.clone().unwrap_or_default();
         if let Some(why) = runs_code(&e) {
             flag(why);
@@ -181,6 +184,12 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
             }
         }
     }
+}
+
+/// Whether a name from a config file is short and of plain characters, so a reason may show it. A URL is not: it has a
+/// `:` or an `@`.
+fn is_plain(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
 }
 
 /// When a program key's value is one git runs.
@@ -369,7 +378,7 @@ fn runs_code(e: &Entry) -> Option<String> {
     PROGRAM_KEYS
         .iter()
         .find(|f| f.keys.iter().any(|k| key_matches(k, e)) && value_runs(f.runs, e.value.as_deref()))
-        .map(|f| format!("{} runs a program ({})", e.name(), f.family))
+        .map(|f| format!("{} runs a program ({})", e.shown(), f.family))
 }
 
 /// One `key = value` of a config file. Section and key are lower-cased (git compares them case-insensitively);
@@ -384,8 +393,21 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The key as git prints it (`section.subsection.key`), which the corpus tests compare with git's own output. A
+    /// reason uses [`Entry::shown`].
+    #[cfg(test)]
     fn name(&self) -> String {
-        match &self.subsection {
+        self.named(self.subsection.as_deref())
+    }
+
+    /// The key as a reason may show it: a subsection only when it is plain characters, else `*`, since it can be a URL
+    /// (`url.<base>.insteadOf`, `credential.<url>.helper`).
+    fn shown(&self) -> String {
+        self.named(self.subsection.as_deref().map(|s| if is_plain(s) { s } else { "*" }))
+    }
+
+    fn named(&self, subsection: Option<&str>) -> String {
+        match subsection {
             Some(s) => format!("{}.{s}.{}", self.section, self.key),
             None if self.section.is_empty() => self.key.clone(),
             None => format!("{}.{}", self.section, self.key),
@@ -887,6 +909,43 @@ mod tests {
         assert!(r.runs_code, "{:?}", r.reasons);
         let (_d, root) = repo_with("[include]\n\tpath = missing.cfg\n");
         assert!(!inspect(&root).unwrap().runs_code);
+    }
+
+    #[test]
+    fn a_reason_names_a_key_and_a_subsection_only_when_it_is_plain_characters() {
+        for (cfg, shown) in [
+            ("[url \"https://u:VALUE@h.example/\"]\ninsteadOf = https://VALUE/", "url.*.insteadof"),
+            ("[url \"u@h.example:VALUE\"]\npushInsteadOf = VALUE", "url.*.pushinsteadof"),
+            ("[credential \"https://u:VALUE@h.example\"]\nhelper = VALUE", "credential.*.helper"),
+            ("[remote \"https://u:VALUE@h.example/r\"]\nuploadpack = VALUE", "remote.*.uploadpack"),
+            ("[includeIf \"hasconfig:remote.*.url:https://u:VALUE@h.example/**\"]\npath = ~/VALUE", "includeif.*.path"),
+            ("[filter \"lfs\"]\nsmudge = VALUE", "filter.lfs.smudge"),
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            assert!(r.runs_code, "{cfg}");
+            assert!(r.reasons.iter().any(|w| w.contains(shown)), "{cfg}: {:?}", r.reasons);
+            let all = format!("{:?}", r.reasons);
+            assert!(!all.contains("VALUE") && !all.contains("h.example"), "{cfg}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_reason_about_an_included_file_does_not_name_its_path() {
+        for (bytes, why) in [
+            (b"[broken\n".to_vec(), "is not a config git reads (line "),
+            (b"# \xff\n".to_vec(), "is not UTF-8 text the host reads"),
+            (vec![b'#'; MAX_CONFIG_BYTES as usize + 1], "is larger than the host reads"),
+        ] {
+            let (_d, root) = repo_with("[include]\npath = VALUE.cfg\n");
+            std::fs::write(root.join(".git/VALUE.cfg"), bytes).unwrap();
+            let r = inspect(&root).unwrap();
+            assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+            assert!(r.reasons[0].starts_with(&format!("a config the repository includes {why}")), "{:?}", r.reasons);
+        }
+        let (_d, root) = repo_with("[include]\npath = VALUE\n");
+        std::fs::create_dir(root.join(".git/VALUE")).unwrap();
+        assert_eq!(inspect(&root).unwrap().reasons, ["a config the repository includes is not a regular file"]);
     }
 
     /// A config or an include that is not a regular file (a FIFO) asks without being opened, so it never blocks.

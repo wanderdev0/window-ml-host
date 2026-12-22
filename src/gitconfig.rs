@@ -157,7 +157,7 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
         Err(u) => return flag(format!("{at} is not a config git reads (line {})", u.line)),
     };
     for e in entries {
-        let full = e.shown();
+        let full = e.shown(false);
         let v = e.value.clone().unwrap_or_default();
         if let Some(why) = runs_code(&e) {
             flag(why);
@@ -389,10 +389,11 @@ fn git_int(v: &str) -> Option<i32> {
 
 /// Whether one entry makes git run a program; the reason names the key, never its value.
 fn runs_code(e: &Entry) -> Option<String> {
-    PROGRAM_KEYS
-        .iter()
-        .find(|f| f.keys.iter().any(|k| key_matches(k, e)) && value_runs(f.runs, e.value.as_deref()))
-        .map(|f| format!("{} runs a program ({})", e.shown(), f.family))
+    PROGRAM_KEYS.iter().find_map(|f| {
+        let k = f.keys.iter().find(|k| key_matches(k, e))?;
+        value_runs(f.runs, e.value.as_deref())
+            .then(|| format!("{} runs a program ({})", e.shown(k.ends_with(".*")), f.family))
+    })
 }
 
 /// One `key = value` of a config file. Section and key are lower-cased (git compares them case-insensitively);
@@ -411,21 +412,29 @@ impl Entry {
     /// reason uses [`Entry::shown`].
     #[cfg(test)]
     fn name(&self) -> String {
-        self.named(self.subsection.as_deref())
+        named(&self.section, self.subsection.as_deref(), &self.key)
     }
 
-    /// The key as a reason may show it: a subsection only when it is plain characters, else `*`, since it can be a URL
-    /// (`url.<base>.insteadOf`, `credential.<url>.helper`).
-    fn shown(&self) -> String {
-        self.named(self.subsection.as_deref().map(|s| if is_plain(s) { s } else { "*" }))
-    }
-
-    fn named(&self, subsection: Option<&str>) -> String {
-        match subsection {
-            Some(s) => format!("{}.{s}.{}", self.section, self.key),
-            None if self.section.is_empty() => self.key.clone(),
-            None => format!("{}.{}", self.section, self.key),
+    /// The key as a reason may show it: its section, subsection and key each only when plain characters, else `*`, since
+    /// a subsection can be a URL (`url.<base>.insteadOf`, `credential.<url>.helper`). `any_key` says the key was matched
+    /// whatever its name: then a hidden subsection hides it too, since a name cut at a NUL is split again and its key
+    /// can be the end of that URL ([`entry`]).
+    fn shown(&self, any_key: bool) -> String {
+        fn part(s: &str) -> &str {
+            if is_plain(s) { s } else { "*" }
         }
+        let sub = self.subsection.as_deref().map(part);
+        let key = if any_key && sub == Some("*") { "*" } else { part(&self.key) };
+        named(part(&self.section), sub, key)
+    }
+}
+
+/// `section.subsection.key`, as git prints a key; a key before any section header is its bare name.
+fn named(section: &str, subsection: Option<&str>, key: &str) -> String {
+    match subsection {
+        Some(s) => format!("{section}.{s}.{key}"),
+        None if section.is_empty() => key.into(),
+        None => format!("{section}.{key}"),
     }
 }
 
@@ -942,6 +951,67 @@ mod tests {
             let all = format!("{:?}", r.reasons);
             assert!(!all.contains("VALUE") && !all.contains("h.example"), "{cfg}: {all}");
         }
+    }
+
+    #[test]
+    fn plain_characters_are_letters_digits_and_a_few_marks_to_sixty_four() {
+        for plain in ["a", "Z9", "a/b", "a.b_c-d", &"x".repeat(63), &"x".repeat(64)] {
+            assert!(is_plain(plain), "{plain:?}");
+        }
+        for not in ["", &"x".repeat(65), "é", "a b", "a:b", "a@b", "a\nb", "*"] {
+            assert!(!is_plain(not), "{not:?}");
+        }
+    }
+
+    /// No table key has such a section, so this holds `shown` itself.
+    #[test]
+    fn a_section_is_shown_only_when_it_is_plain_characters() {
+        let e = Entry { section: "a:b".into(), subsection: None, key: "k".into(), value: None };
+        assert_eq!(e.shown(false), "*.k");
+    }
+
+    /// Every key a reason names is plain characters and bounded, for a name git splits again at a NUL as well as for one
+    /// written plainly.
+    #[test]
+    fn a_reason_names_a_key_only_when_it_is_plain_characters() {
+        let long = "k".repeat(300);
+        for (cfg, reason) in [
+            ("[alias \"https://u:VALUE@h\0x\"]\nk = v".to_string(), "alias.* runs a program (alias)"),
+            ("[alias \"https://u:VALUE@h.example\0x\"]\nk = v".to_string(), "alias.*.* runs a program (alias)"),
+            ("[filter \"a.https://u:VALUE@h\0x\"]\nk = v".to_string(), "filter.a.* runs a program (filter)"),
+            ("[pager \"https://u:VALUE@h.example/\0x\"]\nk = v".to_string(), "pager.*.* runs a program (pager)"),
+            (format!("[alias]\n{long} = v"), "alias.* runs a program (alias)"),
+            ("[alias]\nst = v".to_string(), "alias.st runs a program (alias)"),
+            ("[filter \"lfs\"]\nsmudge = v".to_string(), "filter.lfs.smudge runs a program (filter)"),
+        ] {
+            let (_d, root) = repo_with(&cfg);
+            assert_eq!(inspect(&root).unwrap().reasons, [reason], "{cfg:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_about_an_include_the_host_does_not_follow_names_only_its_key() {
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("VALUE.cfg");
+        std::fs::write(&file, "").unwrap();
+        let (_d, root) = repo_with(&format!("[include]\npath = {}\n", file.display()));
+        assert_eq!(inspect(&root).unwrap().reasons, ["include.path: an include outside the repository"]);
+        // Through a regular file: ENOTDIR, whose text is the system's.
+        let (_d, root) = repo_with("[include]\npath = config/VALUE\n");
+        let notdir = std::fs::canonicalize(root.join(".git/config/VALUE")).unwrap_err();
+        assert_eq!(
+            inspect(&root).unwrap().reasons,
+            [format!("include.path: the include could not be resolved: {notdir}")]
+        );
+    }
+
+    #[test]
+    fn a_reason_about_the_repositorys_own_config_names_the_file() {
+        let (_d, root) = repo_with("[broken\n");
+        let at = root.join(".git/config").canonicalize().unwrap();
+        let reasons = inspect(&root).unwrap().reasons;
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].starts_with(&format!("{} is not a config git reads (line ", at.display())), "{reasons:?}");
     }
 
     #[test]

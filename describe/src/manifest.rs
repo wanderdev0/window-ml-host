@@ -115,9 +115,9 @@ impl ProgramEffect {
     /// How many values [`ProgramEffect::ALL`] holds.
     const COUNT: usize = 11;
 
-    /// One unit per slot of `ALL`, which [`ProgramEffect::slot`] indexes in its place: a term that holds text cannot be
+    /// The slot numbers of `ALL`, which [`ProgramEffect::slot`] indexes in its place: a term that holds text cannot be
     /// dropped in a `const fn`.
-    const SLOTS: [(); Self::COUNT] = [(); Self::COUNT];
+    const SLOTS: [usize; Self::COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
     /// One value of each term, of each network direction (absent included) and of each resource operation: the inventory the vector test
     /// (`tests/manifest_vectors.rs`) holds to the recorded calls. Held to the enum by [`ProgramEffect::slot`]: a new
@@ -142,50 +142,17 @@ impl ProgramEffect {
     /// default).
     pub const fn slot(&self) -> usize {
         match self {
-            ProgramEffect::Read => {
-                let _ = Self::SLOTS[0];
-                0
-            }
-            ProgramEffect::Write => {
-                let _ = Self::SLOTS[1];
-                1
-            }
-            ProgramEffect::WriteNames => {
-                let _ = Self::SLOTS[2];
-                2
-            }
-            ProgramEffect::RunsCode => {
-                let _ = Self::SLOTS[3];
-                3
-            }
-            ProgramEffect::Unknown => {
-                let _ = Self::SLOTS[4];
-                4
-            }
-            ProgramEffect::Network(Network { direction: None }) => {
-                let _ = Self::SLOTS[5];
-                5
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Both) }) => {
-                let _ = Self::SLOTS[6];
-                6
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Read) }) => {
-                let _ = Self::SLOTS[7];
-                7
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Write) }) => {
-                let _ = Self::SLOTS[8];
-                8
-            }
-            ProgramEffect::Resource(ResourceTerm { op: Role::Read, .. }) => {
-                let _ = Self::SLOTS[9];
-                9
-            }
-            ProgramEffect::Resource(ResourceTerm { op: Role::Write, .. }) => {
-                let _ = Self::SLOTS[10];
-                10
-            }
+            ProgramEffect::Read => Self::SLOTS[0],
+            ProgramEffect::Write => Self::SLOTS[1],
+            ProgramEffect::WriteNames => Self::SLOTS[2],
+            ProgramEffect::RunsCode => Self::SLOTS[3],
+            ProgramEffect::Unknown => Self::SLOTS[4],
+            ProgramEffect::Network(Network { direction: None }) => Self::SLOTS[5],
+            ProgramEffect::Network(Network { direction: Some(Direction::Both) }) => Self::SLOTS[6],
+            ProgramEffect::Network(Network { direction: Some(Direction::Read) }) => Self::SLOTS[7],
+            ProgramEffect::Network(Network { direction: Some(Direction::Write) }) => Self::SLOTS[8],
+            ProgramEffect::Resource(ResourceTerm { op: Role::Read, .. }) => Self::SLOTS[9],
+            ProgramEffect::Resource(ResourceTerm { op: Role::Write, .. }) => Self::SLOTS[10],
         }
     }
 }

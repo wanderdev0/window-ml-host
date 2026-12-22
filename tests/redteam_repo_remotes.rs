@@ -639,11 +639,7 @@ fn raw_bytes_control_characters_and_over_long_urls_null_the_fact() {
     // git would talk to, so the remote is reported rather than nulled.
     let r = repo_bytes(&base, "raw-nul", b"[remote \"origin\"]\n\turl = https://github.com/o/r\0x\n");
     let f = facts(&mut h, &r);
-    assert_eq!(
-        f["repo"]["remotes"],
-        json!([{ "name": "origin", "host": "github.com", "target": "o/r" }]),
-        "{f}"
-    );
+    assert_eq!(f["repo"]["remotes"], json!([{ "name": "origin", "host": "github.com", "target": "o/r" }]), "{f}");
     // Over the host's URL bound (2048): null with the bound named, never a fragment of the URL.
     let long = format!("https://github.com/o/{}", "r".repeat(2040));
     let r = repo(&base, "long", &one_remote(&long));

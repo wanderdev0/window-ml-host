@@ -192,12 +192,15 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   matches a manifest's pin is the worker's decision. `start` hashes the file again (below).
 - **`repoConfigRunsCode`** comes from the host's own read of the repository-level config (`.git/config`, a worktree's
   common config and `config.worktree`, and the `include`/`includeIf` files they pull in from inside the repository):
-  true for `core.fsmonitor`, `core.pager` other than `cat`, `core.hooksPath`, `core.sshCommand`, `core.askPass`,
-  `core.gitProxy`, `diff.external`, `diff.*.textconv`, `diff.*.command`, any `filter.*`, `credential.helper`, an
-  `alias.*` starting with `!`, `gpg.program`, `remote.*.uploadpack`/`receivepack`, and any include from outside the
-  repository; `reasons` lists each. A `.git` the host cannot stat, a worktree's `commondir` it cannot read or resolve,
-  or a config or include it cannot read, is `true` with the reason. With no repository around `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no
-  repository config to run. The person's global config is not read.
+  true for every key whose value git runs as a program (`PROGRAM_KEYS` in `src/gitconfig.rs`: `core.fsmonitor`,
+  `core.pager` other than `cat`, `pager.<cmd>` other than a boolean, `core.hooksPath`, `core.sshCommand`,
+  `diff.*.textconv`, any `filter.*`, `credential.helper`, any `alias.*`, `gpg.program`, `remote.*.uploadpack`, a
+  remote URL git hands to a helper, and the rest of that table), and for any include from outside the repository;
+  `reasons` lists each by its key, never its value; a subsection that is not plain characters is shown as `*`, since
+  it can be a URL and hold a token (`url.*.insteadof`). A `.git` the host cannot stat, a worktree's `commondir` it
+  cannot read or resolve, or a config or include it cannot read, is `true` with the reason. With no repository around
+  `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no repository config to run. The person's global
+  config is not read.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
   is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's

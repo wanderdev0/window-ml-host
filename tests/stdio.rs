@@ -1335,6 +1335,24 @@ fn a_planted_fsmonitor_does_not_run_and_the_facts_say_the_config_runs_code() {
     h.close();
 }
 
+/// The host reads a repository's config by git's own grammar; a file git would refuse is not read, so the facts say it
+/// runs code and the call asks.
+#[test]
+fn a_config_git_would_refuse_says_the_config_runs_code() {
+    let (_d, r) = root();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+    let cfg = r.join(".git/config");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("[core]\n\tk = \"open\n");
+    std::fs::write(&cfg, text).unwrap();
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(f["repoConfigRunsCode"], true, "{f}");
+    assert!(f["repo"]["reasons"][0].as_str().unwrap().contains("is not a config git reads"), "{f}");
+    h.close();
+}
+
 #[test]
 fn a_plain_repository_runs_no_code_and_a_plain_directory_is_no_repository() {
     let (_d, r) = root();
@@ -2625,8 +2643,25 @@ fn a_sandboxed_call_cannot_touch_the_state_dir() {
     h.ok("configure", json!({ "roots": [r] }));
     let forged = dir.join("1-1.c1.ended");
     let (_, d) = h.run(json!({ "argv": ["sh", "-c", format!("echo '{{}}' > '{}'", forged.display())], "cwd": r }));
-    assert_ne!(d["code"], 0, "{d}");
+    // macOS refuses the write. Linux masks the state dir with an empty tmpfs the call may write into, and nothing
+    // reaches the real directory.
+    if cfg!(target_os = "macos") {
+        assert_ne!(d["code"], 0, "{d}");
+    }
     assert!(!forged.exists(), "a sandboxed call wrote into the ledger directory");
+    // The mask is the call's own: the next call sees neither the first one's write nor what is really in the dir.
+    std::fs::write(dir.join("real-state"), "REAL-STATE\n").unwrap();
+    let script = format!(
+        "cat '{f}' 2>/dev/null; ls -A '{d}' 2>/dev/null; cat '{d}'/* 2>/dev/null; echo done",
+        f = forged.display(),
+        d = dir.display()
+    );
+    let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r }));
+    assert_eq!(
+        text(&h.read_all(&d["stdout"])).trim(),
+        "done",
+        "a later call saw the state dir or the first call's write"
+    );
     h.close();
 }
 

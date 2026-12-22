@@ -70,7 +70,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
                 match p.canonicalize() {
                     Ok(c) => c,
                     Err(_) => {
-                        flag(format!(".git points at {}, which does not resolve", p.display()));
+                        flag(format!(".git points at {}, which does not resolve", shown_path(&p)));
                         return Some(r);
                     }
                 }
@@ -96,7 +96,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             match c.canonicalize() {
                 Ok(c) => c,
                 Err(_) => {
-                    flag(format!("commondir points at {}, which does not resolve", c.display()));
+                    flag(format!("commondir points at {}, which does not resolve", shown_path(&c)));
                     return Some(r);
                 }
             }
@@ -184,6 +184,20 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
             }
         }
     }
+}
+
+/// The most characters of a path from a gitfile or a `commondir` file that a reason shows.
+const MAX_SHOWN_PATH: usize = 256;
+
+/// A path a repository's own file names, as a reason may show it: at most [`MAX_SHOWN_PATH`] characters, a cut one
+/// ending in `…`, and a control character (a newline) as `?`.
+fn shown_path(p: &Path) -> String {
+    let text = p.display().to_string();
+    let mut out: String = text.chars().take(MAX_SHOWN_PATH).map(|c| if c.is_control() { '?' } else { c }).collect();
+    if text.chars().nth(MAX_SHOWN_PATH).is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// Whether a name from a config file is short and of plain characters, so a reason may show it. A URL is not: it has a
@@ -927,6 +941,33 @@ mod tests {
             assert!(r.reasons.iter().any(|w| w.contains(shown)), "{cfg}: {:?}", r.reasons);
             let all = format!("{:?}", r.reasons);
             assert!(!all.contains("VALUE") && !all.contains("h.example"), "{cfg}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_path_a_gitfile_or_commondir_names_is_bounded_in_the_reason() {
+        let reason = |file: &str, text: String| {
+            let (_d, root) = repo_with("");
+            if file == ".git" {
+                std::fs::remove_dir_all(root.join(".git")).unwrap();
+            }
+            std::fs::write(root.join(file), text).unwrap();
+            let r = inspect(&root).unwrap();
+            assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+            r.reasons[0].clone()
+        };
+        for (file, prefix, head) in
+            [(".git", "gitdir: ", ".git points at "), (".git/commondir", "", "commondir points at ")]
+        {
+            let shown = |path: &str| {
+                let why = reason(file, format!("{prefix}{path}\n"));
+                why.strip_prefix(head).unwrap().strip_suffix(", which does not resolve").unwrap().to_string()
+            };
+            let at = format!("/{}", "é".repeat(MAX_SHOWN_PATH - 1));
+            assert_eq!(shown(&at), at, "a path of exactly the bound is whole");
+            assert_eq!(shown(&format!("{at}x")), format!("{at}…"));
+            assert_eq!(shown(&format!("/{}", "a/".repeat(100_000))).chars().count(), MAX_SHOWN_PATH + 1);
+            assert_eq!(shown("/missing\nsecond\tline"), "/missing?second?line");
         }
     }
 

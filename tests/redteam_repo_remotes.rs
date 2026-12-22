@@ -622,7 +622,6 @@ fn raw_bytes_control_characters_and_over_long_urls_null_the_fact() {
             b"[remote \"origin\"]\n\turl = https://github.com/o/r\xff\n".to_vec(),
             &["\u{FFFD}", "github.com"],
         ),
-        ("nul", b"[remote \"origin\"]\n\turl = https://github.com/o/r\0x\n".to_vec(), &["github.com"]),
         ("newline-escape", b"[remote \"origin\"]\n\turl = \"https://github.com/o/r\\nx\"\n".to_vec(), &["github.com"]),
         ("tab-escape", b"[remote \"origin\"]\n\turl = \"https://github.com/o/r\\tx\"\n".to_vec(), &["github.com"]),
     ];
@@ -635,6 +634,16 @@ fn raw_bytes_control_characters_and_over_long_urls_null_the_fact() {
         no_text(&f, &bad);
         let _ = name;
     }
+    // A raw NUL ends a git config value: git itself reads `url = https://github.com/o/r\0x` as
+    // `https://github.com/o/r` (`git remote -v` and `git config --get` both print that). The fact names the repository
+    // git would talk to, so the remote is reported rather than nulled.
+    let r = repo_bytes(&base, "raw-nul", b"[remote \"origin\"]\n\turl = https://github.com/o/r\0x\n");
+    let f = facts(&mut h, &r);
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([{ "name": "origin", "host": "github.com", "target": "o/r" }]),
+        "{f}"
+    );
     // Over the host's URL bound (2048): null with the bound named, never a fragment of the URL.
     let long = format!("https://github.com/o/{}", "r".repeat(2040));
     let r = repo(&base, "long", &one_remote(&long));
@@ -647,7 +656,6 @@ fn raw_bytes_control_characters_and_over_long_urls_null_the_fact() {
 }
 
 #[test]
-#[ignore = "repo.remotes: a literal newline in a quoted URL nulls the fact"]
 fn a_literal_newline_in_a_quoted_url_nulls_the_fact() {
     let (d, base) = tmp();
     // A value spanning lines: git's config syntax does not allow a raw newline inside quotes, so the host cannot

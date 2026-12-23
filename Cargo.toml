@@ -36,8 +36,11 @@ native = []
 hub = ["dep:wmlhub-client", "dep:wmlhub-seal", "dep:wmlhub-keys", "dep:wmlhub-proto", "dep:wmlhub-connector"]
 # TESTS ONLY, never in a release: a second credential provider, `wmltarget`, whose program and server the tests control.
 # It gates the provider and its pinned manifest (src/credential.rs), the proxy's route for `target.test` (src/proxy.rs)
-# and the `wmltarget` program. An optimized build with it does not compile, and tools/check-release-binary.mjs holds the
-# built binary to having none of it. Build it in its own target directory, so the binary is not mistaken for the host:
+# and the `wmltarget` program. An optimized build with it does not compile. That guard reads debug assertions, so a
+# profile that turns them on in an optimized build passes it: there tools/check-release-binary.mjs is the guard, which
+# holds the built binary to having none of the feature. No workflow, script or documented command builds with
+# `--all-features`, which would turn it on. tools/check-test-provider-refused.sh checks all three. Build the feature in
+# its own target directory, so the binary is not mistaken for the host:
 # `cargo test --locked --features test-provider --target-dir target/test-provider --lib --test test_provider`.
 test-provider = []
 

@@ -385,6 +385,27 @@ fn a_manifest_reads_its_resources_and_a_call_names_them_unresolved() {
     assert_eq!(d.effects.to_json(), json!(["read:api:repo:pr.view:?", "write:api:repo:pr.merge:?"]));
 }
 
+/// The error names what is wrong in an effect, whichever form it was written in.
+#[test]
+fn a_term_that_does_not_parse_is_named_in_the_error() {
+    let words = "expected one of `read`, `write`, `write-names`, `runs-code`, `unknown`, `network`";
+    for (term, want) in [
+        (json!("write-everything"), format!("unknown variant `write-everything`, {words}")),
+        (json!({ "disk": {} }), format!("unknown variant `disk`, {words}")),
+        (json!({ "network": { "to": "x" } }), "unknown field `to`, expected `direction`".to_string()),
+        (json!({ "resource": "repo", "family": "a" }), "missing field `op`".to_string()),
+        (
+            json!({ "resource": "repo", "family": "a", "op": "read", "target": "o/r" }),
+            "unknown field `target`, expected one of `resource`, `family`, `op`".to_string(),
+        ),
+    ] {
+        let mut m = with_resources();
+        m["command"]["effects"] = json!([term]);
+        let e = serde_json::from_value::<Manifest>(m).expect_err(&want).to_string();
+        assert!(e.contains(&want), "{term}: {e}");
+    }
+}
+
 #[test]
 fn a_resource_with_an_unknown_missing_or_doubled_member_fails_to_parse() {
     type Edit = fn(&mut serde_json::Value);

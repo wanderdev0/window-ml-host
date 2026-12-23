@@ -1,9 +1,9 @@
 //! redteam_repo_config_reasons.rs — what a repository's own config may make a reason say, and what it must never say.
 //!
-//! The property: `RepoConfig::reasons` carries only the key components the host can show safely — section, subsection
-//! and key each plain (ASCII letters, digits, `. _ - /`, nonempty, at most 64 bytes) or `*` — and never a config value,
-//! an included file's path, or a URL's user, host or credentials. A path a gitfile or `commondir` names is shown
-//! bounded (256 characters, a cut one ending in `…`, controls as `?`). A repository whose config cannot be read asks.
+//! The property: `RepoConfig::reasons` names a key by its section, subsection and name, each plain (ASCII letters,
+//! digits, `. _ - /`, nonempty, at most 64 bytes) or `*`, and never a config value or an included file's path. A path a
+//! gitfile or `commondir` names is shown bounded (256 characters, a cut one ending in `…`, controls as `?`). A
+//! repository whose config cannot be read asks.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -71,7 +71,7 @@ fn assert_key_shown(reason: &str) -> bool {
     for token in shown.split('.') {
         assert!(token == "*" || is_plain(token), "reason {reason:?} shows component {token:?}, not plain or *");
     }
-    for run in shown.split(|c| c == '.' || c == '*') {
+    for run in shown.split(['.', '*']) {
         assert!(run.len() <= 64, "reason {reason:?} shows a component longer than 64: {run:?}");
     }
     true
@@ -104,7 +104,7 @@ fn assert_reasons_safe_for(cfg: &str, r: &RepoConfig) {
         for token in shown.split('.') {
             assert!(token == "*" || is_plain(token), "{cfg:?}: reason {w:?} shows component {token:?}, not plain or *");
         }
-        for run in shown.split(|c| c == '.' || c == '*') {
+        for run in shown.split(['.', '*']) {
             assert!(run.len() <= 64, "{cfg:?}: reason {w:?} shows a component longer than 64: {run:?}");
         }
     }
@@ -291,7 +291,7 @@ fn quoted_and_escaped_text_never_reaches_a_reason() {
     ];
     for cfg in configs {
         let (_d, r) = reason_for(&cfg);
-        assert_no_marker(&r, &m);
+        assert_no_marker(&r, m);
         assert_no_marker(&r, "h.example");
         for w in &r.reasons {
             assert!(!w.contains("more") && !w.contains("x/"), "reason {w:?} for {cfg:?}");
@@ -336,7 +336,7 @@ fn an_included_file_is_never_named_in_a_reason() {
         "{:?}",
         r.reasons
     );
-    assert_no_marker(&r, &m);
+    assert_no_marker(&r, m);
     drop(outer);
 
     // Broken syntax in an included file.
@@ -350,7 +350,7 @@ fn an_included_file_is_never_named_in_a_reason() {
         "{:?}",
         r.reasons
     );
-    assert_no_marker(&r, &m);
+    assert_no_marker(&r, m);
     assert!(!r.reasons.iter().any(|w| w.contains("inc.cfg")), "{:?}", r.reasons);
     drop(d);
 
@@ -363,7 +363,7 @@ fn an_included_file_is_never_named_in_a_reason() {
     let r = inspect(&root).unwrap();
     assert!(r.runs_code, "{:?}", r.reasons);
     assert!(r.reasons.iter().any(|w| w.contains("a config the repository includes is not UTF-8")), "{:?}", r.reasons);
-    assert_no_marker(&r, &m);
+    assert_no_marker(&r, m);
     drop(d);
 
     // Oversized included file.
@@ -379,7 +379,7 @@ fn an_included_file_is_never_named_in_a_reason() {
         "{:?}",
         r.reasons
     );
-    assert_no_marker(&r, &m);
+    assert_no_marker(&r, m);
     drop(d);
 
     // Nested includes: a dangerous key reached through a chain names neither file.
@@ -586,7 +586,7 @@ fn a_git_symlink_asks_without_showing_its_target_and_unreadable_files_ask() {
     let r = inspect(&root).unwrap();
     assert!(r.runs_code, "{:?}", r.reasons);
     assert!(r.reasons.iter().any(|w| w.contains(".git is a symlink")), "{:?}", r.reasons);
-    assert_no_marker(&r, &target_marker);
+    assert_no_marker(&r, target_marker);
     assert!(!r.reasons.iter().any(|w| w.contains(&target.display().to_string())), "{:?}", r.reasons);
     drop((d, elsewhere));
 
@@ -727,5 +727,5 @@ fn lookalikes_and_unreadable_configs_do_not_false_assure() {
 
     // The marker never appears in a clean reason set either (empty by definition).
     let (_d, r) = clean(b"[user]\nname = x\n");
-    assert_no_marker(&r, &MARKER);
+    assert_no_marker(&r, MARKER);
 }

@@ -6,10 +6,11 @@
 //! writes to (`credential.scopeEnforced` is false): the rows under "not stopped" record that, so a change to it shows.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -19,11 +20,14 @@ const MANIFEST: &[u8] = include_bytes!("fixtures/manifests/wmltarget.json");
 
 // --- the harness: a server, a program with a behaviour, a host between them ---
 
-/// The far end of `target.test`: records the head (or the first bytes) of every connection it gets.
+/// The far end of `target.test`: records every connection it accepts, with the head (or the first bytes) it sent.
 struct Server {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
 }
+
+/// What [`Server::seen`] sends to know that every earlier connection has been handled.
+const MARK: &str = "MARK\r\n\r\n";
 
 impl Server {
     /// A server that answers 200, or 301 to `moved.1` for the path `moved.0`.
@@ -34,7 +38,14 @@ impl Server {
         let log = seen.clone();
         std::thread::spawn(move || {
             for s in l.incoming() {
-                let Ok(mut s) = s else { continue };
+                let mut s = s.expect("the server accepts");
+                // Recorded before a byte is read: a connection that says nothing is a connection.
+                let at = {
+                    let mut log = log.lock().unwrap();
+                    log.push(String::new());
+                    log.len() - 1
+                };
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 // To the blank line, however the bytes were split; a TLS record (0x16) has none, so its start is enough.
                 let (mut b, mut chunk) = (Vec::new(), [0u8; 4096]);
                 while !b.ends_with(b"\r\n\r\n") && !(b.len() >= 2 && b[0] == 0x16) {
@@ -48,15 +59,20 @@ impl Server {
                     Some((_, to)) => format!("HTTP/1.1 301 Moved Permanently\r\nLocation: {to}\r\n\r\n"),
                     None => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
-                log.lock().unwrap().push(head);
+                log.lock().unwrap()[at] = head;
                 let _ = s.write_all(answer.as_bytes());
             }
         });
         Server { port, seen }
     }
 
+    /// What every connection made before this call sent. Connections are taken in order, one at a time, so once this
+    /// one's own is answered none before it is still to be recorded.
     fn seen(&self) -> Vec<String> {
-        self.seen.lock().unwrap().clone()
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.write_all(MARK.as_bytes()).unwrap();
+        s.read_exact(&mut [0u8; 1]).expect("the server answers the mark");
+        self.seen.lock().unwrap().iter().filter(|h| *h != MARK).cloned().collect()
     }
 
     /// The request lines it saw, without the HTTP version.
@@ -270,9 +286,11 @@ fn a_connection_around_the_proxy_is_refused_by_the_sandbox() {
     let (_, _, out) = rig.run(WRITE, true);
     assert!(!out.contains("direct=ok") && out.contains("direct="), "{out}");
     assert!(out.contains("status=HTTP/1.1 200"), "the proxy was still open to it: {out}");
+    assert_eq!(server.requests(), ["POST /p/one/x"], "one connection, the proxy's");
     rig.configure(false);
     let (_, _, out) = rig.run(WRITE, false);
     assert!(out.contains("direct=ok"), "control: unsandboxed, the address answers: {out}");
+    assert_eq!(server.requests(), ["POST /p/one/x", ""], "control: a connection that sends nothing is recorded");
 }
 
 #[test]

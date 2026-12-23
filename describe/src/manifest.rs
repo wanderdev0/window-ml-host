@@ -84,6 +84,7 @@ pub enum Direction {
 
 /// An effect term in the program-manifest vocabulary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum ProgramEffect {
     /// Reads the command's path targets.
     #[serde(rename = "read")]
@@ -107,8 +108,32 @@ pub enum ProgramEffect {
     Network(Network),
     /// Reads or changes a thing beyond the filesystem that the manifest declares under `resources` (a repository on an
     /// API's server). Which one a call names is the extension's describer's to resolve; here it stays unresolved.
-    #[serde(untagged)]
+    #[serde(skip_deserializing)]
     Resource(ResourceTerm),
+}
+
+impl Serialize for ProgramEffect {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            // The term is the object itself, not an object under the variant's name.
+            ProgramEffect::Resource(r) => r.serialize(s),
+            other => ProgramEffect::serialize(other, s),
+        }
+    }
+}
+
+/// An object with a `resource` member is a [`ResourceTerm`], anything else one of the other terms: chosen before
+/// parsing, so an error names the member or the term that is wrong.
+impl<'de> Deserialize<'de> for ProgramEffect {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let term = if v.get("resource").is_some() {
+            ResourceTerm::deserialize(v).map(ProgramEffect::Resource)
+        } else {
+            ProgramEffect::deserialize(v)
+        };
+        term.map_err(serde::de::Error::custom)
+    }
 }
 
 impl ProgramEffect {

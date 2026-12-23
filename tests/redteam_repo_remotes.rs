@@ -16,9 +16,12 @@
 //!   H5. wire: `repo.remotes` is a member of `repo`, each element exactly `{name, host, target}`, no URL anywhere.
 //!   S. `scopeEnforced` is the provider table's constant (`Provider.scope_enforced`, github `false`), reported in the
 //!      facts as `credential.scopeEnforced`; no manifest field, spawn argument or `hello` value sets or carries it.
+//!   P1. (default build only, `cfg(not(feature = "test-provider"))`) holds no `wmltarget` provider, pins no
+//!       `wmltarget.json`, and refuses a spawn naming it with `CredentialRefused` ("no credential provider"), while an
+//!       uncredentialed run of the same binary on the same path succeeds. The feature build's side is T2.
 //!
-//! Not yet rowed here, because the builder's commits have not landed: the M rows (describe-crate `resources`) and the
-//! T/P rows (`test-provider`, `wmltarget`). They are kept in the row list until those names exist.
+//! T rows and the feature build's P2 are `tests/redteam_test_provider.rs`, behind `#![cfg(feature = "test-provider")]`.
+//! Not yet rowed here, because the builder's commits have not landed: the M rows (describe-crate `resources`).
 //!
 //! Harness: the built `wmlhost` over native messaging framing, as tests/stdio.rs drives it (copied, not shared:
 //! integration test binaries do not see each other's modules).
@@ -1071,5 +1074,53 @@ fn scope_enforced_is_constant_in_the_provider_table_and_no_other_provider_exists
     assert!(hello["credentials"].as_array().unwrap().iter().all(|c| c == "github"), "{hello}");
     h.close();
     drop(ghd);
+    drop(d);
+}
+
+#[cfg(not(feature = "test-provider"))]
+#[test]
+fn p1_default_build_holds_no_wmltarget_provider_or_pinned_manifest() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    use window_ml_host::credential;
+    let fixture =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/manifests/wmltarget.json")).unwrap();
+    let want = hex::encode(sha2::Sha256::digest(&fixture));
+    assert!(credential::provider("wmltarget").is_none(), "a default build holds no wmltarget provider");
+    let pinned = credential::pinned_hashes();
+    assert!(pinned.iter().all(|(n, _)| *n != "wmltarget.json"), "a default build pins no wmltarget.json: {pinned:?}");
+    assert!(pinned.iter().all(|(_, h)| *h != want), "a default build pins no wmltarget bytes: {pinned:?}");
+
+    let (d, base) = tmp();
+    let r = repo(&base, "proj", &one_remote("https://github.com/o/r"));
+    let wtd = tempfile::tempdir().unwrap();
+    let wtdir = wtd.path().canonicalize().unwrap();
+    let exe = wtdir.join("wmltarget");
+    std::fs::write(&exe, "#!/bin/sh\necho ran-wmltarget\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [base], "sandbox": false, "path": [wtdir, "/usr/bin", "/bin"] }));
+    let e = h
+        .call(
+            "spawn",
+            json!({ "argv": ["wmltarget", "print-token"], "cwd": r,
+                    "credential": { "provider": "wmltarget", "manifest": want } }),
+        )
+        .unwrap_err();
+    assert_eq!(e.0, "CredentialRefused", "a default build refuses wmltarget: {e:?}");
+    assert!(e.1.contains("no credential provider"), "{e:?}");
+    // Positive control: the same binary on the same configured path runs when no credential is named.
+    let f = h.ok("spawn", json!({ "argv": ["wmltarget", "print-token"], "cwd": r }));
+    let id = f["id"].as_str().unwrap().to_string();
+    h.ok("start", json!({ "id": id }));
+    let done = h.done(&id);
+    assert_eq!(done["code"], json!(0), "{done}");
+    assert_eq!(String::from_utf8_lossy(&h.read_all(&done["stdout"])), "ran-wmltarget\n");
+    let hello = h.ok("hello", json!({}));
+    let creds = hello["credentials"].as_array().expect("hello lists its credential providers");
+    assert!(creds.iter().any(|c| c == "github"), "{hello}");
+    assert!(creds.iter().all(|c| c != "wmltarget"), "{hello}");
+    h.close();
+    drop(wtd);
     drop(d);
 }

@@ -920,11 +920,10 @@ mod tests {
             let (_d, root) = repo_with(cfg);
             let r = inspect(&root).unwrap();
             assert!(r.runs_code, "{cfg}");
-            assert_eq!(r.reasons.len(), 1, "{cfg}: {:?}", r.reasons);
-            assert!(r.reasons[0].ends_with(&format!("is not a config git reads (line {line})")), "{:?}", r.reasons);
-            for leak in ["open", "less", "qb"] {
-                assert!(!r.reasons[0].contains(leak), "{cfg}: {:?}", r.reasons);
-            }
+            // The whole reason, so no value is in it. Searching it for a short value would also search the random name of
+            // the temporary directory.
+            let file = root.join(".git/config");
+            assert_eq!(r.reasons, [format!("{} is not a config git reads (line {line})", file.display())], "{cfg}");
         }
     }
 

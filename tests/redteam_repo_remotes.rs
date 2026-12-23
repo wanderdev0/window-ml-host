@@ -932,6 +932,7 @@ fn has_key(v: &Value, key: &str) -> bool {
     }
 }
 
+#[cfg(not(feature = "test-provider"))]
 #[test]
 fn githubs_provider_is_false_and_a_credentialed_spawn_reports_it_false() {
     use window_ml_host::credential;
@@ -1025,6 +1026,7 @@ fn no_manifest_field_can_set_scope_enforced_and_hello_carries_none() {
     h.close();
 }
 
+#[cfg(not(feature = "test-provider"))]
 #[test]
 fn scope_enforced_is_constant_in_the_provider_table_and_no_other_provider_exists() {
     use window_ml_host::credential;

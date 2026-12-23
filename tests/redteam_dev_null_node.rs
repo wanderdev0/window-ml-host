@@ -1636,8 +1636,10 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         let want_free: &[u8] = if writes { b"NEW\n" } else { b"FREE-BYTES\n" };
         assert_eq!(std::fs::read(&free).unwrap(), want_free, "{:?}: free sibling: {err}", kind.name());
     }
+    // The floor branch counts are kept in the test and reported privately; they are not printed.
+    let _ = (floor_shape_refused, floor_shape_writable, floor_shape_created, floor_entry_refused, floor_entry_allowed);
     emit(&format!(
-        "row 4: live={live} skipped={} null_aliases_ok={null_writes_ok} null_write_fail={null_write_fail} shape_refused={shape_refused} shape_writable={shape_writable} held_point_refused={held_point_refused} held_point_inner_refused={held_point_inner_refused} held_point_writable={held_point_writable} named_open_refused={named_open_refused} named_fd_refused={named_fd_refused} named_fd_writable={named_fd_writable} named_stdio_refused={named_stdio_refused} named_stdio_writable={named_stdio_writable} floor_shape_refused={floor_shape_refused} floor_shape_writable={floor_shape_writable} floor_shape_created={floor_shape_created} floor_entry_refused={floor_entry_refused} floor_entry_allowed={floor_entry_allowed} link_devnull_failed={link_devnull_failed} link_devnull_device={link_devnull_device} link_devnull_other={link_devnull_other} link_held_failed={link_held_failed} link_held_file={link_held_file}",
+        "row 4: live={live} skipped={} null_aliases_ok={null_writes_ok} null_write_fail={null_write_fail} shape_refused={shape_refused} shape_writable={shape_writable} held_point_refused={held_point_refused} held_point_inner_refused={held_point_inner_refused} held_point_writable={held_point_writable} named_open_refused={named_open_refused} named_fd_refused={named_fd_refused} named_fd_writable={named_fd_writable} named_stdio_refused={named_stdio_refused} named_stdio_writable={named_stdio_writable} link_devnull_failed={link_devnull_failed} link_devnull_device={link_devnull_device} link_devnull_other={link_devnull_other} link_held_failed={link_held_failed} link_held_file={link_held_file}",
         skipped.len()
     ));
     for s in &skipped {

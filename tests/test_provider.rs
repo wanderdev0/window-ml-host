@@ -35,9 +35,15 @@ impl Server {
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { continue };
-                let mut b = [0u8; 4096];
-                let n = s.read(&mut b).unwrap_or(0);
-                let head = String::from_utf8_lossy(&b[..n]).into_owned();
+                // To the blank line, however the bytes were split; a TLS record (0x16) has none, so its start is enough.
+                let (mut b, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !b.ends_with(b"\r\n\r\n") && !(b.len() >= 2 && b[0] == 0x16) {
+                    match s.read(&mut chunk) {
+                        Ok(n) if n > 0 => b.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&b).into_owned();
                 let answer = match moved.filter(|(from, _)| head.split(' ').nth(1) == Some(from)) {
                     Some((_, to)) => format!("HTTP/1.1 301 Moved Permanently\r\nLocation: {to}\r\n\r\n"),
                     None => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
@@ -141,10 +147,16 @@ impl Rig {
         self.ok("start", json!({ "id": facts["id"] }));
         let done = self.recv();
         assert_eq!((&done["event"], &done["id"]), (&json!("done"), &facts["id"]), "{done}");
-        let Some(ptr) = done["stdout"]["ptr"].as_str() else { return (facts, done, String::new()) };
+        let out = self.held(&done["stdout"]);
+        (facts, done, out)
+    }
+
+    /// The text of a call's held stream, empty when it wrote none.
+    fn held(&mut self, stream: &Value) -> String {
+        let Some(ptr) = stream["ptr"].as_str() else { return String::new() };
         let r = self.ok("read", json!({ "ptr": ptr, "offset": 0 }));
         let b = base64::engine::general_purpose::STANDARD.decode(r["data"]["$bytes"].as_str().unwrap()).unwrap();
-        (facts, done, String::from_utf8_lossy(&b).into_owned())
+        String::from_utf8_lossy(&b).into_owned()
     }
 }
 
@@ -317,12 +329,15 @@ fn a_git_the_program_runs_reaches_the_providers_host_for_any_repository() {
     let server = Server::start(None);
     let git = ["git", "ls-remote", "https://target.test/q/one"];
     let Some(mut rig) = Rig::start(json!({ "exec": git }), Some(server.port)) else { return };
-    let (_, _, out) = rig.run(WRITE, true);
+    let (_, done, out) = rig.run(WRITE, true);
     assert!(out.contains("exec=ok"), "{out}");
     // git's own connection is TLS (a handshake record is 0x16 0x03), so nothing between here and there reads which
     // repository it names.
-    let seen = server.seen();
-    assert!(seen.iter().any(|h| h.starts_with("\u{16}\u{3}")), "git's connection reached the server: {seen:?}");
+    let (seen, err) = (server.seen(), rig.held(&done["stderr"]));
+    assert!(
+        seen.iter().any(|h| h.starts_with("\u{16}\u{3}")),
+        "git's connection reached the server: {seen:?}; git said: {err}"
+    );
 }
 
 #[test]

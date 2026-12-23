@@ -63,10 +63,22 @@ jobs:
           WMLHOST_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: The installer, against a fake release
         run: cargo build --release --locked && sh tools/test-install.sh
+      - name: The release build holds nothing of the test provider
+        run: node tools/check-release-binary.mjs target/release/wmlhost
       - name: Node client
         run: |
           node --test clients/node/*.test.mjs
           node clients/node/smoke.mjs target/debug/wmlhost
+      # The rows on a credentialed program that does something else than it says (Cargo.toml, `test-provider`), in a
+      # target directory of their own. The checker above must refuse this build, and an optimized one must not compile.
+      - name: Clippy and tests, test-provider feature
+        run: |
+          cargo clippy --all-targets --locked --features test-provider --target-dir target/test-provider -- -D warnings
+          cargo test --locked --features test-provider --target-dir target/test-provider --lib --test test_provider
+        env:
+          WMLHOST_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+      - name: A build with test-provider is refused as a release
+        run: tools/check-test-provider-refused.sh target/test-provider
       - name: Docs
         run: cargo doc --no-deps --locked
 

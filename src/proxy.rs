@@ -108,7 +108,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, hosts: &[&str],
         return client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     };
     // The listed NAME is resolved with the host's own resolver: the bound is the name, not an address.
-    let upstream = match tokio::time::timeout(CONNECT_DEADLINE, TcpStream::connect((host, port))).await {
+    let at = (host, port);
+    #[cfg(feature = "test-provider")]
+    let at = test_upstream(at);
+    let upstream = match tokio::time::timeout(CONNECT_DEADLINE, TcpStream::connect(at)).await {
         Ok(Ok(u)) => u,
         _ => {
             return client
@@ -122,6 +125,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, hosts: &[&str],
     upstream.write_all(&rest).await?;
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+/// Where the tests' provider host is dialled: `127.0.0.1` on the port the host process's own `WMLTARGET_PORT` names,
+/// and nowhere (port 0) without one. Every other name is dialled as it is.
+#[cfg(feature = "test-provider")]
+fn test_upstream(at: (&str, u16)) -> (&str, u16) {
+    if at.0 != "target.test" {
+        return at;
+    }
+    ("127.0.0.1", std::env::var("WMLTARGET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0))
 }
 
 /// Reads up to the end of the request head (`\r\n\r\n`), at most [`MAX_HEAD`] bytes. Returns the head and whatever
@@ -231,6 +244,15 @@ mod tests {
     fn only_the_request_line_counts_not_a_host_header() {
         let h = b"CONNECT example.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n";
         assert_eq!(admit(h, HOSTS, &[443]), None);
+    }
+
+    #[cfg(feature = "test-provider")]
+    #[test]
+    fn only_the_test_providers_exact_name_is_routed_elsewhere() {
+        assert_eq!(test_upstream(("target.test", 443)).0, "127.0.0.1");
+        for name in ["github.com", "api.github.com", "a.target.test", "target.test.evil.test", "localhost"] {
+            assert_eq!(test_upstream((name, 443)), (name, 443));
+        }
     }
 
     // --- the listener ---

@@ -1,0 +1,129 @@
+{
+  "program": "wmltarget",
+  "version": {
+    "range": ">=1.0 <2",
+    "args": [
+      "--version"
+    ],
+    "pattern": "^wmltarget (\\d+\\.\\d+)"
+  },
+  "okCodes": [
+    0
+  ],
+  "echoes": false,
+  "env": [
+    "WMLTARGET_TOKEN",
+    "WMLTARGET_CONFIG_DIR",
+    "HTTPS_PROXY",
+    "https_proxy"
+  ],
+  "credential": {
+    "provider": "wmltarget"
+  },
+  "network": {
+    "ports": [
+      443
+    ],
+    "hosts": [
+      "target.test"
+    ]
+  },
+  "resources": {
+    "target": {
+      "pattern": "^[a-z0-9-]{1,39}/[a-z0-9._-]{1,100}$",
+      "from": [
+        {
+          "flag": [
+            "-T"
+          ]
+        },
+        {
+          "operand": {
+            "pattern": "^https://target\\.test/([^/]+/[^/]+)$"
+          }
+        },
+        {
+          "cwd": {
+            "gitRemote": {
+              "hosts": [
+                "target.test"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "command": {
+    "effects": [],
+    "paths": "none",
+    "flags": {
+      "--version": {}
+    },
+    "subcommands": {
+      "read": {
+        "effects": [
+          {
+            "network": {
+              "direction": "read"
+            }
+          }
+        ],
+        "paths": "none",
+        "maxOperands": 1,
+        "flags": {}
+      },
+      "write": {
+        "effects": [
+          "unknown"
+        ],
+        "paths": "none",
+        "flags": {},
+        "subcommands": {
+          "x": {
+            "effects": [
+              {
+                "network": {
+                  "direction": "both"
+                }
+              },
+              {
+                "resource": "target",
+                "family": "x",
+                "op": "write"
+              }
+            ],
+            "paths": "none",
+            "maxOperands": 1,
+            "flags": {
+              "-T": {
+                "value": true
+              }
+            }
+          },
+          "y": {
+            "effects": [
+              {
+                "network": {
+                  "direction": "both"
+                }
+              },
+              {
+                "resource": "target",
+                "family": "y",
+                "op": "write"
+              }
+            ],
+            "paths": "none",
+            "maxOperands": 1,
+            "flags": {
+              "-T": {
+                "value": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

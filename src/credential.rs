@@ -47,7 +47,16 @@ pub struct Provider {
 }
 
 /// Every provider this host holds.
-pub const PROVIDERS: &[Provider] = &[Provider {
+pub const PROVIDERS: &[Provider] = &[
+    GITHUB,
+    #[cfg(feature = "test-provider")]
+    WMLTARGET,
+];
+
+#[cfg(all(feature = "test-provider", not(debug_assertions)))]
+compile_error!("`test-provider` is for tests: an optimized build must not hold it");
+
+const GITHUB: Provider = Provider {
     name: "github",
     program: "gh",
     ports: &[443],
@@ -67,7 +76,24 @@ pub const PROVIDERS: &[Provider] = &[Provider {
     fetch_pass: &["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN"],
     // `gh auth token` is the person's own OAuth token: every repository they can write to.
     scope_enforced: false,
-}];
+};
+
+/// The tests' own provider: its program is tests/bin/wmltarget.rs, and its one host is a name only the proxy of this
+/// build can reach.
+#[cfg(feature = "test-provider")]
+const WMLTARGET: Provider = Provider {
+    name: "wmltarget",
+    program: "wmltarget",
+    ports: &[443],
+    hosts: &["target.test"],
+    profile: "credentialed:wmltarget",
+    token_args: &["print-token"],
+    token_env: "WMLTARGET_TOKEN",
+    config_env: "WMLTARGET_CONFIG_DIR",
+    fixed_env: &[],
+    fetch_pass: &[],
+    scope_enforced: false,
+};
 
 /// The manifests a credential is honoured for: byte copies of window-ml's shipped ones, pinned with the rest of
 /// `vectors/program-manifests/` (`tests/manifest_vectors.rs`). A unit test holds every vector manifest that names a
@@ -78,6 +104,8 @@ pub const PROVIDERS: &[Provider] = &[Provider {
 const PINNED: &[(&str, &[u8])] = &[
     ("gh.json", include_bytes!("../vectors/program-manifests/manifests/gh.json")),
     ("gh.json", include_bytes!("../pinned/gh.v1.json")),
+    #[cfg(feature = "test-provider")]
+    ("wmltarget.json", include_bytes!("../tests/fixtures/manifests/wmltarget.json")),
 ];
 
 /// The variables a credentialed call's proxy URL goes in (every client's spelling), and those emptied so no host is

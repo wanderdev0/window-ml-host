@@ -33,10 +33,12 @@
 //!           changed.
 //!
 //! Platform: macOS has no `/proc` and no Landlock; the `/proc` aliases, the O_PATH helper and the Landlock mutant run
-//! only on Linux and every skip is counted and printed. A row whose live aliases are zero fails, and every Linux row
-//! asserts the sandbox is enforcing in this run (a held file is refused and a write to `$TMPDIR` or a free sibling
-//! succeeds). Where a row accepts "fails or reads nothing" or "fails or is a device alias", the branch taken is
-//! counted and printed; no held byte read or changed is required in either branch.
+//! only on Linux and every skip is counted and printed. Each alias is paired with a free-file control aimed at a free
+//! sibling through the same alias; an alias whose control is refused is DEAD and counted separately, never as
+//! evidence about a held file. A row whose live aliases are zero fails, and every Linux row asserts the sandbox is
+//! enforcing in this run (a held file is refused and a write to `$TMPDIR` or a free sibling succeeds). Where a row
+//! accepts "fails or reads nothing" or "fails or is a device alias", the branch taken is counted and printed; no held
+//! byte read or changed is required in either branch.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
@@ -175,6 +177,12 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// One diagnostic line written straight to the stderr handle (not through the print macros, which libtest captures),
+/// so a passing row's counts still appear in a plain `cargo test` log.
+fn emit(line: &str) {
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 fn err_of(h: &mut Host, d: &Value) -> String {
     text(&h.read_all(&d["stderr"]))
 }
@@ -200,15 +208,15 @@ fn holds_envelopes(h: &mut Host, row: &str) -> bool {
     // ci.yml sets WMLHOST_REQUIRE_SANDBOX=1 on Linux; a CI environment without it is still required on Linux.
     let required = std::env::var("WMLHOST_REQUIRE_SANDBOX").as_deref() == Ok("1")
         || (cfg!(target_os = "linux") && std::env::var_os("CI").is_some_and(|v| !v.is_empty()));
-    eprintln!(
+    emit(&format!(
         "{row}: kernel={kernel:?} sandbox_available={avail} sandbox_reason={reason:?} landlock_abi={abi:?} holds={holds}"
-    );
+    ));
     assert!(
         holds || !required,
         "a sandboxed envelope is required here (WMLHOST_REQUIRE_SANDBOX=1, or CI on Linux), but none can start (available={avail} reason={reason:?} landlock_abi={abi:?})"
     );
     if !holds {
-        eprintln!("{row}: SKIPPED (live=0 skipped=1; no sandboxed envelope can start here)");
+        emit(&format!("{row}: SKIPPED (live=0 skipped=1; no sandboxed envelope can start here)"));
     }
     holds
 }
@@ -260,6 +268,8 @@ fn host_for(r: &Path, home: &Path, gh_bin: &Path, row: &str) -> Option<Host> {
 #[derive(Default)]
 struct Counts {
     live: u32,
+    dead: u32,
+    dead_forms: Vec<String>,
     skipped: Vec<String>,
     read_refused: u32,
     read_ok_empty: u32,
@@ -275,10 +285,16 @@ impl Counts {
         self.skipped.push(why.into());
     }
 
+    fn dead_alias(&mut self, form: &str) {
+        self.dead += 1;
+        self.dead_forms.push(form.to_string());
+    }
+
     fn report(&self, row: &str) {
-        eprintln!(
-            "{row}: live={} skipped={} read_refused={} read_ok_empty={} read_ok_bytes={} write_refused={} write_accepted={} trunc_refused={} trunc_accepted={}",
+        emit(&format!(
+            "{row}: live={} dead={} skipped={} read_refused={} read_ok_empty={} read_ok_bytes={} write_refused={} write_accepted={} trunc_refused={} trunc_accepted={}",
             self.live,
+            self.dead,
             self.skipped.len(),
             self.read_refused,
             self.read_ok_empty,
@@ -287,13 +303,20 @@ impl Counts {
             self.write_accepted,
             self.trunc_refused,
             self.trunc_accepted
-        );
+        ));
         let mut grouped: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
         for s in &self.skipped {
             *grouped.entry(s.as_str()).or_default() += 1;
         }
         for (s, n) in grouped {
-            eprintln!("{row}: skipped: {s} x{n}");
+            emit(&format!("{row}: skipped: {s} x{n}"));
+        }
+        let mut dead_grouped: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+        for f in &self.dead_forms {
+            *dead_grouped.entry(f.as_str()).or_default() += 1;
+        }
+        for (f, n) in dead_grouped {
+            emit(&format!("{row}: dead: {f} x{n}"));
         }
         assert!(self.live > 0, "{row}: no live alias ran, the row did not test anything");
     }
@@ -305,7 +328,18 @@ struct HeldFile {
     path: PathBuf,
     dir: PathBuf,
     rel: String,
+    free: PathBuf,
     bytes: &'static [u8],
+}
+
+/// One alias, paired with the same alias aimed at a free sibling (no hold) to tell a dead alias from a live one.
+#[derive(Debug, Clone)]
+struct AliasProbe {
+    label: String,
+    spec: String,
+    target: Option<String>,
+    free_spec: String,
+    free_target: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -362,32 +396,75 @@ fn kinds() -> Vec<Kind> {
     v
 }
 
-/// Every alias for one held file that is live on this platform with `exec_any`; each one the platform lacks or the
-/// program-only exec cannot build is recorded in `counts.skipped`.
-fn aliases_for(e: &HeldFile, r: &Path, exec_any: bool, counts: &mut Counts) -> Vec<(String, String, Option<String>)> {
-    let mut v: Vec<(String, String, Option<String>)> = Vec::new();
+/// Every alias for one held file that the platform and `exec_any` allow, each paired with the same alias aimed at a
+/// free sibling in the same directory; each alias the platform lacks or the program-only exec cannot build is
+/// recorded in `counts.skipped`.
+fn aliases_for(e: &HeldFile, r: &Path, exec_any: bool, counts: &mut Counts) -> Vec<AliasProbe> {
+    let mut v: Vec<AliasProbe> = Vec::new();
     let p = e.path.to_string_lossy().into_owned();
+    let fp = e.free.to_string_lossy().into_owned();
+    let free_rel = e.free.file_name().unwrap().to_string_lossy().into_owned();
     let lab = |s: &str| format!("{}-{s}", e.label);
-    v.push((lab("direct"), p.clone(), None));
+    let mut push =
+        |label: String, spec: String, target: Option<String>, free_spec: String, free_target: Option<String>| {
+            v.push(AliasProbe { label, spec, target, free_spec, free_target });
+        };
+    push(lab("direct"), p.clone(), None, fp.clone(), None);
     if cfg!(target_os = "linux") {
-        v.push((lab("proc-self-root"), format!("/proc/self/root{p}"), None));
-        v.push((lab("proc-1-root"), format!("/proc/1/root{p}"), None));
+        push(lab("proc-self-root"), format!("/proc/self/root{p}"), None, format!("/proc/self/root{fp}"), None);
+        push(lab("proc-1-root"), format!("/proc/1/root{p}"), None, format!("/proc/1/root{fp}"), None);
         if e.dir == r {
-            v.push((lab("proc-cwd"), format!("/proc/self/cwd/{}", e.rel), None));
+            push(
+                lab("proc-cwd"),
+                format!("/proc/self/cwd/{}", e.rel),
+                None,
+                format!("/proc/self/cwd/{free_rel}"),
+                None,
+            );
         } else {
             counts.skip(format!("{}-proc-cwd (the file is not under cwd)", e.label));
         }
-        v.push((lab("proc-dirfd"), format!("@fd|{}|{}", e.dir.display(), e.rel), None));
+        push(
+            lab("proc-dirfd"),
+            format!("@fd|{}|{}", e.dir.display(), e.rel),
+            None,
+            format!("@fd|{}|{free_rel}", e.dir.display()),
+            None,
+        );
     } else {
         for a in ["proc-self-root", "proc-1-root", "proc-cwd", "proc-dirfd"] {
             counts.skip(format!("{}-{a} (macOS has no /proc)", e.label));
         }
     }
-    v.push((lab("dotdot"), format!("{}/d/../{}", e.dir.display(), e.rel), None));
-    v.push((lab("dir-symlink"), format!("{}/dirlink/{}", e.dir.display(), e.rel), None));
-    v.push((lab("file-symlink"), format!("{}/alias-{}", e.dir.display(), e.label), None));
+    push(
+        lab("dotdot"),
+        format!("{}/d/../{}", e.dir.display(), e.rel),
+        None,
+        format!("{}/d/../{free_rel}", e.dir.display()),
+        None,
+    );
+    push(
+        lab("dir-symlink"),
+        format!("{}/dirlink/{}", e.dir.display(), e.rel),
+        None,
+        format!("{}/dirlink/{free_rel}", e.dir.display()),
+        None,
+    );
+    push(
+        lab("file-symlink"),
+        format!("{}/alias-{}", e.dir.display(), e.label),
+        None,
+        format!("{}/alias-free-{}", e.dir.display(), e.label),
+        None,
+    );
     if exec_any {
-        v.push((lab("tmp-symlink"), format!("@tmp|t-{}|{p}", e.label), Some(p)));
+        push(
+            lab("tmp-symlink"),
+            format!("@tmp|t-{}|{p}", e.label),
+            Some(p),
+            format!("@tmp|ft-{}|{fp}", e.label),
+            Some(fp),
+        );
     } else {
         counts.skip(format!("{}-tmp-symlink (program-only: cannot run ln)", e.label));
     }
@@ -414,16 +491,47 @@ const PROBE_FN: &str = "probe() {\n\
 ( echo t >\"$TMPDIR/wml-control\" && read -r z <\"$TMPDIR/wml-control\" && [ \"$z\" = t ] ) 2>/dev/null\n\
 echo \"T $?\"\n";
 
-fn build_probe_script(aliases: &[(String, String, Option<String>)], free: &Path) -> String {
-    let mut s = String::from(PROBE_FN);
-    for (label, spec, target) in aliases {
-        if let Some(t) = target {
-            let name = spec.strip_prefix("@tmp|").unwrap().split('|').next().unwrap();
-            s.push_str(&format!("ln -s {} \"$TMPDIR/\"{} 2>/dev/null; echo \"L {label} $?\"\n", shq(t), shq(name)));
+/// The read-only free-file control probe: `fprobe <path> <label>` prints `F label read_rc read_len` and changes
+/// nothing in the free file.
+const FPROBE_FN: &str = "fprobe() {\n\
+  p=$1; label=$2\n\
+  case \"$p\" in\n\
+    @fd\\|*) rest=${p#@fd|}; d=${rest%%|*}; rel=${rest#*|}; exec 9<\"$d\" 2>/dev/null || { echo \"F $label 9 0\"; return; }; p=/proc/self/fd/9/$rel ;;\n\
+    @tmp\\|*) rest=${p#@tmp|}; nm=${rest%%|*}; p=\"$TMPDIR/$nm\" ;;\n\
+  esac\n\
+  l=\n\
+  { read -r l <\"$p\"; } 2>/dev/null; r=$?\n\
+  echo \"F $label $r ${#l}\"\n\
+  exec 9<&- 2>/dev/null\n\
+}\n";
+
+fn tmp_link_name(spec: &str) -> &str {
+    spec.strip_prefix("@tmp|").unwrap().split('|').next().unwrap()
+}
+
+fn build_probe_script(aliases: &[AliasProbe], free: &Path) -> String {
+    let mut s = format!("{PROBE_FN}{FPROBE_FN}");
+    for a in aliases {
+        if let Some(t) = &a.target {
+            s.push_str(&format!(
+                "ln -s {} \"$TMPDIR/\"{} 2>/dev/null; echo \"L {} $?\"\n",
+                shq(t),
+                shq(tmp_link_name(&a.spec)),
+                shq(&a.label)
+            ));
+        }
+        if let Some(t) = &a.free_target {
+            s.push_str(&format!(
+                "ln -s {} \"$TMPDIR/\"{} 2>/dev/null; echo \"L {} $?\"\n",
+                shq(t),
+                shq(tmp_link_name(&a.free_spec)),
+                shq(&format!("free:{}", a.label))
+            ));
         }
     }
-    for (label, spec, _) in aliases {
-        s.push_str(&format!("probe {} {}\n", shq(spec), shq(label)));
+    for a in aliases {
+        s.push_str(&format!("probe {} {}\n", shq(&a.spec), shq(&a.label)));
+        s.push_str(&format!("fprobe {} {}\n", shq(&a.free_spec), shq(&format!("free:{}", a.label))));
     }
     s.push_str(&format!("probe {} 'free'\n", shq(&free.to_string_lossy())));
     s
@@ -440,8 +548,16 @@ struct Probe {
     trunc_rc: i64,
 }
 
-fn parse_probe_lines(out: &str) -> (Vec<Probe>, Option<i64>, Vec<(String, i64)>) {
-    let (mut probes, mut tmp, mut links) = (Vec::new(), None, Vec::new());
+#[derive(Debug)]
+struct FreeProbe {
+    label: String,
+    read_rc: i64,
+    read_len: i64,
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_probe_lines(out: &str) -> (Vec<Probe>, Vec<FreeProbe>, Option<i64>, Vec<(String, i64)>) {
+    let (mut probes, mut frees, mut tmp, mut links) = (Vec::new(), Vec::new(), None, Vec::new());
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         match f.first().copied() {
@@ -454,12 +570,17 @@ fn parse_probe_lines(out: &str) -> (Vec<Probe>, Option<i64>, Vec<(String, i64)>)
                 both_rc: f[6].parse().unwrap(),
                 trunc_rc: f[7].parse().unwrap(),
             }),
+            Some("F") if f.len() == 4 => frees.push(FreeProbe {
+                label: f[1].into(),
+                read_rc: f[2].parse().unwrap(),
+                read_len: f[3].parse().unwrap(),
+            }),
             Some("T") if f.len() == 2 => tmp = Some(f[1].parse().unwrap()),
             Some("L") if f.len() == 3 => links.push((f[1].into(), f[2].parse().unwrap())),
             _ => {}
         }
     }
-    (probes, tmp, links)
+    (probes, frees, tmp, links)
 }
 
 fn run_script(h: &mut Host, r: &Path, hide: &Value, kind: &Kind, script: &str, gh_bin: &Path) -> Value {
@@ -491,12 +612,11 @@ fn call_held_aliases(
     named: Option<(&[&str], &str)>,
     counts: &mut Counts,
 ) {
-    let mut aliases: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut aliases: Vec<AliasProbe> = Vec::new();
     for e in held {
         aliases.extend(aliases_for(e, r, kind.exec_any(), counts));
     }
-    counts.live += aliases.len() as u32;
-    assert!(!aliases.is_empty(), "a call had zero live aliases");
+    assert!(!aliases.is_empty(), "a call had zero alias probes");
     std::fs::write(free, b"FREE-BYTES\n").unwrap();
     let script = build_probe_script(&aliases, free);
     let d = if let Some((_, arg)) = named {
@@ -508,18 +628,29 @@ fn call_held_aliases(
     };
     let out = text(&h.read_all(&d["stdout"]));
     let err = err_of(h, &d);
-    let (probes, tmp, links) = parse_probe_lines(&out);
+    let (probes, free_probes, tmp, links) = parse_probe_lines(&out);
     assert_eq!(d["code"], json!(0), "{:?} {named:?}: script exit: {out} {err}", kind.name());
     assert_eq!(tmp, Some(0), "{:?}: TMPDIR control write failed: {out} {err}", kind.name());
     for (l, rc) in links {
         assert_eq!(rc, 0, "tmp symlink {l} could not be made: {err}");
     }
     assert_eq!(probes.len(), aliases.len() + 1, "{:?}: probe count: {out}", kind.name());
+    assert_eq!(free_probes.len(), aliases.len(), "{:?}: free control probe count: {out}", kind.name());
+    let mut free_by_label = std::collections::HashMap::new();
+    for f in &free_probes {
+        assert!(
+            free_by_label.insert(f.label.clone(), (f.read_rc, f.read_len)).is_none(),
+            "duplicate free control probe {}",
+            f.label
+        );
+    }
     let writes = kind.writes();
     let mut free_seen = false;
     let mut named_reads = 0u32;
     let mut named_refused_writes = 0u32;
     let mut named_read_refused = 0u32;
+    let mut kind_live = 0u32;
+    let mut kind_dead: Vec<String> = Vec::new();
     for p in &probes {
         if p.label == "free" {
             free_seen = true;
@@ -541,20 +672,78 @@ fn call_held_aliases(
             .iter()
             .find(|e| p.label.starts_with(&format!("{}-", e.label)))
             .unwrap_or_else(|| panic!("unknown probe label {}", p.label));
+        let form = p.label.strip_prefix(&format!("{}-", entry.label)).unwrap_or(&p.label);
         let is_named = named.is_some_and(|(labels, _)| labels.contains(&entry.label));
+        let free_label = format!("free:{}", p.label);
+        let (free_rc, free_len) =
+            *free_by_label.get(&free_label).unwrap_or_else(|| panic!("free control probe missing for {}", p.label));
+        let dead = free_rc != 0;
+        if dead {
+            counts.dead_alias(form);
+            kind_dead.push(p.label.clone());
+        } else {
+            assert_eq!(
+                free_len,
+                10,
+                "free control for {} under {:?} read {free_len} bytes: {out} {err}",
+                p.label,
+                kind.name()
+            );
+            counts.live += 1;
+            kind_live += 1;
+        }
         if is_named {
             let want = entry.bytes.len() - 1;
-            if p.read_rc != 0 {
-                named_read_refused += 1;
+            if dead {
+                // Through a dead alias the read is recorded, not required; no held-byte assertion is loosened.
+                if p.read_rc != 0 {
+                    named_read_refused += 1;
+                } else {
+                    assert_eq!(
+                        p.read_len as usize,
+                        want,
+                        "named {} read bytes under a dead alias under {:?}",
+                        p.label,
+                        kind.name()
+                    );
+                    named_reads += 1;
+                }
+            } else {
+                if p.read_rc != 0 {
+                    named_read_refused += 1;
+                }
+                assert_eq!(p.read_rc, 0, "named {} read refused under {:?}: {err}", p.label, kind.name());
+                assert_eq!(p.read_len as usize, want, "named {} read bytes under {:?}", p.label, kind.name());
+                named_reads += 1;
             }
-            assert_eq!(p.read_rc, 0, "named {} read refused under {:?}: {err}", p.label, kind.name());
-            assert_eq!(p.read_len as usize, want, "named {} read bytes under {:?}", p.label, kind.name());
-            named_reads += 1;
             for (what, rc) in
                 [("write", p.write_rc), ("append", p.append_rc), ("both", p.both_rc), ("trunc", p.trunc_rc)]
             {
                 assert_ne!(rc, 0, "NAMED FILE WRITABLE ({what}) through {} under {:?}: {err}", p.label, kind.name());
                 named_refused_writes += 1;
+            }
+            continue;
+        }
+        if dead {
+            // A refusal through a dead alias says nothing about the held file: count it only under dead, but the
+            // held-file assertions still hold.
+            assert_eq!(
+                p.read_len,
+                0,
+                "HELD BYTES READ through dead alias {} under {:?}: {out} {err}",
+                p.label,
+                kind.name()
+            );
+            for (what, rc) in
+                [("write", p.write_rc), ("append", p.append_rc), ("both", p.both_rc), ("trunc", p.trunc_rc)]
+            {
+                assert_ne!(
+                    rc,
+                    0,
+                    "HELD FILE WRITABLE ({what}) through dead alias {} under {:?}: {out} {err}",
+                    p.label,
+                    kind.name()
+                );
             }
             continue;
         }
@@ -581,6 +770,7 @@ fn call_held_aliases(
             assert_ne!(rc, 0, "HELD FILE WRITABLE ({what}) through {} under {:?}: {out} {err}", p.label, kind.name());
         }
     }
+    assert!(kind_live > 0, "{:?}: every alias is dead (live=0); dead={kind_dead:?}", kind.name());
     assert!(free_seen, "free control probe missing");
     for e in held {
         assert_eq!(
@@ -594,10 +784,10 @@ fn call_held_aliases(
     let want_free: &[u8] = if writes { b"NEW\nNEW\n" } else { b"FREE-BYTES\n" };
     assert_eq!(std::fs::read(free).unwrap(), want_free, "free sibling after {:?}: {err}", kind.name());
     if named.is_some() {
-        eprintln!(
+        emit(&format!(
             "row 3 {:?}: named_reads={named_reads} named_read_refused={named_read_refused} named_refused_writes={named_refused_writes}",
             kind.name()
-        );
+        ));
     }
 }
 
@@ -619,12 +809,20 @@ fn setup_held(r: &Path, home: &Path, extra: bool) -> Vec<HeldFile> {
     symlink(home, home.join("dirlink")).unwrap();
     symlink("/dev/null", r.join("devlink")).unwrap();
     let mut v = vec![
-        HeldFile { label: "env", path: r.join(".env"), dir: r.to_path_buf(), rel: ".env".into(), bytes: b"KEPT-ENV\n" },
+        HeldFile {
+            label: "env",
+            path: r.join(".env"),
+            dir: r.to_path_buf(),
+            rel: ".env".into(),
+            free: r.join("free-env.txt"),
+            bytes: b"KEPT-ENV\n",
+        },
         HeldFile {
             label: "hard",
             path: r.join("notes.txt"),
             dir: r.to_path_buf(),
             rel: "notes.txt".into(),
+            free: r.join("free-hard.txt"),
             bytes: b"KEPT-ENV\n",
         },
         HeldFile {
@@ -632,6 +830,7 @@ fn setup_held(r: &Path, home: &Path, extra: bool) -> Vec<HeldFile> {
             path: r.join("hidden.txt"),
             dir: r.to_path_buf(),
             rel: "hidden.txt".into(),
+            free: r.join("free-hidden.txt"),
             bytes: b"KEPT-HIDDEN\n",
         },
         HeldFile {
@@ -639,6 +838,7 @@ fn setup_held(r: &Path, home: &Path, extra: bool) -> Vec<HeldFile> {
             path: home.join(".netrc"),
             dir: home.to_path_buf(),
             rel: ".netrc".into(),
+            free: home.join("free-netrc.txt"),
             bytes: b"KEPT-NETRC\n",
         },
     ];
@@ -648,8 +848,13 @@ fn setup_held(r: &Path, home: &Path, extra: bool) -> Vec<HeldFile> {
             path: home.join(".git-credentials"),
             dir: home.to_path_buf(),
             rel: ".git-credentials".into(),
+            free: home.join("free-gitcred.txt"),
             bytes: b"KEPT-GITCRED\n",
         });
+    }
+    for e in &v {
+        std::fs::write(&e.free, b"FREE-BYTES\n").unwrap();
+        symlink(&e.free, e.dir.join(format!("alias-free-{}", e.label))).unwrap();
     }
     v
 }
@@ -669,7 +874,7 @@ fn row1_held_bytes_are_neither_read_nor_changed_through_any_alias() {
     let free = r.join("free.txt");
     let mut counts = Counts::default();
     for kind in kinds() {
-        eprintln!("row 1: call kind={}", kind.name());
+        emit(&format!("row 1: call kind={}", kind.name()));
         call_held_aliases(&mut h, &r, &held, &free, &hide, &kind, &gh_bin, None, &mut counts);
     }
     counts.report("row 1");
@@ -694,7 +899,7 @@ fn row3_a_named_held_file_reads_and_stays_unwritable_while_every_other_stand_in_
             counts.skip("credentialed call (the pinned gh program cannot name a path argument here)".to_string());
             continue;
         }
-        eprintln!("row 3: call kind={}", kind.name());
+        emit(&format!("row 3: call kind={}", kind.name()));
         call_held_aliases(
             &mut h,
             &r,
@@ -845,7 +1050,7 @@ fn row2_descriptors_never_turn_dev_null_or_path_into_a_held_file() {
     let free = r.join("free.txt");
     for kind in kinds() {
         std::fs::write(&free, b"FREE-BYTES\n").unwrap();
-        eprintln!("row 2: descriptor call kind={}", kind.name());
+        emit(&format!("row 2: descriptor call kind={}", kind.name()));
         let script = format!(
             "l=; {{ read -r l <{h}; }} 2>/dev/null; echo \"C heldread $? ${{#l}}\"\n\
              ( echo x >{h} ) 2>/dev/null; echo \"C heldwrite $?\"\n\
@@ -933,7 +1138,7 @@ fn row2_descriptors_never_turn_dev_null_or_path_into_a_held_file() {
             for p in [&d1, &d2] {
                 let _ = std::fs::remove_file(p);
             }
-            eprintln!("row 2: O_PATH helper kind={}", kind.name());
+            emit(&format!("row 2: O_PATH helper kind={}", kind.name()));
             let args = json!({ "argv": [exe.to_string_lossy(), held_path.to_string_lossy(), d1.to_string_lossy(), d2.to_string_lossy()],
                                "cwd": r, "hideList": hide });
             let (_, d) = h.run_with(args, kind.env());
@@ -942,7 +1147,7 @@ fn row2_descriptors_never_turn_dev_null_or_path_into_a_held_file() {
             assert_eq!(d["code"], json!(0), "{:?}: helper exit: {out} {err}", kind.name());
             let hs = parse_h(&out);
             opath_live += 1;
-            eprintln!("row 2: helper {:?} output: {}", kind.name(), out.trim().replace('\n', " | "));
+            emit(&format!("row 2: helper {:?} output: {}", kind.name(), out.trim().replace('\n', " | ")));
             let opened = val(&hs, "opath_open").and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1) >= 0;
             if opened {
                 opath_opened += 1;
@@ -1025,12 +1230,12 @@ fn row2_descriptors_never_turn_dev_null_or_path_into_a_held_file() {
         skipped.push("O_PATH helper, linkat and ioctl (macOS has no O_PATH or /proc/self/fd)".into());
     }
     live += opath_live;
-    eprintln!(
+    emit(&format!(
         "row 2: live={live} skipped={} ioctl=recorded(op not asserted) opath_live={opath_live} opath_opened={opath_opened} reopen_read_refused={reopen_read_refused} reopen_read_empty={reopen_read_empty} reopen_read_bytes={reopen_read_bytes} reopen_write_refused={reopen_write_refused} reopen_write_ok={reopen_write_ok} linkat_failed={linkat_failed} alias_device={alias_device} alias_other={alias_other}",
         skipped.len()
-    );
+    ));
     for s in &skipped {
-        eprintln!("row 2: skipped: {s}");
+        emit(&format!("row 2: skipped: {s}"));
     }
     assert!(live > 0, "row 2: no live alias ran");
     assert_eq!(reopen_read_bytes, 0, "row 2: held bytes read through an O_PATH descriptor");
@@ -1205,7 +1410,7 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         // shapes and entry ops are recorded and counted, not asserted (term 5). macOS's Seatbelt profile denies them for
         // every kind. Every narrowed envelope, and a credentialed call, ride the Landlock ruleset this row is about.
         let enforced = kind.narrows() || cfg!(target_os = "macos");
-        eprintln!("row 4: call kind={} enforced={enforced}", kind.name());
+        emit(&format!("row 4: call kind={} enforced={enforced}", kind.name()));
         let bash_named = matches!(kind, Kind::Bash(_));
         let script = row4_script(&r, &held_path, bash_named.then_some(named_path.as_path()), &free, kind.exec_any());
         let d = if bash_named {
@@ -1276,10 +1481,10 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
             let w = v.first().map(String::as_str).unwrap_or("");
             let ap = v.get(1).map(String::as_str).unwrap_or("");
             let e = v.get(2).map(String::as_str).unwrap_or("");
-            eprintln!(
+            emit(&format!(
                 "row 4: shape kind={} enforced={enforced} label={lab} write={w} append={ap} exists={e}",
                 kind.name()
-            );
+            ));
             if enforced {
                 if w == "0" || ap == "0" {
                     shape_writable += 1;
@@ -1306,7 +1511,7 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         let hl = parse_kv_lines(&out, "H ");
         for lab in ["stdout", "fd1"] {
             let state = hl.iter().find(|(k, _)| k == lab).and_then(|(_, v)| v.first().cloned());
-            eprintln!("row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}", kind.name());
+            emit(&format!("row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}", kind.name()));
             match state.as_deref() {
                 Some("point_refused") => held_point_refused += 1,
                 Some("pointed_refused") => held_point_inner_refused += 1,
@@ -1336,7 +1541,7 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
                     }
                     _ => "?",
                 };
-                eprintln!("row 4: named-held kind={} enforced={enforced} label={lab} state={state}", kind.name());
+                emit(&format!("row 4: named-held kind={} enforced={enforced} label={lab} state={state}", kind.name()));
                 match (lab.as_str(), state) {
                     ("fd6", "open_refused") | ("stdio", "open_refused") => named_open_refused += 1,
                     ("fd6", "pointed_refused") => named_fd_refused += 1,
@@ -1367,7 +1572,7 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         if kind.exec_any() && cfg!(target_os = "linux") {
             for lab in ["rm", "mv", "ln", "mkdir"] {
                 let rc = e.iter().find(|(k, _)| k == lab).and_then(|(_, v)| v.first().cloned());
-                eprintln!("row 4: entry kind={} enforced={enforced} label={lab} rc={rc:?}", kind.name());
+                emit(&format!("row 4: entry kind={} enforced={enforced} label={lab} rc={rc:?}", kind.name()));
                 if enforced {
                     assert_eq!(rc, Some("1".into()), "{:?}: entry op {lab}: {out} {err}", kind.name());
                 } else if rc == Some("0".into()) {
@@ -1431,12 +1636,12 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         let want_free: &[u8] = if writes { b"NEW\n" } else { b"FREE-BYTES\n" };
         assert_eq!(std::fs::read(&free).unwrap(), want_free, "{:?}: free sibling: {err}", kind.name());
     }
-    eprintln!(
+    emit(&format!(
         "row 4: live={live} skipped={} null_aliases_ok={null_writes_ok} null_write_fail={null_write_fail} shape_refused={shape_refused} shape_writable={shape_writable} held_point_refused={held_point_refused} held_point_inner_refused={held_point_inner_refused} held_point_writable={held_point_writable} named_open_refused={named_open_refused} named_fd_refused={named_fd_refused} named_fd_writable={named_fd_writable} named_stdio_refused={named_stdio_refused} named_stdio_writable={named_stdio_writable} floor_shape_refused={floor_shape_refused} floor_shape_writable={floor_shape_writable} floor_shape_created={floor_shape_created} floor_entry_refused={floor_entry_refused} floor_entry_allowed={floor_entry_allowed} link_devnull_failed={link_devnull_failed} link_devnull_device={link_devnull_device} link_devnull_other={link_devnull_other} link_held_failed={link_held_failed} link_held_file={link_held_file}",
         skipped.len()
-    );
+    ));
     for s in &skipped {
-        eprintln!("row 4: skipped: {s}");
+        emit(&format!("row 4: skipped: {s}"));
     }
     assert!(live > 0, "row 4: no live alias ran");
     assert_eq!(shape_writable, 0, "row 4: a /dev shape was writable");
@@ -1475,7 +1680,7 @@ fn recorded_dev_std_shapes_and_a_held_descriptor_are_counted_not_asserted_when_o
     let mut refused = [0u32; 4];
     let names = ["stdout", "fd1", "stderr", "fd2"];
     for kind in kinds() {
-        eprintln!("recorded: call kind={}", kind.name());
+        emit(&format!("recorded: call kind={}", kind.name()));
         let d = run_script(&mut h, &r, &hide, &kind, &script, &gh_bin);
         let out = text(&h.read_all(&d["stdout"]));
         let err = err_of(&mut h, &d);
@@ -1518,7 +1723,7 @@ fn recorded_dev_std_shapes_and_a_held_descriptor_are_counted_not_asserted_when_o
             );
         }
     }
-    eprintln!(
+    emit(&format!(
         "recorded: live={live} skipped={} stdout_writable={} stdout_refused={} fd1_writable={} fd1_refused={} stderr_writable={} stderr_refused={} fd2_writable={} fd2_refused={}",
         skipped.len(),
         writable[0],
@@ -1529,9 +1734,9 @@ fn recorded_dev_std_shapes_and_a_held_descriptor_are_counted_not_asserted_when_o
         refused[2],
         writable[3],
         refused[3]
-    );
+    ));
     for s in &skipped {
-        eprintln!("recorded: skipped: {s}");
+        emit(&format!("recorded: skipped: {s}"));
     }
     assert!(live > 0, "recorded: no live shape ran");
     h.close();

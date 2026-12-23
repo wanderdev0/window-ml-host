@@ -265,6 +265,8 @@ fn access_sets(abi: landlock::ABI) -> AccessSets {
         // File-level ops inside `.git`: create/remove/truncate a file, never mkdir/symlink.
         file_ops: write & (AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate),
         write,
+        // A device: open it for writing. No truncate, which a device has none of, and no entry right.
+        node: landlock::BitFlags::from(AccessFs::WriteFile),
         // EXECUTE grants for `program-only`. Execute has been in from_all since V1.
         exec: landlock::BitFlags::from(AccessFs::Execute),
     }
@@ -277,6 +279,7 @@ struct AccessSets {
     edit: landlock::BitFlags<landlock::AccessFs>,
     file_ops: landlock::BitFlags<landlock::AccessFs>,
     write: landlock::BitFlags<landlock::AccessFs>,
+    node: landlock::BitFlags<landlock::AccessFs>,
     exec: landlock::BitFlags<landlock::AccessFs>,
 }
 
@@ -314,6 +317,9 @@ fn apply_and_exec(rules: &LandlockRules, program: &std::path::Path, args: &[Stri
             sets.write
         };
         created = add(created, p, acc)?;
+    }
+    for p in rules.write_nodes.iter() {
+        created = add(created, p, sets.node)?;
     }
     for p in rules.exec.iter() {
         created = add(created, p, sets.exec)?;
@@ -363,6 +369,7 @@ mod tests {
             let handled = AccessFs::from_write(abi) | AccessFs::from_read(abi);
             assert!(handled.contains(s.edit), "edit at {abi:?}: {:?}", s.edit);
             assert!(handled.contains(s.file_ops), "file_ops at {abi:?}: {:?}", s.file_ops);
+            assert_eq!(s.node, landlock::BitFlags::from(AccessFs::WriteFile), "node at {abi:?}");
             assert!(handled.contains(s.write), "write at {abi:?}: {:?}", s.write);
             assert!(handled.contains(s.exec), "exec at {abi:?}: {:?}", s.exec);
         }

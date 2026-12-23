@@ -355,6 +355,8 @@ pub struct LandlockRules {
     pub write_files: Vec<PathBuf>,
     /// Full write grants (a tree that may take new directories). Directories only.
     pub write_trees: Vec<PathBuf>,
+    /// Nodes opened for writing and nothing else: `/dev/null`. Never the directory, whose rights reach all beneath it.
+    pub write_nodes: Vec<PathBuf>,
     /// A credentialed call's forwarder, started before the ruleset applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<Forward>,
@@ -376,7 +378,8 @@ pub struct Forward {
 /// on each existing non-protected top-level DIRECTORY and each existing non-protected child of `.git`,
 /// and full write on tmp. `write: Today` is the bwrap floor approximated under Landlock (used only when
 /// the exec scope alone is narrowed): full write on the roots and tmp, gap included. `write: None` is
-/// tmp alone. The exec list is the set for `program-only`, empty for `any`.
+/// tmp alone. Each also writes `/dev/null`, as the floor does without Landlock. The exec list is the set for
+/// `program-only`, empty for `any`.
 pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
     let exec = match &plan.exec {
         ExecScope::Any => vec![],
@@ -438,7 +441,10 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
         (Some(port), Some(socket)) => Some(Forward { port, socket: socket.clone() }),
         _ => None,
     };
-    LandlockRules { abi, exec, write_edit, write_files, write_trees, forward }
+    // A held file is a bind of this same node, so the rule reaches it too. bubblewrap's binds are `nodev`, which refuses
+    // to open the device there whatever Landlock grants.
+    let write_nodes = vec![PathBuf::from("/dev/null")];
+    LandlockRules { abi, exec, write_edit, write_files, write_trees, write_nodes, forward }
 }
 
 /// The exec set of one call: `program` plus its `#!` chain (including `env`'s target, resolved
@@ -1662,6 +1668,7 @@ mod tests {
         // write: none drops every root write, keeps tmp
         let none = Plan { write: WriteScope::None, ..today.clone() };
         let rules = landlock_rules(&none, 3);
+        assert_eq!(rules.write_nodes, [PathBuf::from("/dev/null")], "the node, never /dev");
         assert!(rules.write_edit.is_empty(), "write: none grants no root: {:?}", rules.write_edit);
         assert!(rules.write_files.is_empty(), "write: none grants no root file ops: {:?}", rules.write_files);
         assert_eq!(rules.write_trees, vec![tmp.path().to_path_buf()]);

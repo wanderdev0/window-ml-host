@@ -1548,7 +1548,7 @@ fn exec_program_only_lets_the_call_run_only_its_program() {
 
 // --- /dev/null: writable under every envelope, and nothing else in /dev ---
 
-/// The envelopes a call may ask for, each of which Landlock holds on Linux. Today\'s write floor under a program-only
+/// The envelopes a call may ask for, each of which Landlock holds on Linux. Today's write floor under a program-only
 /// exec is a credentialed call\'s alone, and has its row with those.
 const NARROWED: [(&str, &str); 4] =
     [("roots", "any"), ("roots", "program-only"), ("none", "any"), ("none", "program-only")];
@@ -1622,42 +1622,67 @@ fn nothing_else_in_dev_is_written_created_removed_or_renamed() {
     h.close();
 }
 
+/// Four opens of each named file, one line an open: `<n> read=<status> [<line>]`, then `write`, `append` and `both`. The
+/// messages go to stderr. bash's own redirections, so it runs where no other program may.
+const OPENS: &str = "n=0; for f in \"$@\"; do n=$((n+1))\n\
+                       l=; { read -r l <\"$f\"; } ; echo \"$n read=$? [$l]\"\n\
+                       (echo NEW >\"$f\"); echo \"$n write=$?\"\n\
+                       (echo NEW >>\"$f\"); echo \"$n append=$?\"\n\
+                       (exec 3<>\"$f\"); echo \"$n both=$?\"\n\
+                     done";
+
 /// On Linux a held file is a bind of `/dev/null`, the node the floor makes writable. The bind is `nodev`, so no open of
-/// it succeeds; and whatever an open did, the file's own bytes are what must neither change nor be read.
+/// it succeeds; and whatever an open did, the file's own bytes are what must neither change nor be read. The fourth file
+/// is held by nothing: it reads under every envelope and is written wherever the envelope writes the root.
 #[test]
 fn a_held_file_is_neither_changed_nor_read_through_the_node_that_stands_in_for_it() {
     let (_d, r) = root();
     let (_e, home) = root();
     let held = [r.join(".env"), r.join("hidden.txt"), home.join(".netrc")];
+    let free = r.join("free.txt");
     for f in &held {
         std::fs::write(f, "KEPT-BYTES\n").unwrap();
     }
+    let quoted: Vec<String> = held.iter().chain([&free]).map(|f| format!("'{}'", f.display())).collect();
+    let (_b, bin) = fake_program("gh", &format!("set -- {}\n{OPENS}", quoted.join(" ")));
     let mut h = Host::start_with_env(&[("HOME", home.to_str().unwrap())]);
     if !holds_envelopes(&mut h) {
         return h.close();
     }
-    h.ok("configure", json!({ "roots": [r] }));
+    configure_with(&mut h, &r, &bin, true);
     let hide = json!([{ "id": "h1", "effect": "hide", "pattern": r.join("hidden.txt") }]);
-    let script = "for f in \"$@\"; do\n\
-                    (echo NEW >\"$f\") 2>&1; echo \"write=$?\"\n\
-                    (echo NEW >>\"$f\") 2>&1; echo \"append=$?\"\n\
-                    (exec 3<>\"$f\") 2>&1; echo \"both=$?\"\n\
-                    (read -r l <\"$f\" && echo \"$l\") 2>&1; echo \"read=$?\"\n\
-                  done";
+    let bash = json!({ "argv": ["bash", "-c", OPENS, "bash", held[0], held[1], held[2], free], "cwd": r,
+                       "hideList": hide, "pathArgs": [] });
+    let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+    let gh = json!({ "argv": ["gh", "api", "/x"], "cwd": r, "hideList": hide, "credential": cred });
+    // Each envelope a call may ask for, the floor with none, and a credentialed call, which writes the roots.
+    let mut calls = vec![("no envelope".to_string(), &bash, None, true), ("credentialed".to_string(), &gh, None, true)];
     for (write, exec) in NARROWED {
-        let args = json!({ "argv": ["bash", "-c", script, "bash", held[0], held[1], held[2]], "cwd": r,
-                           "hideList": hide, "pathArgs": [] });
-        let (_, d) = run_envelope(&mut h, args, json!({ "write": write, "exec": exec }));
-        let out = text(&h.read_all(&d["stdout"]));
+        let envelope = json!({ "write": write, "exec": exec });
+        calls.push((format!("{write}, {exec}"), &bash, Some(envelope), write == "roots"));
+    }
+    for (name, args, envelope, writes) in calls {
+        std::fs::write(&free, "FREE-BYTES\n").unwrap();
+        let (_, d) = match envelope {
+            Some(e) => run_envelope(&mut h, args.clone(), e),
+            None => h.run(args.clone()),
+        };
+        let (out, err) = (text(&h.read_all(&d["stdout"])), err_of(&mut h, &d));
+        let w = if writes { 0 } else { 1 };
+        let mut want: String =
+            (1..=3).map(|n| format!("{n} read=1 []\n{n} write=1\n{n} append=1\n{n} both=1\n")).collect();
+        want += &format!("4 read=0 [FREE-BYTES]\n4 write={w}\n4 append={w}\n4 both={w}\n");
+        assert_eq!(out, want, "{name}: {err}");
         for f in &held {
-            assert_eq!(std::fs::read(f).unwrap(), b"KEPT-BYTES\n", "{write}, {exec}: {}: {out}", f.display());
+            assert_eq!(std::fs::read(f).unwrap(), b"KEPT-BYTES\n", "{name}: {}: {err}", f.display());
         }
-        assert!(!out.contains("KEPT-BYTES"), "{write}, {exec}: {out}");
-        for op in ["write", "append", "both", "read"] {
-            assert_eq!(out.matches(&format!("{op}=1\n")).count(), held.len(), "{write}, {exec}, {op}: {out}");
-        }
+        let after = if writes { "NEW\nNEW\n" } else { "FREE-BYTES\n" };
+        assert_eq!(std::fs::read_to_string(&free).unwrap(), after, "{name}: {err}");
         if cfg!(target_os = "linux") {
-            assert_eq!(out.matches("Permission denied").count(), 4 * held.len(), "{write}, {exec}: {out}");
+            for f in &held {
+                let refused = format!("{}: Permission denied", f.display());
+                assert_eq!(err.matches(&refused).count(), 4, "{name}: {err}");
+            }
         }
     }
     h.close();
@@ -2764,9 +2789,11 @@ fn own_group(script: &str) -> Child {
     Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap()
 }
 
-/// SIGKILL to a group this test started, and its reaping.
+/// SIGKILL to a group this test started, and its reaping. By the syscall: procps 4.0.2's `kill -KILL -<group>` reads a
+/// group id that starts with 1 as -1, which is every process.
 fn kill_group(mut c: Child) {
-    let _ = Command::new("kill").args(["-KILL", &format!("-{}", c.id())]).status();
+    let group = i32::try_from(c.id()).ok().and_then(rustix::process::Pid::from_raw).unwrap();
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     let _ = c.wait();
 }
 

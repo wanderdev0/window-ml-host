@@ -265,7 +265,8 @@ fn access_sets(abi: landlock::ABI) -> AccessSets {
         // File-level ops inside `.git`: create/remove/truncate a file, never mkdir/symlink.
         file_ops: write & (AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate),
         write,
-        // A device: open it for writing. No truncate, which a device has none of, and no entry right.
+        // A device: open it for writing, and no entry right. No truncate either: measured at ABI 8, WriteFile alone
+        // admits an O_TRUNC open of the device.
         node: landlock::BitFlags::from(AccessFs::WriteFile),
         // EXECUTE grants for `program-only`. Execute has been in from_all since V1.
         exec: landlock::BitFlags::from(AccessFs::Execute),

@@ -1481,10 +1481,12 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
             let w = v.first().map(String::as_str).unwrap_or("");
             let ap = v.get(1).map(String::as_str).unwrap_or("");
             let e = v.get(2).map(String::as_str).unwrap_or("");
-            emit(&format!(
-                "row 4: shape kind={} enforced={enforced} label={lab} write={w} append={ap} exists={e}",
-                kind.name()
-            ));
+            if enforced {
+                emit(&format!(
+                    "row 4: shape kind={} enforced={enforced} label={lab} write={w} append={ap} exists={e}",
+                    kind.name()
+                ));
+            }
             if enforced {
                 if w == "0" || ap == "0" {
                     shape_writable += 1;
@@ -1511,7 +1513,9 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         let hl = parse_kv_lines(&out, "H ");
         for lab in ["stdout", "fd1"] {
             let state = hl.iter().find(|(k, _)| k == lab).and_then(|(_, v)| v.first().cloned());
-            emit(&format!("row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}", kind.name()));
+            if enforced {
+                emit(&format!("row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}", kind.name()));
+            }
             match state.as_deref() {
                 Some("point_refused") => held_point_refused += 1,
                 Some("pointed_refused") => held_point_inner_refused += 1,
@@ -1541,7 +1545,9 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
                     }
                     _ => "?",
                 };
-                emit(&format!("row 4: named-held kind={} enforced={enforced} label={lab} state={state}", kind.name()));
+                if enforced {
+                    emit(&format!("row 4: named-held kind={} enforced={enforced} label={lab} state={state}", kind.name()));
+                }
                 match (lab.as_str(), state) {
                     ("fd6", "open_refused") | ("stdio", "open_refused") => named_open_refused += 1,
                     ("fd6", "pointed_refused") => named_fd_refused += 1,
@@ -1572,7 +1578,9 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         if kind.exec_any() && cfg!(target_os = "linux") {
             for lab in ["rm", "mv", "ln", "mkdir"] {
                 let rc = e.iter().find(|(k, _)| k == lab).and_then(|(_, v)| v.first().cloned());
-                emit(&format!("row 4: entry kind={} enforced={enforced} label={lab} rc={rc:?}", kind.name()));
+                if enforced {
+                    emit(&format!("row 4: entry kind={} enforced={enforced} label={lab} rc={rc:?}", kind.name()));
+                }
                 if enforced {
                     assert_eq!(rc, Some("1".into()), "{:?}: entry op {lab}: {out} {err}", kind.name());
                 } else if rc == Some("0".into()) {

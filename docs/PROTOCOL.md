@@ -196,11 +196,13 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   `core.pager` other than `cat`, `pager.<cmd>` other than a boolean, `core.hooksPath`, `core.sshCommand`,
   `diff.*.textconv`, any `filter.*`, `credential.helper`, any `alias.*`, `gpg.program`, `remote.*.uploadpack`, a
   remote URL git hands to a helper, and the rest of that table), and for any include from outside the repository;
-  `reasons` lists each by its key, never its value; a subsection that is not plain characters is shown as `*`, since
-  it can be a URL and hold a token (`url.*.insteadof`). A `.git` the host cannot stat, a worktree's `commondir` it
-  cannot read or resolve, or a config or include it cannot read, is `true` with the reason. With no repository around
-  `cwd` (or `repoArg`) it is `false` and `repo` is `null`: there is no repository config to run. The person's global
-  config is not read.
+  `reasons` lists each by its key, never its value, with every part of the key (section, subsection, name) that is not
+  plain characters (letters, digits and `._-/`, at most 64) shown as `*`, as is a name matched whatever it is
+  (`alias.*`, `pager.*`, `filter.*`) under a subsection shown so. An included file is never named by its path. A `.git`
+  the host cannot stat, a worktree's `commondir` it cannot read or resolve, or a config or include it cannot read, is
+  `true` with the reason. A path a gitfile or a `commondir` file names is shown to at most 256 characters, a cut one
+  ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
+  `repo` is `null`: there is no repository config to run. The person's global config is not read.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
   is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's

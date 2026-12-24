@@ -4279,6 +4279,14 @@ fn a_repository_or_host_named_in_the_hosts_own_environment_never_reaches_a_crede
     h.close();
 }
 
+/// The folder of the git program itself, for a call's `path`. `/usr/bin/git` on macOS is a launcher that first looks
+/// for the selected developer tools.
+fn real_git_dir() -> PathBuf {
+    let out = std::process::Command::new("git").arg("--exec-path").output().expect("git runs");
+    let git = Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("git");
+    git.canonicalize().expect("git is in its own exec path").parent().unwrap().to_path_buf()
+}
+
 #[test]
 fn a_git_under_a_credentialed_call_reads_the_repositorys_config_and_no_other() {
     // Both of the person's global files rewrite the remote's URL and name another repository for gh. The same git reads
@@ -4306,6 +4314,7 @@ fn a_git_under_a_credentialed_call_reads_the_repositorys_config_and_no_other() {
                 unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM\n\
                 ask unset";
     let (_b, bin) = fake_program("gh", body);
+    let git_dir = real_git_dir();
     for file in [".gitconfig", ".config/git/config"] {
         let planted = home.join(file);
         std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
@@ -4319,7 +4328,7 @@ fn a_git_under_a_credentialed_call_reads_the_repositorys_config_and_no_other() {
         if !holds_credentials(&mut h) {
             return h.close();
         }
-        configure_with(&mut h, &r, &bin, true);
+        h.ok("configure", json!({ "roots": [r], "sandbox": true, "path": [bin, git_dir, "/usr/bin", "/bin"] }));
         let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
         let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": repo, "credential": cred }));
         assert_eq!(d["envelope"]["profile"], json!("credentialed:github"), "{d}");

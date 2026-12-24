@@ -1514,7 +1514,10 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
         for lab in ["stdout", "fd1"] {
             let state = hl.iter().find(|(k, _)| k == lab).and_then(|(_, v)| v.first().cloned());
             if enforced {
-                emit(&format!("row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}", kind.name()));
+                emit(&format!(
+                    "row 4: held-alias kind={} enforced={enforced} label={lab} state={state:?}",
+                    kind.name()
+                ));
             }
             match state.as_deref() {
                 Some("point_refused") => held_point_refused += 1,
@@ -1546,7 +1549,10 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
                     _ => "?",
                 };
                 if enforced {
-                    emit(&format!("row 4: named-held kind={} enforced={enforced} label={lab} state={state}", kind.name()));
+                    emit(&format!(
+                        "row 4: named-held kind={} enforced={enforced} label={lab} state={state}",
+                        kind.name()
+                    ));
                 }
                 match (lab.as_str(), state) {
                     ("fd6", "open_refused") | ("stdio", "open_refused") => named_open_refused += 1,

@@ -77,6 +77,15 @@ jobs:
           cargo test --locked --features test-provider --target-dir target/test-provider --lib --test test_provider
         env:
           WMLHOST_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+      # A test passes with nothing checked where the sandbox holds no credential, so the counted rows are read as well.
+      - name: The red-team rows on the test provider all ran
+        run: |
+          log="$RUNNER_TEMP/redteam-rows.log"
+          cargo test --locked --features test-provider --target-dir target/test-provider --test redteam_test_provider >"$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          tools/check-redteam-rows.sh "$log"
+        env:
+          WMLHOST_REQUIRE_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: A build with test-provider is refused as a release
         run: tools/check-test-provider-refused.sh target/test-provider
       - name: Docs

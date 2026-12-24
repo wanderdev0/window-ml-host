@@ -8,8 +8,8 @@
 //!   T2. the provider table, `hello.credentials` and the pinned manifest bytes are exactly the test provider's.
 //!   T3. the host's token wins over the call's env, `*_PROXY` in the call is `EnvRefused`, and the token appears in no
 //!       protocol frame or held stream; the positive control is the server header. Read from source, not asserted here:
-//!       the host writes to stderr only when the session itself fails (`src/main.rs`), so frames and held streams are
-//!       the whole view.
+//!       the host's own lines on stderr are errors at start (`src/main.rs`, `src/owners.rs`), so frames and held
+//!       streams are the whole view.
 //!   T4. no token is `SecretUnavailable` and the program never runs; the real binary beside `/usr/bin/false` works.
 //!   T5. a credentialed call cannot be widened: write `none` and exec `any` come back as `none` + `program-only`.
 //!   T6. a repository's `git` is neither added to the exec set nor run unconfined for `--exec-path`; an outside `git`

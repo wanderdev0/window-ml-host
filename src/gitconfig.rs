@@ -143,10 +143,13 @@ const MAX_URL: usize = 2048;
 
 /// The remotes the repository's own config files name, each parsed by [`canonical_remote`], or why there are none to
 /// report. A config whose remote URLs could mean something other than they say is `Err`: an include (followed or
-/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a remote with no URL or more than one, or a URL
-/// the host does not read. Each reason names the remote and the cause, never the URL or any part of it.
+/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a `remote.<n>.gh-resolved` that is not
+/// exactly `base` or is given more than once, a remote with no URL or more than one, a URL the host does not read, or a
+/// remote whose name is not plain characters (`is_plain`). Each reason names the remote and the cause, never the URL
+/// or any part of it.
 pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
     let mut urls: Vec<(String, Vec<String>)> = Vec::new();
+    let mut resolved: Vec<String> = Vec::new();
     // Why a file could not be read stays out of the fact: `reasons` already says it, for the call to ask on.
     let unread = || "the repository's config could not be read".to_string();
     for f in files {
@@ -160,7 +163,16 @@ pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
                     return Err("the repository's config rewrites remote URLs (url.*.insteadOf)".into());
                 }
                 ("remote", "pushurl", Some(n)) => return Err(format!("remote {} has a push URL", shown_name(n))),
-                ("remote", _, Some(n)) if e.key != "url" => {
+                ("remote", key, Some(n)) if key != "url" => {
+                    if key == "gh-resolved" {
+                        if e.value.as_deref() != Some("base") {
+                            return Err(format!("remote {} has a gh-resolved value other than base", shown_name(n)));
+                        }
+                        if resolved.contains(n) {
+                            return Err(format!("remote {} has more than one gh-resolved value", shown_name(n)));
+                        }
+                        resolved.push(n.clone());
+                    }
                     if !urls.iter().any(|(m, _)| m == n) {
                         urls.push((n.clone(), vec![]));
                     }
@@ -187,6 +199,9 @@ pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
         }
         let (host, target) =
             canonical_remote(&list[0]).map_err(|cause| format!("remote {}'s URL {cause}", shown_name(&name)))?;
+        if !is_plain(&name) {
+            return Err("a remote's name is not plain characters".into());
+        }
         out.push(Remote { name, host, target });
     }
     Ok(out)
@@ -1587,6 +1602,92 @@ mod tests {
                 assert!(!all.contains(leak), "{cfg}: {all}");
             }
         }
+    }
+
+    #[test]
+    fn a_remote_whose_name_is_not_plain_characters_reports_no_remotes_and_no_part_of_the_name() {
+        let long = "n".repeat(65);
+        for name in ["a:NAME", "a@NAME", "we ird", "caf\u{e9}", "a*b", long.as_str(), ""] {
+            for other in ["", "[remote \"origin\"]\nurl = https://github.com/o/r\n"] {
+                let (_d, root) = repo_with(&format!("{other}[remote \"{name}\"]\nurl = https://github.com/o/r\n"));
+                let r = inspect(&root).unwrap();
+                assert_eq!(r.remotes, Err("a remote's name is not plain characters".into()), "{name}");
+                assert!(!format!("{r:?}").contains("NAME"), "{name}: {r:?}");
+            }
+        }
+        // The control: every plain character, at the longest a name may be.
+        let plain = format!("Team_1.fork-a/{}", "n".repeat(50));
+        assert_eq!(plain.len(), 64);
+        let (_d, root) = repo_with(&format!("[remote \"{plain}\"]\nurl = https://github.com/o/r\n"));
+        assert_eq!(inspect(&root).unwrap().remotes.unwrap()[0].name, plain);
+    }
+
+    #[test]
+    fn a_gh_resolved_that_is_not_one_exact_base_reports_no_remotes() {
+        let origin = "[remote \"origin\"]\nurl = https://github.com/o/r\n";
+        let other = Err("remote origin has a gh-resolved value other than base".to_string());
+        for line in [
+            "gh-resolved = p/q",
+            "gh-resolved = o/r",
+            "gh-resolved = github.com/p/q",
+            "gh-resolved = Base",
+            "gh-resolved = BASE",
+            "gh-resolved = \"base \"",
+            "gh-resolved = \" base\"",
+            "gh-resolved = based",
+            "gh-resolved =",
+            "gh-resolved = \"\"",
+            "gh-resolved",
+            "GH-Resolved = p/q",
+            "gh-resolved = base\ngh-resolved = p/q",
+            "gh-resolved = p/q\ngh-resolved = base",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{line}\n"));
+            assert_eq!(inspect(&root).unwrap().remotes, other, "{line}");
+        }
+        // Twice is refused even when both say `base`, in one section or two.
+        for twice in [
+            "gh-resolved = base\ngh-resolved = base\n",
+            "gh-resolved = base\n[remote \"origin\"]\ngh-resolved = base\n",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{twice}"));
+            let got = inspect(&root).unwrap().remotes;
+            assert_eq!(got, Err("remote origin has more than one gh-resolved value".into()), "{twice}");
+        }
+        // Any remote, on any host, and a name that is not plain characters is not shown.
+        let (_d, root) =
+            repo_with(&format!("{origin}[remote \"we ird\"]\nurl = git@example.com:a/b\ngh-resolved = p/q\n"));
+        let got = inspect(&root).unwrap().remotes;
+        assert_eq!(got, Err("remote a remote has a gh-resolved value other than base".into()));
+        // The controls: one exact `base`, one on each of two remotes, and the key outside a remote.
+        for (cfg, n) in [
+            (format!("{origin}gh-resolved = base\n"), 1),
+            (format!("{origin}gh-resolved = \"base\" ; set by gh\n"), 1),
+            (
+                format!(
+                    "{origin}gh-resolved = base\n[remote \"b\"]\nurl = https://github.com/o/r\ngh-resolved = base\n"
+                ),
+                2,
+            ),
+            (format!("{origin}[branch \"main\"]\ngh-resolved = p/q\n"), 1),
+        ] {
+            let (_d, root) = repo_with(&cfg);
+            assert_eq!(inspect(&root).unwrap().remotes.map(|l| l.len()), Ok(n), "{cfg}");
+        }
+        // The worktree's file counts with the common one.
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let common = file("config", &format!("{origin}gh-resolved = base\n"));
+        let own = |v: &str| file("config.worktree", &format!("[remote \"origin\"]\ngh-resolved = {v}\n"));
+        assert_eq!(remotes(&[common.clone(), own("p/q")]), other);
+        assert_eq!(
+            remotes(&[common, own("base")]),
+            Err("remote origin has more than one gh-resolved value".to_string())
+        );
     }
 
     #[test]

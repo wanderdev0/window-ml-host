@@ -213,7 +213,9 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
     - any `include` or `includeIf`;
     - a `url.*.insteadOf` or `pushInsteadOf`;
     - a `remote.<n>.pushurl`;
+    - a `remote.<n>.gh-resolved` whose value is not exactly `base`, or more than one of them on a remote;
     - a remote with more than one URL;
+    - a remote whose name is not plain characters;
     - a config it cannot read;
     - a URL that is longer than 2048 characters, or outside printable ASCII;
     - a percent-escape, another port, or a path that is not exactly two segments;
@@ -356,7 +358,9 @@ with `SecretUnavailable` and the program never runs. The child gets `GH_TOKEN`, 
 directory under its `$TMPDIR` (none of the person's gh config is read), `GH_PROMPT_DISABLED=1`,
 `GH_NO_UPDATE_NOTIFIER=1` and `GH_TELEMETRY=0`, and the call's proxy in `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
 `http_proxy`, `ALL_PROXY` and `all_proxy` (`http://127.0.0.1:<port>`), with `NO_PROXY` and `no_proxy` empty. The token
-never crosses the protocol.
+never crosses the protocol. The child also gets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, which a call
+cannot set: a git it runs reads the repository's own config and no other, so the person's global identity,
+`safe.directory` and URL rewrites do not apply inside a credentialed call.
 
 The host starts a CONNECT proxy for the call on `127.0.0.1:<ephemeral>` (`src/proxy.rs`) and closes it before `done`.
 On Linux the call has no network of its own (`--unshare-net`): the proxy listens on a unix socket bound into the

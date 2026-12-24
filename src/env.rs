@@ -279,6 +279,7 @@ mod tests {
             // a credentialed call's host, token, config and route (#1538's finding (c))
             "GH_TOKEN",
             "GH_HOST",
+            "GH_REPO",
             "GH_CONFIG_DIR",
             "GH_ENTERPRISE_TOKEN",
             "gh_token",
@@ -336,7 +337,9 @@ mod tests {
     fn the_base_carries_only_the_whitelist() {
         let host = |k: &str| match k {
             "HOME" => Some("/home/u".to_string()),
-            "AWS_SECRET_ACCESS_KEY" | "SSH_AUTH_SOCK" | "OPENAI_API_KEY" | "PAGER" => Some("leak".into()),
+            "AWS_SECRET_ACCESS_KEY" | "SSH_AUTH_SOCK" | "OPENAI_API_KEY" | "PAGER" | "GH_REPO" | "GH_HOST" => {
+                Some("leak".into())
+            }
             _ => None,
         };
         let env = build(&host, "/usr/bin:/bin", "/tmp/c1", &CallEnv::default(), &NoSecrets).unwrap();

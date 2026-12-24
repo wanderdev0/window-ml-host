@@ -187,10 +187,12 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   noted, not closed.
 - **A client that ignores the proxy env fails closed.** The profile allows `localhost:<proxy port>` and nothing else,
   so such a client does not work; that is by design, not a gap. The env only routes.
-- **git started by gh inherits the profile**: the proxy, `GH_TOKEN` in its env, no credential helper (the person's
-  global config is not given one here), so git over https is anonymous and over ssh fails (`~/.ssh` stays unreadable,
-  `ssh` is not in the exec set). `gh repo clone` into a root fails at `.git/hooks`, the protected names rule (measured
-  with gh 2.103.0 and git 2.56.0). git's exec path is trusted as `git --exec-path` reports it; an in-root git is skipped.
+- **git started by gh inherits the profile**: the proxy, `GH_TOKEN` in its env, and the repository's own config as its
+  only config file (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), so the person's global identity,
+  `safe.directory`, URL rewrites and credential helper do not apply. git over https is anonymous and over ssh fails
+  (`~/.ssh` stays unreadable, `ssh` is not in the exec set). `gh repo clone` into a root fails at `.git/hooks`, the
+  protected names rule (measured with gh 2.103.0 and git 2.56.0). git's exec path is trusted as `git --exec-path`
+  reports it; an in-root git is skipped.
 - **The keychain is held by the credentialed profile's EXEC rule** (program-only: `/usr/bin/security` is not in the
   set). The `~/Library/Keychains` read deny is the backup against a plain file read; securityd ignores the path deny.
 - **The token fetch can block the session for up to 30 s** (`credential::TOKEN_TIMEOUT`) if a Keychain dialog fires.

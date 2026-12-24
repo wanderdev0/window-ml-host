@@ -1278,6 +1278,7 @@ impl Session {
             envmap.insert(g.provider.token_env.into(), token);
             envmap.insert(g.provider.config_env.into(), config_dir.to_string_lossy().into_owned());
             envmap.extend(g.provider.fixed_env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            envmap.extend(credential::GIT_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             // The call's one way out (src/proxy.rs): the profile allows only this port, and the env routes to it. On
             // Linux the proxy is a unix socket bound into the sandbox, which the call's forwarder serves on this port.
             let started = if cfg!(target_os = "linux") {

@@ -251,6 +251,10 @@ fn token_from(b: &[u8]) -> Option<String> {
     (!s.is_empty() && s.len() <= MAX_TOKEN && s.bytes().all(|c| c.is_ascii_graphic())).then(|| s.to_string())
 }
 
+/// What every credentialed call's environment holds for the git its program runs: the repository's own config, which
+/// the host reads for the facts, is the only config file git reads. A call may not set either name (src/env.rs).
+pub const GIT_ENV: &[(&str, &str)] = &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
+
 /// What a credentialed `gh` may exec beside its own chain: `git`, the first on the call's PATH as gh finds it, and from
 /// git's exec path `git` itself (how git runs its own subcommands) and the https remote helpers. Missing pieces are left
 /// out, so a call that runs no git still starts; git over ssh stays impossible (no `ssh`, `~/.ssh` unreadable). A git

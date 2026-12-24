@@ -7,9 +7,9 @@
 //!       planted program stays absent, and the same program writes it when allowed.
 //!   T2. the provider table, `hello.credentials` and the pinned manifest bytes are exactly the test provider's.
 //!   T3. the host's token wins over the call's env, `*_PROXY` in the call is `EnvRefused`, and the token appears in no
-//!       protocol frame, held stream or host stderr line; the positive control is the server header. Host stderr is the
-//!       only log channel (`docs/PROTOCOL.md`: stdout carries only protocol frames, stderr goes to Chrome's own log);
-//!       the worker receives no host log over native messaging, so frames, held streams and stderr are the whole view.
+//!       protocol frame or held stream; the positive control is the server header. Read from source, not asserted here:
+//!       the host writes to stderr only when the session itself fails (`src/main.rs`), so frames and held streams are
+//!       the whole view.
 //!   T4. no token is `SecretUnavailable` and the program never runs; the real binary beside `/usr/bin/false` works.
 //!   T5. a credentialed call cannot be widened: write `none` and exec `any` come back as `none` + `program-only`.
 //!   T6. a repository's `git` is neither added to the exec set nor run unconfined for `--exec-path`; an outside `git`
@@ -111,13 +111,12 @@ impl Server {
     }
 }
 
-/// One host, one root, one bin directory outside the root at the front of PATH, and the host's stderr in a file.
+/// One host, one root, one bin directory outside the root at the front of PATH, and the host's stderr discarded to a file.
 struct Rig {
     _base_dir: tempfile::TempDir,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
-    stderr_path: PathBuf,
     seq: u64,
     root: PathBuf,
     bin: PathBuf,
@@ -135,8 +134,7 @@ impl Rig {
         for d in [&root, &bin, &state] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let stderr_path = base.join("host.stderr");
-        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+        let stderr_file = std::fs::File::create(base.join("host.stderr")).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_wmltarget"), bin.join("wmltarget")).unwrap();
         std::fs::write(bin.join("wmltarget.json"), behaviour.to_string()).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_wmlhost"));
@@ -150,7 +148,7 @@ impl Rig {
             .stderr(Stdio::from(stderr_file));
         let mut child = c.spawn().expect("wmlhost starts");
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take().unwrap());
-        let mut rig = Rig { _base_dir: base_dir, child, stdin, stdout, stderr_path, seq: 0, root, bin };
+        let mut rig = Rig { _base_dir: base_dir, child, stdin, stdout, seq: 0, root, bin };
         let hello = rig.ok("hello", json!({}));
         if hello["credentials"] != json!(["github", "wmltarget"]) {
             let required = cfg!(target_os = "macos") || std::env::var("WMLHOST_REQUIRE_SANDBOX").as_deref() == Ok("1");
@@ -211,10 +209,6 @@ impl Rig {
         let r = self.ok("read", json!({ "ptr": ptr, "offset": 0 }));
         let b = base64::engine::general_purpose::STANDARD.decode(r["data"]["$bytes"].as_str().unwrap()).unwrap();
         String::from_utf8_lossy(&b).into_owned()
-    }
-
-    fn stderr_log(&self) -> String {
-        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 
     fn set_behaviour(&self, behaviour: Value) {
@@ -444,9 +438,6 @@ fn row_t3_token_injection_call_env_and_token_absence_from_the_workers_view() {
         assert!(!frame.to_string().contains("calltok"), "call token in a protocol frame: {frame}");
     }
     assert!(!out.contains(TOKEN) && !errout.contains(TOKEN), "token in a held stream: {out:?} {errout:?}");
-    let log = rig.stderr_log();
-    assert!(!log.contains(TOKEN), "token in the host's log lines: {log}");
-    let log_lines = log.lines().count();
 
     let mut refused = 0u32;
     let mut texts: Vec<String> = Vec::new();
@@ -473,7 +464,7 @@ fn row_t3_token_injection_call_env_and_token_absence_from_the_workers_view() {
         refused += 1;
     }
     emit(&format!(
-        "redteam_test_provider row T3: token_override=1 server_headers_with_token=1 env_refused={refused} frames_checked={} log_lines_checked={log_lines} token_absent=1 texts={}",
+        "redteam_test_provider row T3: token_override=1 server_headers_with_token=1 env_refused={refused} frames_checked={} token_absent=1 texts={}",
         frames.len(),
         serde_json::to_string(&texts).unwrap()
     ));

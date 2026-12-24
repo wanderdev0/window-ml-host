@@ -286,7 +286,7 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     `.git-credentials` and `.pgpass` (not the templates, which stay writable unless a held name resolves to one, as
     above), and on each root-top hardlink to one.
     On Linux a root-top held file is a bind mount of `/dev/null`: a rename or unlink fails with EBUSY and a write with
-    EROFS. A deeper dotenv file on Linux is readable anyway (the gap above). Naming a file re-allows its READ only,
+    EACCES, as a read does. A deeper dotenv file on Linux is readable anyway (the gap above). Naming a file re-allows its READ only,
     never a write: on Linux the named file, and a root-top secret the naming opens with it (a hardlink to its inode, a
     held-name link's target), is bound back read-only over the root's writable bind, so a write fails with EROFS.
     FIXED 2026-11-24: before, Linux left a named root-top secret unmasked inside the writable bind, and a call that

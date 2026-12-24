@@ -29,7 +29,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | | macOS (Seatbelt, `sandbox-exec -p`) | Linux (bubblewrap + Landlock) |
 | --- | --- | --- |
 | Read | everything, except credential stores | the same |
-| Write, absent envelope (today's floor) | the workspace roots, its own `$TMPDIR`, `/dev/null`, `/dev/std{out,err}`, `/dev/fd/*` | the same via bwrap binds; the documented gap stays (a protected name created during the call is writable) |
+| Write, absent envelope (today's floor) | the workspace roots, its own `$TMPDIR`, `/dev/null`, `/dev/std{out,err}`, `/dev/fd/*` | the same via bwrap binds, and each call gets its own `/dev`: what a call may create there is gone with the call and never visible to the host or another call; the documented gap stays (a protected name created during the call is writable) |
 | Write (`write: "roots"`) | the same roots and tmp, with a NAME-IMMUTABLE top level (below) | the same via Landlock: name-immutable top level, protected names never granted (below) |
 | Write (`write: "none"`) | its own `$TMPDIR` and the `/dev/*` exceptions only | the same |
 | Network | nothing, loopback included | nothing (`--unshare-net`) |

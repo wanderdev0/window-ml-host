@@ -1598,6 +1598,148 @@ fn exec_program_only_lets_the_call_run_only_its_program() {
     h.close();
 }
 
+// --- /dev/null: writable under every envelope, and nothing else in /dev ---
+
+/// The envelopes a call may ask for, each of which Landlock holds on Linux. Today's write floor under a program-only
+/// exec is a credentialed call\'s alone, and has its row with those.
+const NARROWED: [(&str, &str); 4] =
+    [("roots", "any"), ("roots", "program-only"), ("none", "any"), ("none", "program-only")];
+
+/// Whether this machine holds a narrowed envelope, which CI must.
+fn holds_envelopes(h: &mut Host) -> bool {
+    let holds = h.sandbox_available() && (cfg!(target_os = "macos") || landlock_abi(h).is_some());
+    let required = std::env::var("WMLHOST_REQUIRE_SANDBOX").as_deref() == Ok("1");
+    assert!(holds || !required, "WMLHOST_REQUIRE_SANDBOX set, but no Landlock holds an envelope here");
+    if !holds {
+        eprintln!("no narrowed envelope can be held here; the row is not checked");
+    }
+    holds
+}
+
+#[test]
+fn dev_null_is_written_and_read_under_every_envelope() {
+    let (_d, r) = root();
+    let mut h = Host::start();
+    if !holds_envelopes(&mut h) {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    // bash's own redirections, so the script runs where no other program may.
+    let script = "echo x >/dev/null && echo wrote\n\
+                  echo x >>/dev/null && echo appended\n\
+                  exec 3<>/dev/null && echo both\n\
+                  read -r l </dev/null; echo \"read=$? [$l]\"";
+    for (write, exec) in NARROWED {
+        let args = json!({ "argv": ["bash", "-c", script], "cwd": r });
+        let (_, d) = run_envelope(&mut h, args, json!({ "write": write, "exec": exec }));
+        let out = text(&h.read_all(&d["stdout"]));
+        assert_eq!(out, "wrote\nappended\nboth\nread=1 []\n", "{write}, {exec}: {}", err_of(&mut h, &d));
+    }
+    h.close();
+}
+
+/// A call's stderr, empty when it wrote none.
+fn err_of(h: &mut Host, d: &Value) -> String {
+    if d["stderr"]["ptr"].is_string() { text(&h.read_all(&d["stderr"])) } else { String::new() }
+}
+
+#[test]
+fn nothing_else_in_dev_is_written_created_removed_or_renamed() {
+    let (_d, r) = root();
+    let mut h = Host::start();
+    if !holds_envelopes(&mut h) {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let script = "for f in /dev/zero /dev/random /dev/wmlhost-new /dev/null/x; do\n\
+                    (echo x >$f) 2>/dev/null; echo \"$f=$?\"\n\
+                  done";
+    for (write, exec) in NARROWED {
+        let args = json!({ "argv": ["bash", "-c", script], "cwd": r });
+        let (_, d) = run_envelope(&mut h, args, json!({ "write": write, "exec": exec }));
+        let out = text(&h.read_all(&d["stdout"]));
+        assert_eq!(out, "/dev/zero=1\n/dev/random=1\n/dev/wmlhost-new=1\n/dev/null/x=1\n", "{write}, {exec}");
+    }
+    // The names themselves, which on Linux are entries of the call's own /dev.
+    if cfg!(target_os = "linux") {
+        let script = "rm -f /dev/null; echo rm=$?; mv /dev/null /dev/moved; echo mv=$?; ln /dev/null /dev/linked; \
+                      echo ln=$?; mkdir /dev/dir; echo mkdir=$?; [ -c /dev/null ] && echo still";
+        for write in ["roots", "none"] {
+            let args = json!({ "argv": ["bash", "-c", script], "cwd": r });
+            let (_, d) = run_envelope(&mut h, args, json!({ "write": write, "exec": "any" }));
+            let out = text(&h.read_all(&d["stdout"]));
+            assert_eq!(out, "rm=1\nmv=1\nln=1\nmkdir=1\nstill\n", "{write}: {}", err_of(&mut h, &d));
+        }
+    }
+    h.close();
+}
+
+/// Four opens of each named file, one line an open: `<n> read=<status> [<line>]`, then `write`, `append` and `both`. The
+/// messages go to stderr. bash's own redirections, so it runs where no other program may.
+const OPENS: &str = "n=0; for f in \"$@\"; do n=$((n+1))\n\
+                       l=; { read -r l <\"$f\"; } ; echo \"$n read=$? [$l]\"\n\
+                       (echo NEW >\"$f\"); echo \"$n write=$?\"\n\
+                       (echo NEW >>\"$f\"); echo \"$n append=$?\"\n\
+                       (exec 3<>\"$f\"); echo \"$n both=$?\"\n\
+                     done";
+
+/// On Linux a held file is a bind of `/dev/null`, the node the floor makes writable. The bind is `nodev`, so no open of
+/// it succeeds; and whatever an open did, the file's own bytes are what must neither change nor be read. The fourth file
+/// is held by nothing: it reads under every envelope and is written wherever the envelope writes the root.
+#[test]
+fn a_held_file_is_neither_changed_nor_read_through_the_node_that_stands_in_for_it() {
+    let (_d, r) = root();
+    let (_e, home) = root();
+    let held = [r.join(".env"), r.join("hidden.txt"), home.join(".netrc")];
+    let free = r.join("free.txt");
+    for f in &held {
+        std::fs::write(f, "KEPT-BYTES\n").unwrap();
+    }
+    let quoted: Vec<String> = held.iter().chain([&free]).map(|f| format!("'{}'", f.display())).collect();
+    let (_b, bin) = fake_program("gh", &format!("set -- {}\n{OPENS}", quoted.join(" ")));
+    let mut h = Host::start_with_env(&[("HOME", home.to_str().unwrap())]);
+    if !holds_envelopes(&mut h) {
+        return h.close();
+    }
+    configure_with(&mut h, &r, &bin, true);
+    let hide = json!([{ "id": "h1", "effect": "hide", "pattern": r.join("hidden.txt") }]);
+    let bash = json!({ "argv": ["bash", "-c", OPENS, "bash", held[0], held[1], held[2], free], "cwd": r,
+                       "hideList": hide, "pathArgs": [] });
+    let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+    let gh = json!({ "argv": ["gh", "api", "/x"], "cwd": r, "hideList": hide, "credential": cred });
+    // Each envelope a call may ask for, the floor with none, and a credentialed call, which writes the roots.
+    let mut calls = vec![("no envelope".to_string(), &bash, None, true), ("credentialed".to_string(), &gh, None, true)];
+    for (write, exec) in NARROWED {
+        let envelope = json!({ "write": write, "exec": exec });
+        calls.push((format!("{write}, {exec}"), &bash, Some(envelope), write == "roots"));
+    }
+    for (name, args, envelope, writes) in calls {
+        std::fs::write(&free, "FREE-BYTES\n").unwrap();
+        let (_, d) = match envelope {
+            Some(e) => run_envelope(&mut h, args.clone(), e),
+            None => h.run(args.clone()),
+        };
+        let (out, err) = (text(&h.read_all(&d["stdout"])), err_of(&mut h, &d));
+        let w = if writes { 0 } else { 1 };
+        let mut want: String =
+            (1..=3).map(|n| format!("{n} read=1 []\n{n} write=1\n{n} append=1\n{n} both=1\n")).collect();
+        want += &format!("4 read=0 [FREE-BYTES]\n4 write={w}\n4 append={w}\n4 both={w}\n");
+        assert_eq!(out, want, "{name}: {err}");
+        for f in &held {
+            assert_eq!(std::fs::read(f).unwrap(), b"KEPT-BYTES\n", "{name}: {}: {err}", f.display());
+        }
+        let after = if writes { "NEW\nNEW\n" } else { "FREE-BYTES\n" };
+        assert_eq!(std::fs::read_to_string(&free).unwrap(), after, "{name}: {err}");
+        if cfg!(target_os = "linux") {
+            for f in &held {
+                let refused = format!("{}: Permission denied", f.display());
+                assert_eq!(err.matches(&refused).count(), 4, "{name}: {err}");
+            }
+        }
+    }
+    h.close();
+}
+
 #[test]
 fn an_absent_envelope_is_todays_floor_and_done_says_so() {
     let (_d, r) = root();
@@ -2699,9 +2841,11 @@ fn own_group(script: &str) -> Child {
     Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap()
 }
 
-/// SIGKILL to a group this test started, and its reaping.
+/// SIGKILL to a group this test started, and its reaping. By the syscall: procps 4.0.2's `kill -KILL -<group>` reads a
+/// group id that starts with 1 as -1, which is every process.
 fn kill_group(mut c: Child) {
-    let _ = Command::new("kill").args(["-KILL", &format!("-{}", c.id())]).status();
+    let group = i32::try_from(c.id()).ok().and_then(rustix::process::Pid::from_raw).unwrap();
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     let _ = c.wait();
 }
 
@@ -3823,6 +3967,23 @@ fn killing_a_linux_calls_forwarder_leaves_no_route_out() {
             "the second phase ran, so the two negatives are not vacuous: {out}"
         );
     }
+    h.close();
+}
+
+#[test]
+fn a_program_a_credentialed_call_runs_opens_dev_null() {
+    let (_d, r) = root();
+    // git opens /dev/null for reading and writing before it does anything else.
+    let (_b, bin) = fake_program("gh", "git --version");
+    let mut h = Host::start();
+    if !holds_envelopes(&mut h) {
+        return h.close();
+    }
+    configure_with(&mut h, &r, &bin, true);
+    let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+    let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred }));
+    let out = text(&h.read_all(&d["stdout"]));
+    assert!(out.starts_with("git version "), "{out}{}", err_of(&mut h, &d));
     h.close();
 }
 

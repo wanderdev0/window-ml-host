@@ -46,25 +46,10 @@ const DENY_NAMES: &[&str] = &[
     "SHELL",
     "PAGER",
     "MANPAGER",
-    "GIT_PAGER",
     "EDITOR",
     "VISUAL",
-    "GIT_EDITOR",
-    "GIT_SEQUENCE_EDITOR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_ASKPASS",
     "SSH_ASKPASS",
-    "GIT_PROXY_COMMAND",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_EXTERNAL_TOOL",
+    "GITPERLLIB",
     "BASH_ENV",
     "ENV",
     "ZDOTDIR",
@@ -109,22 +94,22 @@ const DENY_NAMES: &[&str] = &[
     "LD_LIBRARY_PATH",
 ];
 
-/// Prefixes a call may never set: the dynamic loaders, git's config injection and tracing (which writes to a path it
-/// names), npm's config, exported shell functions, and what points a credentialed program at another host, token,
-/// config or trust store (`GH_*`, `GITHUB_*`, `SSL_CERT_*`; the host sets gh's own, [`crate::credential`]).
-const DENY_PREFIXES: &[&str] = &[
-    "LD_",
-    "DYLD_",
-    "GIT_CONFIG",
-    "GIT_TRACE",
-    "NPM_CONFIG_",
-    "BASH_FUNC_",
-    "MALLOC",
-    "SSH_",
-    "GPG_",
-    "GH_",
-    "GITHUB_",
-    "SSL_CERT_",
+/// Prefixes a call may never set: the dynamic loaders, npm's config, exported shell functions, and what points a
+/// credentialed program at another host, token, config or trust store (`GH_*`, `GITHUB_*`, `SSL_CERT_*`; the host sets
+/// gh's own, [`crate::credential`]). `GIT_*` is refused but for [`GIT_ALLOWED`].
+const DENY_PREFIXES: &[&str] =
+    &["LD_", "DYLD_", "NPM_CONFIG_", "BASH_FUNC_", "MALLOC", "SSH_", "GPG_", "GH_", "GITHUB_", "SSL_CERT_"];
+
+/// The `GIT_` names a call may set, spelled exactly so: who a commit is by and when, and whether git prompts on a
+/// terminal, which a call has none of. Every other `GIT_` name is refused, in any case, one of a later git included.
+const GIT_ALLOWED: &[&str] = &[
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_TERMINAL_PROMPT",
 ];
 
 /// Suffixes a call may never set: every proxy (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, …), which would route a
@@ -197,7 +182,8 @@ pub fn check_call_env(env: &serde_json::Map<String, Value>, store: &dyn SecretSt
 /// Whether a call may never set `name`.
 pub fn denied(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
-    DENY_NAMES.contains(&up.as_str())
+    (up.starts_with("GIT_") && !GIT_ALLOWED.contains(&name))
+        || DENY_NAMES.contains(&up.as_str())
         || DENY_PREFIXES.iter().any(|p| up.starts_with(p))
         || DENY_SUFFIXES.iter().any(|x| up.ends_with(x))
 }
@@ -297,6 +283,43 @@ mod tests {
             let r = check(json!({ n: "x" }));
             assert!(matches!(r, Err(EnvError::Refused(_)) | Err(EnvError::Bad(_))), "{n}: {r:?}");
         }
+    }
+
+    /// The `GIT_` names of git 2.56.0, one a line: those its man pages name and those its binary holds.
+    const GIT_NAMES: &str = include_str!("../tests/fixtures/git-env-names.txt");
+
+    #[test]
+    fn a_call_sets_seven_git_names_and_no_other() {
+        let allowed = [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+            "GIT_TERMINAL_PROMPT",
+        ];
+        assert_eq!(GIT_ALLOWED, allowed);
+        for n in allowed {
+            assert_eq!(check(json!({ n: "x" })).map(|e| e.plain.len()), Ok(1), "{n}");
+            assert!(!check(json!({ n: "x" })).is_ok_and(|e| is_free(&e)), "{n} is allowed, and still not free");
+        }
+        let names: Vec<&str> = GIT_NAMES.lines().collect();
+        assert!(names.len() > 200 && allowed.iter().all(|a| names.contains(a)), "{} names", names.len());
+        let refused = |n: &str| assert_eq!(check(json!({ n: "x" })), Err(EnvError::Refused(n.into())), "{n}");
+        for n in names.iter().filter(|n| !allowed.contains(n)) {
+            assert!(n.starts_with("GIT_"), "{n}");
+            refused(n);
+            refused(&n.to_lowercase());
+        }
+        // A name no git has yet, the prefix alone, another spelling of an allowed name, and one that only begins like it.
+        for n in ["GIT_NOT_YET_A_NAME", "GIT_", "git_author_name", "Git_Terminal_Prompt", "GIT_AUTHOR_NAME_FILE"] {
+            refused(n);
+        }
+        // Without the underscore it is no `GIT_` name; one such name is on the list by itself.
+        refused("GITPERLLIB");
+        refused("gitperllib");
+        assert!(check(json!({ "GITLAB_CI": "x" })).is_ok());
     }
 
     #[test]

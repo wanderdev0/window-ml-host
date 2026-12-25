@@ -3396,6 +3396,108 @@ fn a_tilde_ssh_config_operand_is_judged_at_its_real_path() {
     h.close();
 }
 
+/// A program that git's own global config names is a child of git, so a program-only call cannot start it, whichever
+/// file in the home directory names it. The same call with `exec: "any"`, and with no envelope, starts it: the config
+/// was read and its program works, so the refusal is the exec bound's.
+#[test]
+fn a_program_only_git_call_starts_no_program_its_global_config_names() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for config in [".gitconfig", ".config/git/config"] {
+        let (_d, base) = root();
+        let (home, r) = (base.join("home"), base.join("ws/repo"));
+        for d in [home.join(".config/git"), home.join("bin"), r.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Each says on stderr that it ran, which git passes on: a call that may write nothing can still be seen to run it.
+        for name in ["clean", "gpg"] {
+            let p = home.join("bin").join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho {name}-ran >&2\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The repository is made before the config exists, by a git that reads no global config.
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(&r)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", text(&o.stderr));
+            text(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(r.join("a"), "a").unwrap();
+        git(&["add", "a"]);
+        // A commit that carries a signature, which `log.showSignature` hands to `gpg.program`.
+        let who = "A <a@example.com> 1700000000 +0000";
+        let commit = format!(
+            "tree {}\nauthor {who}\ncommitter {who}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n eA==\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            git(&["write-tree"])
+        );
+        std::fs::write(base.join("commit"), commit).unwrap();
+        let id = git(&["hash-object", "-t", "commit", "-w", base.join("commit").to_str().unwrap()]);
+        git(&["update-ref", "HEAD", &id]);
+        // Stale stat data makes `git status` read the file again, through its clean filter.
+        std::fs::File::options()
+            .write(true)
+            .open(r.join("a"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        std::fs::write(home.join("attributes"), "* filter=named\n").unwrap();
+        std::fs::write(
+            home.join(config),
+            format!(
+                "[core]\n\tattributesFile = {0}/attributes\n[filter \"named\"]\n\tclean = {0}/bin/clean\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {0}/bin/gpg\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+
+        let mut h = Host::start_with_env(&[
+            ("HOME", home.to_str().unwrap()),
+            ("-XDG_CONFIG_HOME", ""),
+            ("-GIT_CONFIG_GLOBAL", ""),
+        ]);
+        if !holds_envelopes(&mut h) {
+            return h.close();
+        }
+        h.ok("configure", json!({ "roots": [r] }));
+        for (argv, ran) in
+            [(json!(["git", "status", "--short"]), "clean-ran"), (json!(["git", "log", "-1"]), "gpg-ran")]
+        {
+            let call = json!({ "argv": argv, "cwd": r });
+            let mut started = |envelope: Option<(&str, &str)>| {
+                let (_, d) = match envelope {
+                    Some((write, exec)) => run_envelope(&mut h, call.clone(), json!({ "write": write, "exec": exec })),
+                    None => h.run(call.clone()),
+                };
+                let said = text(&h.read_all(&d["stdout"])) + &text(&h.read_all(&d["stderr"]));
+                eprintln!("{config} {argv} {envelope:?}: code {} said {said:?}", d["code"]);
+                (said.contains(ran), d["code"].clone(), said)
+            };
+            for control in [None, Some(("none", "any")), Some(("roots", "any"))] {
+                let (ran, _, said) = started(control);
+                assert!(ran, "{config}: {argv} under {control:?} did not start the program its config names: {said}");
+            }
+            for write in ["none", "roots"] {
+                let (ran, code, said) = started(Some((write, "program-only")));
+                assert_eq!(code, 0, "{config}: {argv} under write {write:?}: git itself did not run: {said}");
+                if argv[1] == "log" {
+                    assert!(
+                        said.contains(&format!("commit {id}")) && said.contains("signed"),
+                        "no commit shown: {said}"
+                    );
+                }
+                assert!(!ran, "{config}: {argv} under write {write:?}, program-only, started it: {said}");
+                assert!(said.contains("cannot exec"), "{config}: {argv}: git did not try to start it: {said}");
+            }
+        }
+        h.close();
+    }
+}
+
 // --- macOS's git launcher: the host runs the git behind it (src/launcher.rs) ---
 
 /// `/usr/bin/git` by its path, so the row is about the launcher whichever git is first on PATH. The facts name both

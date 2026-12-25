@@ -1020,6 +1020,27 @@ fn deny_write_regexes() -> Vec<String> {
     protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect()
 }
 
+/// SBPL filters for the names of the directories that hold protected names, which a call neither makes nor removes on
+/// macOS: `.git` at any depth, `modules`, `worktrees` and each entry of theirs inside a `.git`, nested ones included, and
+/// `.config` at a root's top and in the home directory (deeper, `.config` is a name packages use and git does not read).
+fn containing_names(plan: &Plan) -> Vec<String> {
+    let kept = format!("({}|{})", ci("modules"), ci("worktrees"));
+    let entry = re(&format!("/{}/({kept}/(.+/)?)?{kept}(/[^/]+)?$", ci(".git")));
+    // A submodule's branch may be named `modules/x`: its ref and log are regular files, and stay git's to write.
+    let refs = re(&format!("/{}/.+/({}|{})/", ci(".git"), ci("refs"), ci("logs")));
+    let not_a_ref = format!("(require-any (require-not (vnode-type REGULAR-FILE)) (require-not {refs}))");
+    let mut out = vec![re(&format!("/{}$", ci(".git"))), format!("(require-all {entry} {not_a_ref})")];
+    let mut tops = plan.roots.clone();
+    if let Some(home) = &plan.home {
+        tops.push(home.clone());
+        tops.extend(std::fs::canonicalize(home));
+    }
+    tops.sort();
+    tops.dedup();
+    out.extend(tops.iter().map(|t| re(&format!("^{}/{}$", ci(&t.to_string_lossy()), ci(".config")))));
+    out
+}
+
 /// A regex fragment matching `s` literally and case-insensitively (macOS filesystems are case-insensitive, and
 /// Seatbelt's regexes are not).
 fn ci(s: &str) -> String {
@@ -1183,6 +1204,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     // Renaming `.git` or `.config` itself is an unlink of that path; with this, neither can be moved away and back.
     let within: Vec<String> = PROTECTED_WITHIN.iter().map(|(dir, _)| re(&format!("/{}$", ci(dir)))).collect();
     p.push(format!("(deny file-write-unlink {})", within.join(" ")));
+    // A rename is checked on the name it makes and not on what the directory holds, so the names that hold protected
+    // ones are not made either, nor removed.
+    p.push(format!("(deny file-write-create file-write-unlink {})", containing_names(plan).join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is
     // checked on the name being made and `file-write-unlink` on the name going away (or the rename's
@@ -1729,10 +1753,8 @@ mod tests {
         assert!(rules.write_trees.contains(&root.path().to_path_buf()), "today writes the root itself");
         assert!(rules.write_trees.contains(&tmp.path().to_path_buf()));
         let p = seatbelt_profile(&today);
-        assert!(
-            !p.contains("file-write-create"),
-            "today's Seatbelt profile does not withhold create at the top level: {p}"
-        );
+        let top = re(&format!("^{}/[^/]+$", ci(&root.path().to_string_lossy())));
+        assert!(!p.contains(&top), "today's Seatbelt profile does not withhold create at the top level: {p}");
 
         // write: roots is a SUBSET of today: name-immutable top level, directories only below it
         let roots = Plan { write: WriteScope::Roots, ..today.clone() };
@@ -1754,7 +1776,6 @@ mod tests {
         assert!(!rules.write_trees.iter().any(|p| p.ends_with("stale")), "a dangling symlink is never granted");
         // the same universal on Seatbelt: create and unlink of a name directly under a root are denied
         let p = seatbelt_profile(&roots);
-        let top = re(&format!("^{}/[^/]+$", ci(&root.path().to_string_lossy())));
         assert!(p.contains(&format!("(deny file-write-create {top})")), "missing create deny: {p}");
         assert!(p.contains(&format!("(deny file-write-unlink {top})")), "missing unlink deny: {p}");
     }
@@ -2114,6 +2135,28 @@ mod tests {
             let rules = landlock_rules(&pl, 4);
             assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
             assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn seatbelt_makes_no_directory_that_holds_protected_names_whatever_a_show_allows() {
+        let home = PathBuf::from("/home/u");
+        for write in [WriteScope::Today, WriteScope::Roots] {
+            let pl = Plan { write, home: Some(home.clone()), ..plan() };
+            let show = hides(vec![entry("s", Effect::Show, "/w/proj/.claude/x")]);
+            for p in [seatbelt_profile(&pl), seatbelt_profile_with(&pl, &show)] {
+                let line = line_of(&p, "(deny file-write-create file-write-unlink ");
+                let text = p.lines().nth(line).unwrap();
+                for (dir, _) in PROTECTED_WITHIN {
+                    assert!(text.contains(&ci(dir).replace('\\', "\\\\")), "{dir}: {text}");
+                }
+                for top in pl.roots.iter().chain([&home]) {
+                    let want = re(&format!("^{}/{}$", ci(&top.to_string_lossy()), ci(".config")));
+                    assert!(text.contains(&want), "{want}: {text}");
+                }
+                let after = p.lines().skip(line).any(|l| l.starts_with("(allow file-write"));
+                assert!(!after, "a later rule allows a write: {p}");
+            }
         }
     }
 

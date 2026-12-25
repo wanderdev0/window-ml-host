@@ -1456,6 +1456,35 @@ fn a_call_that_starts_under_a_repositorys_modules_or_worktrees_says_the_config_r
     h.close();
 }
 
+/// A repository git made is seen as one, in each form git gives a `.git`: its own directory, a linked worktree's file, a
+/// submodule's file, a detached `HEAD`.
+#[test]
+fn a_repository_git_made_is_seen_in_every_form_its_dot_git_has() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(ID).args(args).current_dir(&r).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    };
+    for repo in ["m", "o"] {
+        git(&["init", "-q", repo]);
+        git(&["-C", repo, "commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+    let from = r.join("o");
+    git(&["-C", "m", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from.to_str().unwrap(), "sub"]);
+    git(&["-C", "m", "worktree", "add", "-q", "../w"]);
+    git(&["-C", "o", "checkout", "-q", "--detach"]);
+    assert!(r.join("w/.git").is_file() && r.join("m/sub/.git").is_file());
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    for s in ["m", "w", "m/sub", "o", "m/.git"] {
+        let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r.join(s) }));
+        assert_eq!(f["repoConfigRunsCode"], false, "{s}: {f}");
+        assert_eq!(f["repo"]["reasons"], json!([]), "{s}: {f}");
+        assert!(f["repo"]["remotes"].is_array(), "{s}: {f}");
+    }
+    h.close();
+}
+
 /// The host reads a repository's config by git's own grammar; a file git would refuse is not read, so the facts say it
 /// runs code and the call asks.
 #[test]

@@ -56,9 +56,46 @@ fn in_kept_repositories(dir: &Path) -> bool {
     parts.windows(2).any(|w| same(&w[0], ".git") && (same(&w[1], "modules") || same(&w[1], "worktrees")))
 }
 
+/// The path a gitfile or a `commondir` file holds, as git reads it: the line ends come off and nothing else, so a name
+/// with a space at either end is that name.
+fn named_path(s: &str) -> &str {
+    s.trim_end_matches(['\n', '\r'])
+}
+
+/// Why the nearest `.git` answers for nothing when [`is_seen_repository`] did not see a repository in it.
+const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
+
+/// Whether the host has seen what git asks of a repository: a `HEAD` in `gitdir` that is a ref or an object id, and in
+/// `common` the directories `objects` and `refs`, each open to a search. Anything it could not look at is not seen.
+fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
+    // `x/.` resolves only where `x` is a directory this user may search, which is what git needs of the two.
+    let dir = |n: &str| std::fs::metadata(common.join(n).join(".")).is_ok_and(|m| m.is_dir());
+    reads_as_head(&gitdir.join("HEAD")) && dir("objects") && dir("refs")
+}
+
+/// Whether the file `head` starts as git's `HEAD` does: `ref:` and a name under `refs/`, or a whole object id. A
+/// symlink is not read, and nothing but a regular file is opened.
+fn reads_as_head(head: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(head).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut start = Vec::new();
+    // Git reads as much, so a name past it is not one to git either.
+    if !std::fs::File::open(head).is_ok_and(|f| f.take(255).read_to_end(&mut start).is_ok()) {
+        return false;
+    }
+    if let Some(name) = start.strip_prefix(b"ref:") {
+        return name.trim_ascii_start().starts_with(b"refs/");
+    }
+    let id = start.trim_ascii_end();
+    matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
 /// is in no repository, which the caller reports as runs-no-code: so only a `.git` that is certainly absent (NotFound)
-/// is passed over, and one that cannot be read is a repository whose config runs code.
+/// is passed over, and one that cannot be read is a repository whose config runs code. So is one the host did not see
+/// a repository in: git may pass over it and use one further up, which the host does not go looking for.
 pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     let (root, dotgit, md) = dir.ancestors().find_map(|a| {
         let p = a.join(".git");
@@ -98,7 +135,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         // A gitfile (`gitdir: <path>`): a worktree or a submodule.
         match std::fs::read_to_string(&dotgit)
             .ok()
-            .and_then(|s| s.strip_prefix("gitdir:").map(|p| p.trim().to_string()))
+            .and_then(|s| s.strip_prefix("gitdir:").map(|p| named_path(p.strip_prefix(' ').unwrap_or(p)).to_string()))
         {
             Some(p) => {
                 let p = PathBuf::from(p);
@@ -127,7 +164,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             return Some(r);
         }
         Ok(c) => {
-            let c = PathBuf::from(c.trim());
+            let c = PathBuf::from(named_path(&c));
             let c = if c.is_absolute() { c } else { gitdir.join(c) };
             match c.canonicalize() {
                 Ok(c) => c,
@@ -148,6 +185,11 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         if f.exists() {
             scan_file(&f, &trusted, &mut chain, &mut reads, &mut flag);
         }
+    }
+    if !is_seen_repository(&gitdir, &common) {
+        flag(NOT_SEEN.into());
+        r.remotes = Err(NOT_SEEN.into());
+        return Some(r);
     }
     r.git_dir = git_dir;
     r.common_dir = common.canonicalize().ok();
@@ -1269,9 +1311,51 @@ mod tests {
     fn repo_with(config: &str) -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
+        make_repository(&root.join(".git"));
         std::fs::write(root.join(".git/config"), config).unwrap();
         (d, root)
+    }
+
+    /// What git asks of a repository's directory, and no config.
+    fn make_repository(git_dir: &Path) {
+        for d in ["objects", "refs"] {
+            std::fs::create_dir_all(git_dir.join(d)).unwrap();
+        }
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn a_head_is_a_ref_or_a_whole_object_id_in_a_regular_file() {
+        let d = tempfile::tempdir().unwrap();
+        let head = d.path().join("HEAD");
+        let reads = |text: &[u8]| {
+            std::fs::write(&head, text).unwrap();
+            reads_as_head(&head)
+        };
+        let (sha1, sha256) = ("a1".repeat(20), "B2".repeat(32));
+        let long = format!("ref: refs/heads/{}\n", "n".repeat(400));
+        for ok in ["ref: refs/heads/main\n", "ref:refs/x", "ref: \t refs/heads/.invalid\n", &long, &sha1, &sha256] {
+            assert!(reads(ok.as_bytes()), "{ok:?}");
+        }
+        assert!(reads(format!("{sha1}\n").as_bytes()));
+        let far = format!("ref:{}refs/heads/main\n", " ".repeat(300));
+        for no in ["", "\n", "ref:", "ref: heads/main", "refs/heads/main", "REF: refs/x", &sha1[1..], &far, "junk"] {
+            assert!(!reads(no.as_bytes()), "{no:?}");
+        }
+        assert!(!reads(format!("{}g", &sha1[1..]).as_bytes()));
+        std::fs::remove_file(&head).unwrap();
+        assert!(!reads_as_head(&head), "absent");
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        assert!(!reads_as_head(&head), "a symlink");
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir(&head).unwrap();
+        assert!(!reads_as_head(&head), "a directory");
+    }
+
+    #[test]
+    fn a_path_file_is_read_to_its_line_end_and_no_further() {
+        assert_eq!(named_path("../..\r\n\n"), "../..");
+        assert_eq!(named_path(" a \n"), " a ");
     }
 
     #[test]
@@ -1484,7 +1568,9 @@ mod tests {
     fn a_linked_worktree_reads_the_common_config() {
         let main = tempfile::tempdir().unwrap();
         let m = main.path().canonicalize().unwrap();
+        make_repository(&m.join(".git"));
         std::fs::create_dir_all(m.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(m.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/wt\n").unwrap();
         std::fs::write(m.join(".git/config"), "[core]\nfsmonitor = /x\n").unwrap();
         std::fs::write(m.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
         let wt = tempfile::tempdir().unwrap();
@@ -1492,8 +1578,10 @@ mod tests {
         std::fs::write(w.join(".git"), format!("gitdir: {}\n", m.join(".git/worktrees/wt").display())).unwrap();
         let r = inspect(&w).unwrap();
         assert_eq!(r.root, w);
-        assert!(r.runs_code, "{:?}", r.reasons);
+        assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+        assert!(r.runs_code && r.reasons[0].starts_with("core.fsmonitor"), "{:?}", r.reasons);
     }
+
     // --- the remotes a call's repository names (window-ml PROGRAM_MANIFEST.md, "Resources") ---
 
     #[test]

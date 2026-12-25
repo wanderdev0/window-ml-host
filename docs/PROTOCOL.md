@@ -207,7 +207,11 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
   `repo` is `null`: there is no repository config to run. The person's global config is not read. For a `cwd` (or
   `repoArg`) at or below `modules` or `worktrees` in a `.git`, at any depth, it is `true` with a fixed reason: git may
-  use a repository kept there, and `repo` describes the nearest one with a `.git`.
+  use a repository kept there, and `repo` describes the nearest one with a `.git`. The nearest `.git` counts as the
+  repository only when the host has seen what git asks of one: a `HEAD` that is a ref or an object id, in a regular
+  file, and the directories `objects` and `refs`, those two through `commondir` where there is one. Anything else, and
+  anything the host could not look at, is `true` with a fixed reason. `repo` then names the directory that holds that
+  `.git`, `remotes` is `null`, and the host runs no git query of its own there.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
   is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's
@@ -222,6 +226,7 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
     - a remote with more than one URL;
     - a remote whose name is not plain characters;
     - a config it cannot read;
+    - a nearest `.git` in which it saw no repository;
     - a URL that is longer than 2048 characters, or outside printable ASCII;
     - a percent-escape, another port, or a path that is not exactly two segments;
     - a URL that carries any userinfo other than the plain ssh user `git`.
@@ -668,9 +673,10 @@ remade one included.
   git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
   work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
   `/sub/window-ml-files/` for one at `sub`. It is best effort and never fails the mount. No line is written outside a
-  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when there is no
-  `info/` (never created, so a gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not
-  a writable regular file of at most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
+  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when the host saw no
+  repository in the nearest `.git` ("spawn", `repoConfigRunsCode`); when there is no `info/` (never created, so a
+  gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not a writable regular file of at
+  most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
   `info/exclude` in an existing `info/` is created (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0644). A remount never writes the
   line, even after the person removed it.
 

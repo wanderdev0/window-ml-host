@@ -33,7 +33,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIN = path.join(HERE, "..", "describe-wasm", "tests", "replies.json");
 const VECTORS = path.join(HERE, "..", "vectors", "program-manifests");
 // The counts the Rust replay test asserts: a vector change moves them there and here together.
-const COUNTS = { calls: 507, flavoured: 25, resolved: 324, shapes: 8 };
+const COUNTS = { calls: 530, flavoured: 25, resolved: 334, shapes: 8 };
 
 const fail = [];
 const bad = (what) => fail.push(what);

@@ -1356,6 +1356,39 @@ mod tests {
     fn a_path_file_is_read_to_its_line_end_and_no_further() {
         assert_eq!(named_path("../..\r\n\n"), "../..");
         assert_eq!(named_path(" a \n"), " a ");
+        // Two repositories whose paths differ in a trailing blank: the file names the one with the blank.
+        let (_d, root) = repo_with("");
+        for (name, config) in [("kept", ""), ("kept ", "[core]\n\tfsmonitor = /x\n")] {
+            make_repository(&root.join(name));
+            std::fs::write(root.join(name).join("config"), config).unwrap();
+        }
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        for by_commondir in [false, true] {
+            if by_commondir {
+                make_repository(&root.join("own"));
+                std::fs::write(root.join("own/commondir"), "../kept \n").unwrap();
+                std::fs::write(work.join(".git"), "gitdir: ../own\n").unwrap();
+            } else {
+                std::fs::write(work.join(".git"), "gitdir: ../kept \n").unwrap();
+            }
+            let r = inspect(&work).unwrap();
+            assert_eq!(r.common_dir, Some(root.join("kept ")), "by commondir: {by_commondir}");
+            assert!(r.runs_code && r.reasons[0].starts_with("core.fsmonitor"), "{:?}", r.reasons);
+        }
+    }
+
+    /// Git stops at a gitfile that points nowhere, so its reason is its own.
+    #[test]
+    fn a_gitfile_that_points_nowhere_runs_code_with_its_own_reason() {
+        let (_d, root) = repo_with("");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../nowhere\n").unwrap();
+        let r = inspect(&sub).unwrap();
+        assert_eq!(r.root, sub);
+        assert!(r.runs_code && r.reasons.len() == 1, "{:?}", r.reasons);
+        assert!(r.reasons[0].contains("which does not resolve"), "{:?}", r.reasons);
     }
 
     #[test]

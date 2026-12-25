@@ -439,6 +439,9 @@ mod tests {
         assert!(!is_protected(".bashrc2"));
         assert!(!is_protected("sub/.bashrc"), "the protected names are the root's own");
         assert!(!is_protected(".git/HEAD"));
+        assert!(is_protected(".config/git/config"));
+        assert!(!is_protected(".config/other/config"));
+        assert!(!is_protected(".config/gitk"), "a longer name is another name");
     }
 
     #[test]

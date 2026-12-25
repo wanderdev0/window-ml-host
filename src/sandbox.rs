@@ -334,10 +334,19 @@ pub(crate) const PROTECTED_TOP: &[&str] = &[
 /// Names under `.git` that are never writable.
 pub(crate) const PROTECTED_GIT: &[&str] = &["hooks", "config"];
 
-/// Every protected name of a root, relative to it: `PROTECTED_GIT` under `.git`, then `PROTECTED_TOP`. Public so the
-/// integration tests enumerate the same list the sandbox binds.
+/// Names under `.config` that are never writable: git's own configuration directory.
+pub(crate) const PROTECTED_CONFIG: &[&str] = &["git"];
+
+/// The top-level directories that are writable except for the names listed with each.
+const PROTECTED_WITHIN: &[(&str, &[&str])] = &[(".git", PROTECTED_GIT), (".config", PROTECTED_CONFIG)];
+
+/// Every protected name of a root, relative to it: those inside a directory (`PROTECTED_WITHIN`), then `PROTECTED_TOP`.
+/// Public so the integration tests enumerate the same list the sandbox binds.
 pub fn protected_rels() -> impl Iterator<Item = String> {
-    PROTECTED_GIT.iter().map(|n| format!(".git/{n}")).chain(PROTECTED_TOP.iter().map(|n| n.to_string()))
+    PROTECTED_WITHIN
+        .iter()
+        .flat_map(|(dir, names)| names.iter().map(move |n| format!("{dir}/{n}")))
+        .chain(PROTECTED_TOP.iter().map(|n| n.to_string()))
 }
 
 /// What `wmlhost exec-under` enforces. The host computes this; the shim only applies it.
@@ -408,15 +417,20 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
                         if ent.file_type().is_ok_and(|t| t.is_symlink()) {
                             continue;
                         }
-                        if name == ".git" {
+                        if let Some((_, held)) = PROTECTED_WITHIN.iter().find(|(dir, _)| *dir == name) {
+                            // A project may keep a regular file named `.config` (the Linux kernel does). It gets a
+                            // file's rights, the root's edit grant: file-level ops on a file are a hard Landlock error.
+                            if name == ".config" && !ent.file_type().is_ok_and(|t| t.is_dir()) {
+                                continue;
+                            }
                             write_files.push(ent.path());
-                            // one level down: full write on each existing DIRECTORY except
-                            // hooks/config, so `git add` works and absent `.git/hooks` cannot be
-                            // created. Files need no extra grant: `.git`'s file-level ops cover them.
+                            // one level down: full write on each existing DIRECTORY except the
+                            // protected ones, so `git add` works and an absent `.git/hooks` or `.config/git`
+                            // cannot be created. Files need no extra grant: the directory's file-level ops cover them.
                             if let Ok(gd) = std::fs::read_dir(ent.path()) {
                                 for g in gd.flatten() {
                                     let gn = g.file_name().to_string_lossy().into_owned();
-                                    if PROTECTED_GIT.contains(&gn.as_str()) {
+                                    if held.contains(&gn.as_str()) {
                                         continue;
                                     }
                                     if g.file_type().is_ok_and(|t| t.is_dir()) {
@@ -1151,8 +1165,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write* {})", unshown.join(" ")));
         }
     }
-    // Renaming `.git` itself is an unlink of that path; with this, a hook cannot be planted by moving the directory.
-    p.push(format!("(deny file-write-unlink {})", re(&format!("/{}$", ci(".git")))));
+    // Renaming `.git` or `.config` itself is an unlink of that path; with this, neither can be moved away and back.
+    let within: Vec<String> = PROTECTED_WITHIN.iter().map(|(dir, _)| re(&format!("/{}$", ci(dir)))).collect();
+    p.push(format!("(deny file-write-unlink {})", within.join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is
     // checked on the name being made and `file-write-unlink` on the name going away (or the rename's
@@ -1978,8 +1993,9 @@ mod tests {
     fn bwrap_re_binds_every_protected_name_that_exists() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir(root.path().join(".config")).unwrap();
         let rels: Vec<String> = protected_rels().collect();
-        assert_eq!(rels.len(), PROTECTED_TOP.len() + PROTECTED_GIT.len());
+        assert_eq!(rels.len(), PROTECTED_TOP.len() + PROTECTED_GIT.len() + PROTECTED_CONFIG.len());
         for rel in &rels {
             let p = root.path().join(rel);
             if !p.exists() {
@@ -2032,6 +2048,32 @@ mod tests {
         // The root's WriteFile|Truncate still reaches an existing protected FILE: the read-only re-bind is what holds
         // it (`bwrap_re_binds_every_protected_name_that_exists`), the second layer docs/SANDBOX.md names.
         assert_eq!(rules.write_edit, vec![root.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn landlock_grants_a_sibling_of_a_protected_config_directory_and_not_the_directory_itself() {
+        let root = tempfile::tempdir().unwrap();
+        for d in [".config/git", ".config/other"] {
+            std::fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+        let rules = landlock_rules(&pl, 4);
+        assert!(rules.write_trees.contains(&root.path().join(".config/other")), "{rules:?}");
+        assert!(!rules.write_trees.contains(&root.path().join(".config/git")), "{rules:?}");
+        // File-level only: a grant of the whole tree would let a call make an absent `git` directory.
+        assert!(!rules.write_trees.contains(&root.path().join(".config")), "{rules:?}");
+        assert!(rules.write_files.contains(&root.path().join(".config")), "{rules:?}");
+    }
+
+    #[test]
+    fn landlock_gives_a_regular_file_named_config_the_roots_edit_grant_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(".config");
+        std::fs::write(&file, "x").unwrap();
+        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+        let rules = landlock_rules(&pl, 4);
+        assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
+        assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
     }
 
     #[test]

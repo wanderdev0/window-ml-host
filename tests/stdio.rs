@@ -1873,6 +1873,7 @@ fn write_roots_holds_every_existing_protected_name_read_only() {
     // place is what the root's Landlock WriteFile|Truncate allows, so on Linux only the read-only re-bind stops it.
     let (_d, r) = root();
     std::fs::create_dir_all(r.join(".git/hooks")).unwrap();
+    std::fs::create_dir(r.join(".config")).unwrap();
     let rels: Vec<String> = window_ml_host::sandbox::protected_rels().collect();
     for rel in &rels {
         if rel != ".git/hooks" {
@@ -1898,6 +1899,95 @@ fn write_roots_holds_every_existing_protected_name_read_only() {
         assert_ne!(d["code"], 0, "write: roots appended to {rel}: {d}");
         assert_eq!(std::fs::read_to_string(r.join(rel)).unwrap(), "kept\n", "{rel} was written in place");
     }
+    h.close();
+}
+
+/// What a call may do in `.config`: nothing it holds under `git` can be written, made, removed or moved, and a sibling
+/// directory is written freely. `mv .config` and back is refused with it.
+#[test]
+fn write_roots_holds_the_git_directory_of_config_and_leaves_its_siblings_writable() {
+    let (_d, r) = root();
+    for d in [".config/git", ".config/other", "elsewhere"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    std::fs::write(r.join(".config/git/config"), "kept\n").unwrap();
+    std::fs::write(r.join("elsewhere/x"), "x").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    if cfg!(target_os = "linux") && landlock_abi(&mut h).is_none() {
+        return h.close();
+    }
+    for script in [
+        "echo x >> .config/git/config",
+        "echo x > .config/git/ignore",
+        "mkdir .config/git/hooks",
+        "rm .config/git/config",
+        "mv elsewhere/x .config/git/attributes",
+        "mv .config/git .config/other/git",
+        "mv .config elsewhere/config",
+    ] {
+        let d = roots_envelope(&mut h, &r, script);
+        assert_ne!(d["code"], 0, "{script}: {d}");
+        let held: Vec<_> = std::fs::read_dir(r.join(".config/git")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(held, ["config"], "{script}");
+        assert_eq!(std::fs::read_to_string(r.join(".config/git/config")).unwrap(), "kept\n", "{script}");
+    }
+    let d = roots_envelope(&mut h, &r, "mkdir .config/other/sub && echo x > .config/other/sub/f");
+    assert_eq!(d["code"], 0, "a sibling is writable: {d}");
+    assert_eq!(std::fs::read_to_string(r.join(".config/other/sub/f")).unwrap(), "x\n");
+    // Absent, it cannot be made, by name or by moving a directory in.
+    std::fs::remove_dir_all(r.join(".config/git")).unwrap();
+    for script in ["mkdir .config/git", "mkdir elsewhere/git && mv elsewhere/git .config/git"] {
+        let d = roots_envelope(&mut h, &r, script);
+        assert_ne!(d["code"], 0, "{script}: {d}");
+        assert!(!r.join(".config/git").exists(), "{script}");
+    }
+    h.close();
+}
+
+/// A project may keep a regular file named `.config` (the Linux kernel does): a call there runs and edits it in place.
+#[test]
+fn write_roots_edits_a_regular_file_named_config() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".config"), "a\n").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    if cfg!(target_os = "linux") && landlock_abi(&mut h).is_none() {
+        return h.close();
+    }
+    let d = roots_envelope(&mut h, &r, "echo b >> .config");
+    assert_eq!(d["code"], 0, "{d}");
+    assert_eq!(std::fs::read_to_string(r.join(".config")).unwrap(), "a\nb\n");
+    h.close();
+}
+
+/// With no envelope the top level is not name-immutable; the directory that holds a protected name still cannot be
+/// moved away. On Linux it can (docs/SANDBOX.md, the limits of a protected name).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_that_holds_a_protected_name_cannot_be_moved_on_macos() {
+    let (_d, r) = root();
+    for d in [".config/git", ".git/hooks", "plain"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    for name in [".config", ".git"] {
+        let (_, d) = h.run(json!({ "argv": ["mv", name, "other"], "cwd": r }));
+        assert_ne!(d["code"], 0, "{name}: {d}");
+        assert!(r.join(name).exists() && !r.join("other").exists(), "{name}");
+    }
+    let (_, d) = h.run(json!({ "argv": ["mv", "plain", "other"], "cwd": r }));
+    assert_eq!(d["code"], 0, "another directory is moved: {d}");
     h.close();
 }
 
@@ -3419,16 +3509,26 @@ fn a_target_that_is_a_directory_is_refused() {
 #[test]
 fn protected_and_credential_names_are_refused_with_no_way_to_allow_them() {
     let (_d, r) = root();
-    for d in [".git/hooks", ".ssh", ".vscode"] {
+    for d in [".git/hooks", ".ssh", ".vscode", ".config/git", ".config/other"] {
         std::fs::create_dir_all(r.join(d)).unwrap();
     }
     let mut h = put_host(&r, &r);
-    for p in [".git/hooks/pre-commit", ".git/config", ".bashrc", ".ssh/x", ".vscode/settings.json", ".env", "key.pem"] {
+    for p in [
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".bashrc",
+        ".ssh/x",
+        ".vscode/settings.json",
+        ".env",
+        "key.pem",
+        ".config/git/config",
+    ] {
         assert_eq!(code(h.call("put", json!({ "path": p, "cwd": r, "size": 1 }))), "Protected", "{p}");
     }
     assert!(!r.join(".git/hooks/pre-commit").exists() && !r.join(".bashrc").exists());
     // Beside them is fine.
     h.ok("put", json!({ "path": ".git/HEAD", "cwd": r, "size": 1 }));
+    h.ok("put", json!({ "path": ".config/other/f", "cwd": r, "size": 1 }));
     h.close();
 }
 

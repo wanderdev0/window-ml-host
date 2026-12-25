@@ -2,7 +2,7 @@
 //! reported as `protectedChanged` and never reverted.
 //!
 //! The names are the ones that run code LATER, when an editor, git, direnv or an MCP client acts on them
-//! (`sandbox::PROTECTED_TOP`, `.git/config`, `.git/hooks` and each entry of it). The OS sandbox holds the existing
+//! (`sandbox::protected_rels()`, and each entry of `.git/hooks`). The OS sandbox holds the existing
 //! ones read-only, but on Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this reports
 //! what the call's lifetime left behind, on both OSes. It reports and never attributes: two calls in one root see each
 //! other's change. Only the top of each root is read; a nested repository's hooks are not walked.
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::sandbox::{PROTECTED_GIT, PROTECTED_TOP};
+use crate::sandbox::protected_rels;
 
 /// What a name looked like: enough to tell a create, a remove, an edit, a `chmod` or a replacement apart. `ctime` is
 /// kept because a program can set `mtime` back (`touch -d`) but not `ctime`.
@@ -75,11 +75,10 @@ pub const MAX_CHANGES: usize = 256;
 /// stream pointers, an envelope, a dozen scalars) far more room than it needs, so a `done` never reaches the limit.
 pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 
-/// The names one root is read for: every protected top-level name, `.git`'s protected names, and each entry of
+/// The names one root is read for: every protected name (`sandbox::protected_rels()`), and each entry of
 /// `.git/hooks` that exists (at most [`MAX_HOOKS`]). An absent name is recorded too, so its creation shows.
 fn names_of(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = PROTECTED_TOP.iter().map(|n| n.to_string()).collect();
-    names.extend(PROTECTED_GIT.iter().map(|n| format!(".git/{n}")));
+    let mut names: Vec<String> = protected_rels().collect();
     if let Ok(rd) = std::fs::read_dir(root.join(".git").join("hooks")) {
         let mut hooks: Vec<String> =
             rd.flatten().map(|e| format!(".git/hooks/{}", e.file_name().to_string_lossy())).collect();
@@ -211,8 +210,9 @@ mod tests {
         // Enumerates `protected_rels()`, the list the bwrap binds read, so a name added there is watched here too.
         let r = tempfile::tempdir().unwrap();
         fs::create_dir(r.path().join(".git")).unwrap();
+        fs::create_dir(r.path().join(".config")).unwrap();
         let roots = vec![r.path().to_path_buf()];
-        let rels: Vec<String> = crate::sandbox::protected_rels().collect();
+        let rels: Vec<String> = protected_rels().collect();
         let s = snapshot(&roots);
         for rel in &rels {
             fs::write(r.path().join(rel), "x").unwrap();
@@ -305,7 +305,7 @@ mod tests {
             fs::write(r.path().join(format!(".git/hooks/h{i:05}")), "").unwrap();
         }
         let after = snapshot(&roots);
-        assert!(after.0.len() <= PROTECTED_TOP.len() + PROTECTED_GIT.len() + MAX_HOOKS, "the snapshot is bounded");
+        assert!(after.0.len() <= protected_rels().count() + MAX_HOOKS, "the snapshot is bounded");
         let rep = report(&s);
         assert!(rep.changes.len() <= MAX_CHANGES);
         assert!(rep.truncated, "past the cap the report says it was cut");
@@ -363,7 +363,7 @@ mod tests {
     #[ignore]
     fn cost() {
         let r = root();
-        for n in PROTECTED_TOP {
+        for n in crate::sandbox::PROTECTED_TOP {
             fs::write(r.path().join(n), "").ok();
         }
         for i in 0..20 {

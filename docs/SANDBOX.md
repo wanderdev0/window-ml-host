@@ -38,7 +38,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | Processes (`exec: "program-only"`) | only the resolved set, by `literal`; `sh -c 'ls'` cannot exec `ls` | the same, by Landlock EXECUTE grants |
 | Credential stores (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `~/Library/Keychains`, `.config/gh`, `.config/gcloud`, `.netrc`, `.git-credentials`, `.pgpass`, `.env`, `.env.*`) | unreadable at ANY depth, matched by regex, case-insensitively | masked under `$HOME` only (an empty tmpfs or `/dev/null` bound over each that exists), and `.env` / `.env.*` / `.netrc` / `.git-credentials` / `.pgpass` also at the TOP of each root, with a hardlink there to one, and a symlink there with one of those names together with the regular file it resolves to, inside the roots or not (a dangling one, or one to a directory, a device or `/proc`, is not held); a deeper one is readable (the gap below); the `.env.example`, `.env.sample` and `.env.template` templates are readable on both |
 | …unless the call NAMES one | a marked path argument flagged `secret` is re-allowed by a `literal` rule: the person approved this exact path; a named directory reopens its own listing, not its entries | a named FILE is bound back read-only over its mask, after every writable bind, with the other links to its inode at a root's top; a named credential DIRECTORY is not masked, so its contents are open; a path named INSIDE a masked directory releases nothing, so the call reaches none of it (macOS lists it) |
-| Files that run code later (`.git/hooks/`, `.git/config`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and `.git` cannot be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet |
+| Files that run code later (`.git/hooks/`, `.git/config`, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet |
 | The session's held output | neither readable nor writable | masked (empty tmpfs) |
 
 Why each part exists: writes confined, or a process rewrites its way out of the network limit; network denied, or a
@@ -128,7 +128,9 @@ One universal, no list: the root inode is edit-only (`WriteFile`/`Truncate` — 
 - Existing protected names stay read-only (bwrap re-binds them; Seatbelt denies them by regex at any depth).
 - Below a non-protected top-level DIRECTORY, nothing changes: `src/` may grow, shrink and take new names. `.git`
   keeps file-level ops (`git add` writes `.git/index`) and its existing directory children stay writable, so
-  `git add` works and an absent `.git/hooks` cannot be created.
+  `git add` works and an absent `.git/hooks` cannot be created. `.config` is held the same way: file-level ops in it and
+  its existing directory children stay writable, `.config/git` does not, and on Linux an absent `.config/git` cannot be
+  created because no new directory directly under `.config` can.
 - The Linux protected-name gap closes as a consequence: `.vscode` and `.mcp.json` cannot appear at the top level,
   because no new top-level name can.
 
@@ -138,6 +140,9 @@ claims permit):
 - `cargo build` — creates `target/` at the top level.
 - `npm install` — creates `node_modules/` at the top level.
 - `git rebase` / `git worktree add` — new directories under `.git`.
+- On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
+- `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
+  `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so
   the claim is on a name the envelope does not grant. Edit in place, or claim a bound that allows it.
 
@@ -161,11 +166,13 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
 - **Landlock rules only GRANT;** access is allowed if any ancestor grants it. "The roots minus the protected names"
   cannot subtract, so under `write: "roots"` the Linux grants follow the NAME-IMMUTABLE universal: `WriteFile|Truncate`
   only on each root inode (so an existing top-level file stays editable and `touch inside` / `mkdir .vscode` / `rm x`
-  / `ln -s` / `mv` at the top level do not), file-level ops on each `.git` (so `git add` can create `.git/index`),
-  full write on each existing non-protected top-level DIRECTORY and each existing non-protected child of `.git`, and
-  full write on `tmp`. Symlinks are never granted (a dangling one would break the ruleset, a live one would grant a
-  path the enumeration never judged). A missing path is "no grant": dropping a grant only narrows. Under an ABSENT
-  envelope the Linux write is the bwrap binds alone, gap included — the enumeration does not run.
+  / `ln -s` / `mv` at the top level do not), file-level ops on each `.git` (so `git add` can create `.git/index`)
+  and each `.config`, full write on each other existing non-protected top-level DIRECTORY and each existing
+  non-protected child directory of `.git` and `.config`, and full write on `tmp`. A regular file named `.config` has a
+  file's rights: it is edited in place, by the root's grant. Symlinks are never granted (a dangling
+  one would break the ruleset, a live one would grant a path the enumeration never judged). A missing path is "no
+  grant": dropping a grant only narrows. Under an ABSENT envelope the Linux write is the bwrap binds alone, gap included
+  — the enumeration does not run.
 - **Seatbelt expresses the same universal** with two denies on names directly under each root (`file-write-create`
   and `file-write-unlink` on `^<root>/[^/]+$`). `file-write-create` is checked on the name being made and
   `file-write-unlink` on the name going away (or the rename's dest), so together they withhold
@@ -219,17 +226,19 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   bwrap gets a user namespace only through `/etc/apparmor.d/bwrap-userns-restrict`, which attaches to `/usr/bin/bwrap`
   by path, so a bwrap elsewhere would be denied (measured on mlbox, bubblewrap 0.11.1).
 - **Linux protects less than macOS when Landlock is unavailable** (no Landlock, or one that cannot fully enforce our
-  ruleset — reported as `hello.sandbox.landlockAbi: null`). bubblewrap binds paths, it cannot match patterns, so a
-  hook in a NESTED repository inside a root (`root/vendor/x/.git/hooks`), or a protected path created during the
-  call, is writable there. A call asking for an envelope narrower than today's floor (including any `write: "roots"`)
-  then fails `SandboxFailed` rather than running unrestricted. With Landlock and `write: "roots"` the top-level gap
-  closes (the name-immutable universal above); nested repositories and credential stores outside `$HOME` remain
-  weaker than macOS. An ABSENT envelope keeps the gap on Linux in every case — that is what "today" means, and the
-  report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md) names a protected
-  top-level name, `.git/config` or hook that changed during the call, on both OSes, and the host never reverts it.
-  `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk.
-  The report is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks` entries are read
-  per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
+  ruleset — reported as `hello.sandbox.landlockAbi: null`). bubblewrap binds paths, it cannot match patterns, so a hook
+  in a NESTED repository inside a root (`root/vendor/x/.git/hooks`), or a protected path created during the call, is
+  writable there. A call asking for an envelope narrower than today's floor (including any `write: "roots"`) then fails
+  `SandboxFailed` rather than running unrestricted. With Landlock and `write: "roots"` the top-level gap closes (the
+  name-immutable universal above); nested repositories and credential stores outside `$HOME` remain weaker than macOS.
+  The same limits hold when a root is or contains the home directory: its `.gitconfig`, `.config/git` and shell rc files
+  are held read-only on Linux only when they lie at the root's top and exist when the call starts. `write: "roots"`
+  closes the second condition, not the first. An ABSENT envelope keeps the gap on Linux in every case — that is what
+  "today" means, and the report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md)
+  names a protected top-level name, `.git/config`, `.config/git` or hook that changed during the call, on both OSes, and
+  the host never reverts it. `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report
+  matches the disk. The report is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
+  entries are read per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
   `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count alone would
   not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to six bytes
   each. Measured at that worst case (`the_report_fits_its_byte_budget_at_the_worst_case_and_says_so`): 92 changes,
@@ -240,10 +249,19 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   Landlock rights are inherited below the inode they are granted on: the root's `WriteFile` reaches every existing
   file beneath it, `.git`'s `MakeReg`/`RemoveFile` reach an existing `.git/hooks/`. What keeps `.envrc`, `.vscode/`,
   `.git/config` and the existing hooks read-only is bubblewrap's read-only re-binds of those names. Do not drop a bind
-  as redundant with Landlock. The binds, the Landlock enumeration and the tripwire all read `PROTECTED_TOP` and
-  `PROTECTED_GIT`, never a copy: until 2026-10-19 the bind list was a copy missing `.bash_profile`, `.zprofile`,
-  `.gitconfig` and `.ripgreprc`, which stayed writable in place while `done` reported `write: "roots"`. A test per layer
-  enumerates both lists.
+  as redundant with Landlock. The binds, the Landlock enumeration and the tripwire all read one set of lists
+  (`sandbox::protected_rels()`), never a copy: until 2026-10-19 the bind list was a copy missing `.bash_profile`,
+  `.zprofile`, `.gitconfig` and `.ripgreprc`, which stayed writable in place while `done` reported `write: "roots"`. A
+  test per layer enumerates the lists.
+- **A protected name is held by its place in a root, and each layer has its limits.** They are the same for `.git`,
+  `.config/git` and the top-level names:
+  - Linux with an absent envelope: a name absent when the call starts can be created, and the directory around it
+    (`.git`, `.config`) can be moved away. A name that is a symlink is not bound in either envelope.
+  - macOS: a directory prepared under another name can be renamed to a `.git` or `.config` that does not exist (read
+    from the rules, not run).
+  - Linux and the file writers (`put`, a mount's `store`, `remove` and `rename`) read the names from the top of each
+    root, so a root that itself lies inside `.config` is not covered there, nor is a name deeper down. macOS matches at
+    any depth. A mount's writers refuse a `.git` component at any depth.
 - **`write: "roots"` refuses the named casualties above.** That is the cost of asking for a name-immutable top level,
   not a defect: the worker sends it only when the claims permit no new top-level name.
 - **A secret inside a root is not hidden from a directory walk**, except a dotenv file. `rg pattern .` reads

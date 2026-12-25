@@ -608,6 +608,45 @@ fn a_git_directory_and_a_roots_protected_name_are_protected() {
     e.h.close();
 }
 
+#[test]
+fn no_write_member_reaches_the_git_directory_of_config_and_each_reaches_its_sibling() {
+    let mut e = Env::new();
+    for d in [".config/git", ".config/other"] {
+        std::fs::create_dir_all(e.proj.join(d)).unwrap();
+        std::fs::write(e.proj.join(d).join("config"), "kept").unwrap();
+        std::fs::write(e.proj.join(d).join("spare"), "kept").unwrap();
+    }
+    // The names are held at the top of a root, so the project is one here.
+    e.h.ok("configure", json!({ "roots": [e.proj], "sandbox": false }));
+    let m = e.mount("s1");
+    let sum = |e: &Env| {
+        let mut v: Vec<_> = std::fs::read_dir(e.proj.join(".config/git")).unwrap().map(|x| x.unwrap().path()).collect();
+        v.sort();
+        v.into_iter().map(|p| (p.clone(), std::fs::read_to_string(p).unwrap())).collect::<Vec<_>>()
+    };
+    let before = sum(&e);
+    assert_eq!(before.len(), 2);
+    for (dir, held) in [(".config/git", true), (".config/other", false)] {
+        let (cfg, spare) = (format!("{dir}/config"), format!("{dir}/spare"));
+        assert_eq!(e.stat(&m, &cfg)["protected"], json!(held), "{cfg}");
+        let new = json!({ "mount": m, "session": "s1", "path": format!("{dir}/new"), "size": 1 });
+        let (b, bs) = (e.basis(&m, &cfg), e.basis(&m, &spare));
+        let over = json!({ "mount": m, "session": "s1", "path": cfg, "size": 1, "basis": b });
+        let to = format!("moved-{held}");
+        let mv = json!({ "mount": m, "session": "s1", "from": cfg, "to": to, "basis": b });
+        let rm = json!({ "mount": m, "session": "s1", "path": spare, "basis": bs });
+        for (member, args) in [("store", new), ("store", over), ("rename", mv), ("remove", rm)] {
+            if held {
+                assert_eq!(e.code(member, args.clone()), "Protected", "{member} {args}");
+            } else {
+                e.h.ok(member, args);
+            }
+        }
+    }
+    assert_eq!(sum(&e), before, "a refused member changed something");
+    e.h.close();
+}
+
 // --- the uploads folder ---
 
 fn uploads_env() -> (Env, String) {

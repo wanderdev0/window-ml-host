@@ -9,7 +9,8 @@
 //!       pushInsteadOf, pushurl, a second URL, any include or includeIf, casing, a remote with no URL or an empty URL.
 //!   H3. parsing and canonicalization edges: the accepted forms, every refused form, look-alike hosts reported as
 //!       spelled (never `github.com`), raw bytes/control characters/over-long URLs nulled, literal newlines, `[]`
-//!       for no remote, `gh-resolved` inert, every remote reported.
+//!       for no remote, `gh-resolved` other than one exact `base` nulls the fact naming remote and cause not the
+//!       value, a remote name that is not plain characters nulls it naming only `a remote`, every remote reported.
 //!   H4. where the config is read from: symlinked `.git`, a gitfile outside the roots (followed; include nulls),
 //!       linked worktrees (common config + `config.worktree`), git environment variables inert, a config rewritten
 //!       between spawn and start changing nothing the call was judged on.
@@ -686,6 +687,128 @@ fn two_remotes_are_both_reported_and_gh_resolved_rewrites_nothing() {
             { "name": "origin", "host": "github.com", "target": "owner/repo" },
             { "name": "mirror", "host": "github.com", "target": "owner/repo" },
             { "name": "other", "host": "github.com", "target": "other/proj" },
+        ]),
+        "{f}"
+    );
+    h.close();
+    drop(d);
+}
+
+#[test]
+fn a_gh_resolved_other_than_one_exact_base_nulls_the_fact_naming_remote_and_cause_not_value() {
+    let (d, base) = tmp();
+    let url = "url = https://github.com/o/r\n";
+    let on_origin = |extra: &str| format!("[remote \"origin\"]\n\t{url}\t{extra}\n");
+    // Config, the remote the reason must name, the cause it must name, and text that must never appear.
+    let cases: Vec<(&str, String, &str, &str, &[&str])> = vec![
+        (
+            "owner/repo value",
+            on_origin("gh-resolved = Other/Repo"),
+            "origin",
+            "value other than base",
+            &["Other/Repo", "Other"],
+        ),
+        ("BASE capitals", on_origin("gh-resolved = BASE"), "origin", "value other than base", &["BASE"]),
+        ("Base capitals", on_origin("gh-resolved = Base"), "origin", "value other than base", &["Base"]),
+        ("empty value", on_origin("gh-resolved ="), "origin", "value other than base", &[]),
+        ("quoted empty value", on_origin("gh-resolved = \"\""), "origin", "value other than base", &[]),
+        ("bare key", on_origin("gh-resolved"), "origin", "value other than base", &[]),
+        (
+            "key twice both base",
+            on_origin("gh-resolved = base\n\tgh-resolved = base"),
+            "origin",
+            "more than one gh-resolved",
+            &[],
+        ),
+        (
+            "key twice with owner/repo",
+            on_origin("gh-resolved = base\n\tgh-resolved = Leak/TOKEN"),
+            "origin",
+            "value other than base",
+            &["Leak/TOKEN", "TOKEN"],
+        ),
+        (
+            "key twice owner/repo first",
+            on_origin("gh-resolved = Leak/TOKEN\n\tgh-resolved = base"),
+            "origin",
+            "value other than base",
+            &["Leak/TOKEN", "TOKEN"],
+        ),
+        (
+            "second remote",
+            format!("[remote \"origin\"]\n\t{url}[remote \"upstream\"]\n\t{url}\tgh-resolved = Other/LEAK\n"),
+            "upstream",
+            "value other than base",
+            &["Other/LEAK", "LEAK"],
+        ),
+    ];
+    let mut h = host_with_root(&base);
+    for (i, (label, cfg, remote, cause, forbidden)) in cases.iter().enumerate() {
+        let r = repo(&base, &format!("case-{i}"), cfg);
+        let f = facts(&mut h, &r);
+        let why = null_remotes(&f);
+        let w = why.as_str().unwrap();
+        assert!(w.contains(remote), "{label}: remotesWhy must name remote {remote:?}: {w}");
+        assert!(w.contains("gh-resolved") && w.contains(cause), "{label}: remotesWhy must name the cause: {w}");
+        no_text(&f, forbidden);
+    }
+    // The common config says base and the worktree's own config says base: the host reads both, so twice.
+    let wt = linked_worktree(&base, &format!("[remote \"origin\"]\n\t{url}\tgh-resolved = base\n"));
+    std::fs::write(base.join("main/.git/worktrees/wt/config.worktree"), "[remote \"origin\"]\n\tgh-resolved = base\n")
+        .unwrap();
+    let f = facts(&mut h, &wt);
+    let why = null_remotes(&f);
+    let w = why.as_str().unwrap();
+    assert!(w.contains("origin"), "worktree case: remotesWhy must name remote: {w}");
+    assert!(
+        w.contains("gh-resolved") && w.contains("more than one gh-resolved"),
+        "worktree case: remotesWhy must name the cause: {w}"
+    );
+    h.close();
+    drop(d);
+}
+
+#[test]
+fn a_remote_name_that_is_not_plain_characters_nulls_the_fact_with_no_part_of_the_name_in_the_frame() {
+    let (d, base) = tmp();
+    let tab = "\turl = https://github.com/o/r\n";
+    // A name, and the text of it that must never appear in the answer.
+    let bad_names: [(&str, &[&str]); 3] = [
+        ("https://tokTOK@evil.example/o/r", &["tokTOK", "evil.example", "https://", "github.com", "@", "://"]),
+        ("we irdzz", &["we irdzz", "irdzz"]),
+        ("weEVIL\u{1}TAGzz", &["weEVIL", "TAGzz", "\\u0001"]),
+    ];
+    let mut h = host_with_root(&base);
+    for (i, (name, forbidden)) in bad_names.iter().enumerate() {
+        let bad = format!("[remote \"{name}\"]\n{tab}");
+        let plain = format!("[remote \"origin\"]\n{tab}");
+        for (where_, cfg) in
+            [("alone", bad.clone()), ("second", format!("{plain}{bad}")), ("first", format!("{bad}{plain}"))]
+        {
+            let r = repo(&base, &format!("name-{i}-{where_}"), &cfg);
+            let f = facts(&mut h, &r);
+            let why = null_remotes(&f);
+            let w = why.as_str().unwrap();
+            assert!(
+                w.contains("a remote") && w.contains("not plain characters"),
+                "{where_} {name:?}: remotesWhy must say a remote and the cause: {w}"
+            );
+            no_text(&f, forbidden);
+        }
+    }
+    // Control: plain names are listed as spelled.
+    let r = repo(
+        &base,
+        "names-plain",
+        "[remote \"origin\"]\n\turl = https://github.com/o/r\n\
+         [remote \"Team_1.fork-a\"]\n\turl = git@github.com:o/r.git\n",
+    );
+    let f = facts(&mut h, &r);
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([
+            { "name": "origin", "host": "github.com", "target": "o/r" },
+            { "name": "Team_1.fork-a", "host": "github.com", "target": "o/r" },
         ]),
         "{f}"
     );

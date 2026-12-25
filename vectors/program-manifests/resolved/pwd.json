@@ -1,0 +1,95 @@
+{
+  "program": "pwd",
+  "version": "*",
+  "calls": [
+    {
+      "argv": [
+        "pwd"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "-L"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "-P"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "-LP"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "--logical"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "--physical"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "--help"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "--version"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "--"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    },
+    {
+      "argv": [
+        "pwd",
+        "-PL"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
+    }
+  ]
+}

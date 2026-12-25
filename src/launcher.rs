@@ -101,14 +101,17 @@ fn folder_from(b: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    fn script(p: &Path, body: &str) {
+    /// An executable script at `p`, written by a child: on Linux a file this process holds open for writing cannot be
+    /// started, and another test's fork can hold a copy of that descriptor after it is closed here.
+    pub(crate) fn script(p: &Path, body: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let write = "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"";
+        let s = Command::new("/bin/sh").args(["-c", write, "sh"]).arg(p).arg(body).status().unwrap();
+        assert!(s.success(), "{p:?} was not written");
     }
 
     // --- which folder is selected ---

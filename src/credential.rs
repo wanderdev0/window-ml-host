@@ -391,18 +391,15 @@ mod tests {
 
     #[test]
     fn a_launcher_is_never_run_and_the_git_behind_it_joins_the_set() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::launcher::tests::script;
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
         let (marker, exec_dir) = (base.join("ran"), base.join("exec"));
         std::fs::create_dir(&exec_dir).unwrap();
         std::fs::write(exec_dir.join("git-remote-https"), "").unwrap();
         let (launcher, real) = (base.join("git"), base.join("real-git"));
-        std::fs::write(&launcher, format!("#!/bin/sh\necho > {}\n", marker.display())).unwrap();
-        std::fs::write(&real, format!("#!/bin/sh\necho {}\n", exec_dir.display())).unwrap();
-        for p in [&launcher, &real] {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        script(&launcher, &format!("#!/bin/sh\necho > {}\n", marker.display()));
+        script(&real, &format!("#!/bin/sh\necho {}\n", exec_dir.display()));
         let path = base.to_string_lossy().into_owned();
         let none = |_: &Path| false;
         let found = |p: &Path| (p == launcher).then(|| Ok(real.clone()));
@@ -445,10 +442,8 @@ mod tests {
     }
 
     fn script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("gh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launcher::tests::script(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 

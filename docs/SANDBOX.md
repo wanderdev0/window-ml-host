@@ -38,7 +38,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | Processes (`exec: "program-only"`) | only the resolved set, by `literal`; `sh -c 'ls'` cannot exec `ls` | the same, by Landlock EXECUTE grants |
 | Credential stores (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `~/Library/Keychains`, `.config/gh`, `.config/gcloud`, `.netrc`, `.git-credentials`, `.pgpass`, `.env`, `.env.*`) | unreadable at ANY depth, matched by regex, case-insensitively | masked under `$HOME` only (an empty tmpfs or `/dev/null` bound over each that exists), and `.env` / `.env.*` / `.netrc` / `.git-credentials` / `.pgpass` also at the TOP of each root, with a hardlink there to one, and a symlink there with one of those names together with the regular file it resolves to, inside the roots or not (a dangling one, or one to a directory, a device or `/proc`, is not held); a deeper one is readable (the gap below); the `.env.example`, `.env.sample` and `.env.template` templates are readable on both |
 | …unless the call NAMES one | a marked path argument flagged `secret` is re-allowed by a `literal` rule: the person approved this exact path; a named directory reopens its own listing, not its entries | a named FILE is bound back read-only over its mask, after every writable bind, with the other links to its inode at a root's top; a named credential DIRECTORY is not masked, so its contents are open; a path named INSIDE a masked directory releases nothing, so the call reaches none of it (macOS lists it) |
-| Files that run code later (`.git/hooks/`, `.git/config`, `.git/commondir`, `.git/config.worktree`, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet, except a protected FILE in `.git` that does not exist yet, whose creation is reported in `done.protectedChanged` |
+| Files that run code later (`.git/hooks/`, `.git/config`, `.git/commondir`, `.git/config.worktree`, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away. The directories that hold them are not made either, by `mkdir` or by moving one there: `.git` at any depth, an entry of `modules` or `worktrees` in a `.git`, and `.config` at a root's top or in the home directory | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet, except a protected FILE in `.git` that does not exist yet, whose creation is reported in `done.protectedChanged` |
 | The session's held output | neither readable nor writable | masked (empty tmpfs) |
 
 Why each part exists: writes confined, or a process rewrites its way out of the network limit; network denied, or a
@@ -141,8 +141,14 @@ claims permit):
 - `npm install` — creates `node_modules/` at the top level.
 - `git rebase` / `git worktree add` — new directories under `.git`.
 - `git config --worktree` and `git sparse-checkout`, sandboxed at all: `.git/config` and `.git/config.worktree` are
-  protected names.
+  protected names. On Linux, where `extensions.worktreeConfig` is already set and `.git/config.worktree` does not exist
+  yet, its creation is not refused; `done.protectedChanged` reports it.
 - On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
+- On macOS, sandboxed at all: making a `.config` at a root's top or in the home directory, and, in a submodule, a branch
+  whose name starts with `modules/` or `worktrees/` while `refs/heads` has no folder of that name (a later one, and a
+  commit on an existing one, work). `git worktree add` makes an entry of `.git/worktrees` and is refused; `git worktree
+  prune` and `git worktree remove` leave the entry in place. `git init`, `git clone` and `git submodule add` into a root
+  are refused as well: each writes a `.git/config`.
 - `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
   `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so

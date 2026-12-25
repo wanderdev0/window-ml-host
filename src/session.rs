@@ -546,6 +546,8 @@ impl Session {
             "sessionFolders": matches!(self.host.transport, Transport::Native),
             // H14: `done` and `mount`'s answer carry the session folder's `listing`.
             "listing": matches!(self.host.transport, Transport::Native),
+            // `dev`, `ino` and `mtimeNs` are decimal strings in a basis, a `list` entry and the listing: a mount's.
+            "basisStrings": matches!(self.host.transport, Transport::Native),
             // A store's commit may restore bytes of the file it replaces, at or under `max` (SECRET_HANDLES.md, ruling
             // 100): a mount's, so native-only.
             "splice": if matches!(self.host.transport, Transport::Native) { json!({ "max": mounts::DIFF_CAP }) } else { Value::Null },

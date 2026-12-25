@@ -1,7 +1,7 @@
 //! sandbox.rs — the OS sandbox each call runs under: a Seatbelt profile generated per call on macOS (`sandbox-exec`),
 //! bubblewrap on Linux. Writes are confined to the workspace roots and the call's own temp directory, the network is
 //! denied, credential stores are unreadable, and the files in a root that would run code later (`.git/hooks`,
-//! `.git/config`, shell rc files, editor and agent config) are not writable.
+//! `.git/config` and the other names `PROTECTED_GIT` lists, shell rc files, editor and agent config) are not writable.
 //!
 //! On by default and FAILS CLOSED: when the sandbox is not available a call reports `sandboxed: false` and the worker
 //! asks; when a sandboxed call's sandbox fails to start, the call fails. Nothing here ever falls back to running a
@@ -331,8 +331,8 @@ pub(crate) const PROTECTED_TOP: &[&str] = &[
     ".ripgreprc",
 ];
 
-/// Names under `.git` that are never writable.
-pub(crate) const PROTECTED_GIT: &[&str] = &["hooks", "config"];
+/// Names under `.git` that are never writable: the hooks, and the files that say which configuration git reads.
+pub(crate) const PROTECTED_GIT: &[&str] = &["hooks", "config", "commondir", "config.worktree"];
 
 /// Names under `.config` that are never writable: git's own configuration directory.
 pub(crate) const PROTECTED_CONFIG: &[&str] = &["git"];

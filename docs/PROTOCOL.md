@@ -1018,9 +1018,9 @@ malformed. An ABSENT `envelope` on `done` means an older host; the extension tre
 `protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each
 `{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
 host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
-(`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.config/git`, `.git/hooks` and each entry
-of `.git/hooks`, by type, inode, size, mode, `mtime` and `ctime`, and compares at `done`. A new hook is
-`.git/hooks/<name>` `created` (and `.git/hooks` `modified`). It is reported for every call, sandboxed or not, and never
+(`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
+`.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size, mode, `mtime` and `ctime`, and
+compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks` `modified`). It is reported for every call, sandboxed or not, and never
 reverted. It says what changed DURING the call, not BY it: two calls in one root both see either's change. A nested
 repository's hooks are not read. ABSENT means an older host: unknown, never "nothing". It is bounded: at most 256 hooks
 per root are read (by name; past that a new hook is not named, but `.git/hooks` itself is reported `modified`), and the

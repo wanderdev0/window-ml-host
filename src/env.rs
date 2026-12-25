@@ -12,17 +12,21 @@ const BASE_PASS: &[&str] = &["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CT
 /// Variables the base always sets: no terminal; git never prompts (stdin is closed anyway) and never takes its
 /// OPTIONAL locks, so `git status` does not refresh `.git/index` and a call its manifest calls a read stays one; and
 /// git's command-line config pins `core.fsmonitor` off and `core.pager` to `cat` over whatever the repository's own
-/// config says (a repository arrives with its config). `diff.external` is NOT pinned: an empty value makes every
-/// `git diff` fail (measured with git 2.55); the manifest's `--no-ext-diff` and the `repoConfigRunsCode` fact cover it.
+/// config says (a repository arrives with its config). `safe.bareRepository` is `explicit`, so git uses a repository it
+/// finds by `.git` or one its argv names, which is the one the repository facts describe. `diff.external` is NOT pinned:
+/// an empty value makes every `git diff` fail (measured with git 2.55); the manifest's `--no-ext-diff` and the
+/// `repoConfigRunsCode` fact cover it.
 const BASE_SET: &[(&str, &str)] = &[
     ("TERM", "dumb"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_OPTIONAL_LOCKS", "0"),
-    ("GIT_CONFIG_COUNT", "2"),
+    ("GIT_CONFIG_COUNT", "3"),
     ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
     ("GIT_CONFIG_VALUE_0", "false"),
     ("GIT_CONFIG_KEY_1", "core.pager"),
     ("GIT_CONFIG_VALUE_1", "cat"),
+    ("GIT_CONFIG_KEY_2", "safe.bareRepository"),
+    ("GIT_CONFIG_VALUE_2", "explicit"),
 ];
 
 /// Names a call may set and still be in the free tier (SHELL.md's whitelist): locale, time zone, colour and width.
@@ -373,8 +377,10 @@ mod tests {
                 "GIT_CONFIG_COUNT",
                 "GIT_CONFIG_KEY_0",
                 "GIT_CONFIG_KEY_1",
+                "GIT_CONFIG_KEY_2",
                 "GIT_CONFIG_VALUE_0",
                 "GIT_CONFIG_VALUE_1",
+                "GIT_CONFIG_VALUE_2",
                 "GIT_OPTIONAL_LOCKS",
                 "GIT_TERMINAL_PROMPT",
                 "HOME",

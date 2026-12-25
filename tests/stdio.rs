@@ -1418,10 +1418,19 @@ fn a_call_that_starts_under_a_repositorys_modules_or_worktrees_says_the_config_r
         bare_with_a_key(&r.join(k), &r.join("alias-ran"));
     }
     std::os::unix::fs::symlink(r.join(".git/modules/m"), r.join("link")).unwrap();
+    // Below a nearer `.git` than the one that holds `modules` or `worktrees`: a repository's, and an empty directory.
+    for n in [".git/modules/n", ".git/worktrees/n"] {
+        std::fs::create_dir_all(r.join(n)).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(r.join(n)).status().unwrap().success());
+        bare_with_a_key(&r.join(n).join("inner"), &r.join("alias-ran"));
+    }
+    std::fs::create_dir_all(r.join(".git/modules/m/sub/.git")).unwrap();
+    std::os::unix::fs::symlink(r.join(".git/modules/n/inner"), r.join("deep")).unwrap();
     let mut starts = kept.to_vec();
-    starts.extend([".git/modules", ".git/modules/m/objects", "link", "link/refs"]);
+    starts.extend([".git/modules", ".git/modules/m/objects", "link", "link/refs", "deep"]);
+    starts.extend([".git/modules/n", ".git/modules/n/inner", ".git/worktrees/n/inner", ".git/modules/m/sub"]);
     if cfg!(target_os = "macos") {
-        starts.extend([".GIT/Modules/m", ".git/WORKTREES/w"]);
+        starts.extend([".GIT/Modules/m", ".git/WORKTREES/w", ".GIT/Modules/n/inner", ".git/WORKTREES/N/Inner"]);
     }
     let mut h = Host::start();
     h.ok("configure", json!({ "roots": [r] }));
@@ -1436,7 +1445,11 @@ fn a_call_that_starts_under_a_repositorys_modules_or_worktrees_says_the_config_r
             assert_eq!(f["repo"]["reasons"], json!([why]), "{s}: {f}");
         }
     }
-    for s in [".", ".git", ".git/objects", "sub", "sub/.git"] {
+    // The two names count only as a pair, one directly in the other.
+    for d in ["modules/x", "sub/worktrees", ".git/objects/modules"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    for s in [".", ".git", ".git/objects", "sub", "sub/.git", "modules/x", "sub/worktrees", ".git/objects/modules"] {
         let f = h.ok("spawn", json!({ "argv": ["git", "status"], "cwd": r.join(s) }));
         assert_eq!(f["repoConfigRunsCode"], false, "{s}: {f}");
     }

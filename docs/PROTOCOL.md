@@ -206,8 +206,8 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   `true` with the reason. A path a gitfile or a `commondir` file names is shown to at most 256 characters, a cut one
   ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
   `repo` is `null`: there is no repository config to run. The person's global config is not read. For a `cwd` (or
-  `repoArg`) at or below `modules` or `worktrees` in a `.git` it is `true` with a fixed reason: git may use a repository
-  kept there, and `repo` describes the one around it.
+  `repoArg`) at or below `modules` or `worktrees` in a `.git`, at any depth, it is `true` with a fixed reason: git may
+  use a repository kept there, and `repo` describes the nearest one with a `.git`.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
   is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's

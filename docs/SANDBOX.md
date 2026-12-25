@@ -141,7 +141,8 @@ claims permit):
 - `npm install` — creates `node_modules/` at the top level.
 - `git rebase` / `git worktree add` — new directories under `.git`.
 - `git config --worktree` and `git sparse-checkout`, sandboxed at all: `.git/config` and `.git/config.worktree` are
-  protected names.
+  protected names. On Linux, where `extensions.worktreeConfig` is already set and `.git/config.worktree` does not exist
+  yet, its creation is not refused; `done.protectedChanged` reports it.
 - On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
 - On macOS, sandboxed at all: making a `.config` at a root's top or in the home directory, and, in a submodule, a branch
   whose name starts with `modules/` or `worktrees/` while `refs/heads` has no folder of that name (a later one, and a

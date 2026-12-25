@@ -1999,6 +1999,147 @@ fn an_absent_file_that_says_which_configuration_git_reads_is_refused_on_macos_an
     h.close();
 }
 
+/// Runs `script` in `cwd` under today's floor, or under `write: "roots"`.
+fn sh_under(h: &mut Host, cwd: &std::path::Path, script: &str, roots: bool) -> Value {
+    let args = json!({ "argv": ["sh", "-c", script], "cwd": cwd });
+    if roots { run_envelope(h, args, json!({ "write": "roots", "exec": "any" })).1 } else { h.run(args).1 }
+}
+
+/// A repository `r` with a commit, a submodule `sub`, a linked worktree `wt` and a linked worktree `subwt` of the
+/// submodule, all inside `r`, which is not under a `.git` of anyone else's. The submodule's origin is `lib`.
+fn repository_with_a_submodule_and_worktrees(r: &std::path::Path, lib: &std::path::Path) {
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let mut c = Command::new("git");
+        let ok = c.args(ID).args(["-c", "protocol.file.allow=always"]).args(args).current_dir(cwd).status().unwrap();
+        assert!(ok.success(), "git {args:?}");
+    };
+    for d in [lib, r] {
+        git(d, &["init", "-q"]);
+        std::fs::write(d.join("a"), "a\n").unwrap();
+        git(d, &["add", "a"]);
+        git(d, &["commit", "-q", "-m", "first"]);
+    }
+    git(r, &["submodule", "--quiet", "add", lib.to_str().unwrap(), "sub"]);
+    git(r, &["commit", "-q", "-m", "sub"]);
+    git(r, &["worktree", "add", "-q", r.join("wt").to_str().unwrap()]);
+    git(&r.join("sub"), &["worktree", "add", "-q", r.join("subwt").to_str().unwrap()]);
+    std::fs::create_dir(r.join("d")).unwrap();
+}
+
+/// On macOS a call makes no directory that holds protected names, by `mkdir` or by moving one there, and removes or
+/// swaps out none: `.git` at any depth, an entry of `modules` or `worktrees` in a `.git`, nested ones included, and
+/// `.config` at a root's top. `.config` deeper is made freely.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_that_holds_protected_names_is_not_made_or_moved_into_place_on_macos() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    std::fs::create_dir_all(r.join(".git/modules/sub/modules")).unwrap();
+    std::fs::create_dir(r.join("d/n")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let names = [
+        "d/n/.git",
+        "d/n/.GIT",
+        ".git/modules/new",
+        ".git/modules/sub/modules/new",
+        ".git/modules/sub/worktrees/new",
+        ".git/worktrees/new",
+        ".git/worktrees/wt/modules",
+        ".config",
+    ];
+    for roots in [false, true] {
+        for name in names {
+            for script in [
+                format!("mkdir {name}"),
+                format!("ln -s d {name}"),
+                format!("mkdir -p d/s/git && echo x > d/s/kept && mv d/s {name}"),
+            ] {
+                let d = sh_under(&mut h, &r, &script, roots);
+                assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                assert!(std::fs::symlink_metadata(r.join(name)).is_err(), "{script} (roots: {roots})");
+            }
+            // The refusal is of the name: the same directory goes to a free one.
+            let d = sh_under(&mut h, &r, "test -f d/s/kept && mv d/s d/free && rm -r d/free", roots);
+            assert_eq!(d["code"], 0, "{name} (roots: {roots}): {d}");
+        }
+        for name in [".git/modules/sub", ".git/worktrees/wt"] {
+            let d = sh_under(&mut h, &r, &format!("mv {name} d/away"), roots);
+            assert_ne!(d["code"], 0, "mv {name} (roots: {roots}): {d}");
+            assert!(r.join(name).join("HEAD").exists(), "mv {name} (roots: {roots})");
+        }
+        // Named in SANDBOX.md: in a submodule, a branch that needs a new `refs/heads/modules` or `refs/heads/worktrees`.
+        for branch in ["modules/x", "worktrees/x"] {
+            let d = sh_under(&mut h, &r.join("sub"), &format!("git branch {branch}"), roots);
+            assert_ne!(d["code"], 0, "{branch} (roots: {roots}): {d}");
+        }
+        let d = sh_under(&mut h, &r, &format!("git branch modules/{roots}"), roots);
+        assert_eq!(d["code"], 0, "modules/{roots} in the root's own repository: {d}");
+        let d = sh_under(&mut h, &r, &format!("mkdir -p d/{roots}/.config"), roots);
+        assert_eq!(d["code"], 0, "a deeper .config (roots: {roots}): {d}");
+    }
+    // Packing the refs removes the empty folder, so the next branch needs it made again.
+    let sub = r.join("sub");
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&sub).status().unwrap().success());
+    git(&["branch", "modules/one"]);
+    let d = sh_under(&mut h, &sub, "git branch modules/two", false);
+    assert_eq!(d["code"], 0, "a second branch: {d}");
+    git(&["pack-refs", "--all", "--prune"]);
+    assert!(!r.join(".git/modules/sub/refs/heads/modules").exists(), "the folder is still there");
+    let d = sh_under(&mut h, &sub, "git branch modules/three", false);
+    assert_ne!(d["code"], 0, "a branch after packing: {d}");
+    h.close();
+}
+
+/// Git's own work goes on in a repository, an existing submodule, an existing worktree and a submodule's worktree: a
+/// commit, a new branch with slashes in its name, `gc` and `status`, and a fetch in the submodule.
+#[test]
+fn git_works_in_a_repository_its_submodule_and_its_worktrees() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    assert!(Command::new("git").args(["branch", "modules/old"]).current_dir(r.join("sub")).status().unwrap().success());
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let id = ID.join(" ");
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        // A submodule's branch named like the directories a call does not make, where git made the first one.
+        for script in [
+            format!("git checkout -q modules/old && echo m >> a && git {id} commit -q -a -m old"),
+            format!("git checkout -q -b modules/{roots} && echo n >> a && git {id} commit -q -a -m new"),
+        ] {
+            let d = sh_under(&mut h, &r.join("sub"), &script, roots);
+            assert_eq!(d["code"], 0, "{script} in sub (roots: {roots}): {d}");
+        }
+        for at in [".", "sub", "wt", "subwt"] {
+            let branch = format!("f/g/{}-{roots}", if at == "." { "root" } else { at });
+            for script in [
+                format!("echo b >> a && git {id} commit -q -a -m next"),
+                format!("git checkout -q -b {branch} && echo c >> a && git {id} commit -q -a -m branch"),
+                "git gc -q".to_string(),
+                "git status".to_string(),
+            ] {
+                let d = sh_under(&mut h, &r.join(at), &script, roots);
+                assert_eq!(d["code"], 0, "{script} in {at} (roots: {roots}): {d}");
+            }
+        }
+        let d = sh_under(&mut h, &r.join("sub"), "git fetch -q", roots);
+        assert_eq!(d["code"], 0, "git fetch in sub (roots: {roots}): {d}");
+    }
+    h.close();
+}
+
 /// What a call may do in `.config`: nothing it holds under `git` can be written, made, removed or moved, and a sibling
 /// directory is written freely. `mv .config` and back is refused with it.
 #[test]

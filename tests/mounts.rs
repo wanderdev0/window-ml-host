@@ -586,7 +586,12 @@ fn a_malformed_integer_string_in_a_basis_is_a_bad_request() {
         ("a word", json!("NaN")),
         ("digits of another script", json!("\u{0661}")),
         ("past 64 bits", json!("18446744073709551616")),
-        ("21 digits", json!("000000000000000000001")),
+        ("21 digits", json!("100000000000000000000")),
+        ("a zero before a digit", json!("01")),
+        ("two zeros", json!("00")),
+        ("a minus and zero", json!("-0")),
+        ("a number with an exponent", serde_json::from_str("1.8e18").unwrap()),
+        ("a number with a zero fraction", serde_json::from_str("1798238739200389893.0").unwrap()),
         ("a fractional number", json!(1.5)),
         ("a boolean", json!(true)),
         ("a list", json!(["1"])),
@@ -598,6 +603,7 @@ fn a_malformed_integer_string_in_a_basis_is_a_bad_request() {
         ("dev", "negative", json!("-1")),
         ("ino", "negative", json!("-1")),
         ("mtimeNs", "past a signed 64 bits", json!("9223372036854775808")),
+        ("mtimeNs", "a zero after the minus", json!("-01")),
         ("size", "a string", json!("5")),
     ]);
     for (k, what, v) in cases {
@@ -609,7 +615,7 @@ fn a_malformed_integer_string_in_a_basis_is_a_bad_request() {
         assert!(r["message"].as_str().unwrap().contains(text), "{k}, {what}: {r}");
     }
     // Well formed, and another file's: the time before 1970 is one a file can have.
-    for (k, v) in [("mtimeNs", "-1"), ("mtimeNs", "0"), ("ino", "18446744073709551615")] {
+    for (k, v) in [("mtimeNs", "-1"), ("mtimeNs", "0"), ("dev", "0"), ("ino", "18446744073709551615")] {
         let mut other = b.clone();
         other[k] = json!(v);
         assert_eq!(code_of(&e.fetch(&m, "a.txt", &other, json!({})).unwrap_err()), "ChangedSinceJudged", "{k} {v}");

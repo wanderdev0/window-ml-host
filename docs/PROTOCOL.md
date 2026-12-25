@@ -48,7 +48,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
   "listing": true,                                                  // `done` and `mount`'s answer carry the session folder's `listing` (see "The session folder's listing"); false over the hub; an older host has no such field, and the worker lists with `list`
-  "basisStrings": true,                                             // `dev`, `ino` and `mtimeNs` are decimal strings in a `basis`, a `list` entry and the session folder's `listing` (see "Mounts"); false over the hub; an older host has no such field and sends numbers
+  "basisStrings": true,                                             // `dev`, `ino` and `mtimeNs` are decimal strings in a `basis`, a `list` entry and the session folder's `listing` (see "Mounts"); false over the hub, where no basis travels: `mount`, `stat`, `list`, `fetch`, `store`, `remove` and `rename` are all refused there; an older host has no such field and sends numbers
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
   "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
@@ -762,8 +762,9 @@ came from; past it the basis is identity, size and time alone. The worker sends 
 (`list`, the session folder's `listing`): a JavaScript number holds every integer only up to 2^53, and `mtimeNs` is
 past it for any file changed since 1970-04-15. `size` is a number. In a basis sent back, a string is 1 to 20 digits,
 with a `-` before them allowed for `mtimeNs` alone, and anything else is `BadRequest`: a blank, a `+`, an exponent, a
-fraction, a value past 64 bits. A JSON integer is accepted for the three as well. Either is compared exactly, so a
-number that was rounded on the way is `ChangedSinceJudged`.
+fraction, a zero before another digit, `-0`, a value past 64 bits. A JSON integer is accepted for the three as well; a
+JSON number with a fraction or an exponent (`1.8e18`) is `BadRequest`. Either is compared exactly, so a number that was
+rounded on the way is `ChangedSinceJudged`.
 
 **`list`** is one page of the directory's entries, sorted bytewise by name, `.` and `..` left out. `limit` is clamped to
 1..=2000 and defaults to 2000, `offset` defaults to 0 and `more` says entries remain past the page. An entry is

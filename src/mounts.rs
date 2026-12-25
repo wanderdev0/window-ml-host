@@ -1548,7 +1548,7 @@ impl Basis {
             Some(_) => return Err(bad()),
         };
         let mtime_ns = match o.get("mtimeNs") {
-            Some(Value::String(s)) if is_digits(s.strip_prefix('-').unwrap_or(s)) => {
+            Some(Value::String(s)) if s != "-0" && is_digits(s.strip_prefix('-').unwrap_or(s)) => {
                 s.parse::<i64>().map_err(|_| bad())?
             }
             v => v.and_then(Value::as_i64).ok_or_else(bad)?,
@@ -1557,9 +1557,10 @@ impl Basis {
     }
 }
 
-/// Whether `s` is decimal digits and nothing else, no more of them than a 64-bit number has.
+/// Whether `s` is a whole number in the one spelling the host gives it: decimal digits and nothing else, no more of
+/// them than a 64-bit number has, and no zero before another digit.
 fn is_digits(s: &str) -> bool {
-    (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
 }
 
 /// Opens regular file `name` in `dir` for reading, never through a symlink and never blocking on a FIFO: `None` when

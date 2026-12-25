@@ -42,6 +42,23 @@ pub struct Remote {
     pub target: String,
 }
 
+/// Why a call that starts under a repository's own `modules` or `worktrees` runs code: `safe.bareRepository` leaves git
+/// free to use a repository kept there, and the facts describe the one around it.
+const INSIDE_GIT_DIR: &str =
+    "the call starts inside .git/modules or .git/worktrees, where git may use another repository's config";
+
+/// Whether `dir`, resolved, is `modules` or `worktrees` of `root`'s `.git`, or lies below one. The names are compared
+/// as the file system does: in any case on macOS.
+fn in_kept_repositories(root: &Path, dir: &Path) -> bool {
+    let full = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (root, dir) = (full(root), full(dir));
+    let Ok(rest) = dir.strip_prefix(&root) else { return false };
+    let mut parts = rest.components().map(|c| c.as_os_str().to_string_lossy());
+    let same = |a: &str, b: &str| if cfg!(target_os = "macos") { a.eq_ignore_ascii_case(b) } else { a == b };
+    parts.next().is_some_and(|p| same(&p, ".git"))
+        && parts.next().is_some_and(|p| same(&p, "modules") || same(&p, "worktrees"))
+}
+
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
 /// is in no repository, which the caller reports as runs-no-code: so only a `.git` that is certainly absent (NotFound)
 /// is passed over, and one that cannot be read is a repository whose config runs code.
@@ -65,6 +82,9 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         r.runs_code = true;
         r.reasons.push(why);
     };
+    if in_kept_repositories(&root, dir) {
+        flag(INSIDE_GIT_DIR.into());
+    }
     let md = match md {
         Ok(md) => md,
         Err(e) => {

@@ -151,11 +151,19 @@ fn dir_in(base: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// What git asks of a repository's directory, and no config: `objects`, `refs` and a `HEAD` that reads as one.
+fn make_git_dir(git_dir: &Path) {
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(git_dir.join(d)).unwrap();
+    }
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
 /// A repository at `base/name` whose `.git/config` is exactly `config` (bytes, so raw encodings can be written).
 fn repo_bytes(base: &Path, name: &str, config: &[u8]) -> PathBuf {
     let p = dir_in(base, name);
     let g = p.join(".git");
-    std::fs::create_dir_all(&g).unwrap();
+    make_git_dir(&g);
     std::fs::write(g.join("config"), config).unwrap();
     p
 }
@@ -344,12 +352,17 @@ fn a_token_in_a_remote_url_never_reaches_facts_start_done_or_a_credential_error(
 
 // --- H2: config that makes "where it talks to" differ from "what the URL says" ---
 
-/// A main repository and a linked worktree at `base/wt`, handcrafted as git lays them out.
+/// A main repository and a linked worktree at `base/wt`, handcrafted as git lays them out: the worktree's own git
+/// directory holds its `HEAD`, and the common one `objects` and `refs`.
 fn linked_worktree(base: &Path, main_config: &str) -> PathBuf {
     let main = dir_in(base, "main");
     std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
     std::fs::write(main.join(".git/config"), main_config).unwrap();
     std::fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(main.join(".git").join(d)).unwrap();
+    }
+    std::fs::write(main.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/wt\n").unwrap();
     let wt = dir_in(base, "wt");
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main.join(".git/worktrees/wt").display())).unwrap();
     wt
@@ -856,7 +869,7 @@ fn a_gitfile_to_a_gitdir_outside_the_roots_is_followed_and_an_include_in_it_null
     let (d, base) = tmp();
     let outside = tempfile::tempdir().unwrap();
     let gitdir = outside.path().join("gitdir");
-    std::fs::create_dir_all(&gitdir).unwrap();
+    make_git_dir(&gitdir);
     std::fs::write(gitdir.join("config"), one_remote("https://github.com/o/r")).unwrap();
     let proj = dir_in(&base, "proj");
     std::fs::write(proj.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
@@ -906,7 +919,7 @@ fn git_config_environment_never_changes_or_leaks_into_the_fact() {
     let evil_cfg = evil.path().join("evil.cfg");
     std::fs::write(&evil_cfg, one_remote("https://github.com/EVILOWN/EVILREP")).unwrap();
     let evil_dir = evil.path().join("repo");
-    std::fs::create_dir_all(evil_dir.join(".git")).unwrap();
+    make_git_dir(&evil_dir.join(".git"));
     std::fs::write(evil_dir.join(".git/config"), one_remote("https://github.com/EVILOWN/EVILREP")).unwrap();
     let r = repo(&base, "proj", &one_remote("https://github.com/own/real"));
     // A plain directory outside every repository: the checkout this test binary lives in is itself one, so the
@@ -974,6 +987,84 @@ fn a_config_rewritten_between_spawn_and_start_changes_nothing_the_call_was_judge
             assert!(!v.contains(bad), "{label} leaks {bad:?}: {v}");
         }
     }
+    h.close();
+    drop(d);
+}
+
+// --- H4b: a nearest `.git` the host saw no repository in asks and nulls the remotes ---
+
+/// The fixed reason for a nearest `.git` in which the host saw no repository (docs/PROTOCOL.md, "spawn").
+const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
+
+/// A named `.git` shape: a function that writes its layout into the git directory.
+type ShapeFn = (&'static str, fn(&Path));
+
+#[test]
+fn a_nearest_dot_git_with_no_repository_the_host_saw_asks_and_nulls_the_remotes() {
+    let (d, base) = tmp();
+    let mut h = host_with_root(&base);
+    // Each shape holds a clean config naming a remote: every one must ask and leave the remotes null.
+    let shapes: [ShapeFn; 5] = [
+        ("config-only", |_| {}),
+        ("head-missing", |g| {
+            for n in ["objects", "refs"] {
+                std::fs::create_dir_all(g.join(n)).unwrap();
+            }
+        }),
+        ("head-not-a-ref", |g| {
+            for n in ["objects", "refs"] {
+                std::fs::create_dir_all(g.join(n)).unwrap();
+            }
+            std::fs::write(g.join("HEAD"), "refs/heads/main\n").unwrap();
+        }),
+        ("objects-missing", |g| {
+            std::fs::create_dir_all(g.join("refs")).unwrap();
+            std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }),
+        ("refs-missing", |g| {
+            std::fs::create_dir_all(g.join("objects")).unwrap();
+            std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }),
+    ];
+    for (name, shape) in shapes {
+        let p = dir_in(&base, name);
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join(".git/config"), one_remote("https://github.com/o/r")).unwrap();
+        shape(&p.join(".git"));
+        let f = facts(&mut h, &p);
+        assert_eq!(f["repoConfigRunsCode"], json!(true), "{name}: {f}");
+        assert_eq!(f["repo"]["root"], json!(p), "{name}: {f}");
+        assert_eq!(f["repo"]["reasons"], json!([NOT_SEEN]), "{name}: {f}");
+        assert_eq!(f["repo"]["remotes"], Value::Null, "{name}: {f}");
+        assert_eq!(f["repo"]["remotesWhy"], json!(NOT_SEEN), "{name}: {f}");
+        no_text(&f, &["github.com", "://"]);
+    }
+    // An empty `.git` directory: no config, and no repository the host saw.
+    let empty = dir_in(&base, "empty");
+    std::fs::create_dir_all(empty.join(".git")).unwrap();
+    let f = facts(&mut h, &empty);
+    assert_eq!(f["repoConfigRunsCode"], json!(true), "{f}");
+    assert_eq!(f["repo"]["reasons"], json!([NOT_SEEN]), "{f}");
+    assert_eq!(f["repo"]["remotes"], Value::Null, "{f}");
+    assert_eq!(f["repo"]["remotesWhy"], json!(NOT_SEEN), "{f}");
+
+    // A gitfile that points nowhere keeps its own reason; the not-seen reason is not added.
+    let dangling = dir_in(&base, "dangling-gitfile");
+    std::fs::write(dangling.join(".git"), "gitdir: ../nowhere\n").unwrap();
+    let f = facts(&mut h, &dangling);
+    assert_eq!(f["repoConfigRunsCode"], json!(true), "{f}");
+    let reasons = f["repo"]["reasons"].as_array().expect("reasons is a list");
+    assert_eq!(reasons.len(), 1, "{f}");
+    assert!(reasons[0].as_str().unwrap().contains("which does not resolve"), "{f}");
+    assert!(!f.to_string().contains(NOT_SEEN), "{f}");
+    assert_eq!(f["repo"]["remotes"], Value::Null, "{f}");
+    assert!(f["repo"]["remotesWhy"].is_string(), "{f}");
+
+    // Control: the same config with what git asks reports the remote.
+    let ok = repo(&base, "ok", &one_remote("https://github.com/o/r"));
+    let f = facts(&mut h, &ok);
+    assert_eq!(f["repoConfigRunsCode"], json!(false), "{f}");
+    assert_eq!(f["repo"]["remotes"], json!([{ "name": "origin", "host": "github.com", "target": "o/r" }]), "{f}");
     h.close();
     drop(d);
 }

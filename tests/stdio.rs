@@ -2095,6 +2095,110 @@ fn a_directory_that_holds_protected_names_is_not_made_or_moved_into_place_on_mac
     h.close();
 }
 
+/// The names that run code later are held in each repository the root's own keeps, as in the root's: a submodule's, one
+/// with a slash in its name, a worktree's. Git's own work in the slashed one goes on.
+#[test]
+fn the_protected_names_of_submodules_and_worktrees_are_read_only_and_git_works_in_them() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    submodule_with_a_slash(&r, &lib);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let held = [
+        ".git/modules/sub/config",
+        ".git/modules/libs/x/config",
+        ".git/worktrees/wt/commondir",
+        ".git/modules/sub/worktrees/subwt/commondir",
+    ];
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        for rel in held {
+            let was = std::fs::read_to_string(r.join(rel)).unwrap();
+            for script in [
+                format!("echo >> {rel}"),
+                format!("rm -f {rel}"),
+                format!("cp {rel} {rel}.new && mv -f {rel}.new {rel}"),
+                format!("mv {rel} {rel}.away"),
+            ] {
+                let d = sh_under(&mut h, &r, &script, roots);
+                assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                assert_eq!(std::fs::read_to_string(r.join(rel)).unwrap(), was, "{script} (roots: {roots})");
+                assert_eq!(d["protectedChanged"], json!([]), "{script} (roots: {roots})");
+            }
+        }
+        for repo in [".git/modules/sub", ".git/modules/libs/x"] {
+            let d = sh_under(&mut h, &r, &format!("echo x > {repo}/hooks/new"), roots);
+            assert_ne!(d["code"], 0, "{repo}/hooks/new (roots: {roots}): {d}");
+        }
+        // An absent name: refused on macOS; on Linux made, and `done` says so.
+        let absent = ".git/worktrees/wt/config.worktree";
+        let d = sh_under(&mut h, &r, &format!("echo > {absent}"), roots);
+        if cfg!(target_os = "macos") {
+            assert_ne!(d["code"], 0, "{absent} (roots: {roots}): {d}");
+        } else {
+            assert_eq!(d["code"], 0, "{absent} (roots: {roots}): {d}");
+            assert_eq!(d["protectedChanged"], json!([{ "root": r, "name": absent, "change": "created" }]));
+            std::fs::remove_file(r.join(absent)).unwrap();
+        }
+        let commit = format!("git {} commit -q --allow-empty -m next", ID.join(" "));
+        for script in [commit, format!("git branch a/b/{roots}"), "git gc -q".into(), "git status --short".into()] {
+            let d = sh_under(&mut h, &r.join("x"), &script, roots);
+            assert_eq!(d["code"], 0, "{script} (roots: {roots}): {d} {}", text(&h.read_all(&d["stderr"])));
+        }
+    }
+    h.close();
+}
+
+/// A folder in `.git/modules` that holds a slashed submodule is no repository, so a call makes and moves nothing in it.
+#[test]
+fn a_folder_between_kept_repositories_takes_no_new_name() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    submodule_with_a_slash(&r, &lib);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let gone = ".git/modules/libs/gone";
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        for script in [
+            format!("mkdir {gone}"),
+            format!("ln -s ../../../d {gone}"),
+            format!("mkdir -p d/s/git && echo x > d/s/kept && mv d/s {gone}"),
+        ] {
+            let d = sh_under(&mut h, &r, &script, roots);
+            assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+            assert!(std::fs::symlink_metadata(r.join(gone)).is_err(), "{script} (roots: {roots})");
+        }
+        for name in [".git/modules/libs/x", ".git/modules/libs"] {
+            let d = sh_under(&mut h, &r, &format!("mv {name} d/away"), roots);
+            assert_ne!(d["code"], 0, "mv {name} (roots: {roots}): {d}");
+            assert!(r.join(".git/modules/libs/x/HEAD").exists(), "mv {name} (roots: {roots})");
+        }
+    }
+    h.close();
+}
+
+/// Adds the submodule `libs/x`, checked out at `x`, to a repository made by the function above.
+fn submodule_with_a_slash(r: &std::path::Path, lib: &std::path::Path) {
+    let args = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "--name", "libs/x"];
+    let ok = Command::new("git").args(args).arg(lib).arg("x").current_dir(r).status().unwrap().success();
+    assert!(ok, "git submodule add");
+}
+
 /// Git's own work goes on in a repository, an existing submodule, an existing worktree and a submodule's worktree: a
 /// commit, a new branch with slashes in its name, `gc` and `status`, and a fetch in the submodule.
 #[test]

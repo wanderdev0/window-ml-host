@@ -8,6 +8,7 @@
 //! program unsandboxed. The base Seatbelt profile follows Anthropic's `sandbox-runtime` (Apache-2.0), which SHELL.md
 //! names as the reference.
 
+use crate::kept::{KEEPERS, Kept};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -257,6 +258,9 @@ pub struct Plan {
     /// Linux: the unix socket the proxy listens on. Its directory is bound into the sandbox, and `exec-under`'s
     /// forwarder carries `127.0.0.1:<proxy>` to it.
     pub proxy_socket: Option<PathBuf>,
+    /// The repositories the roots' own keep (src/kept.rs), whose protected names are held too. Empty when the call
+    /// writes no root.
+    pub kept: Kept,
 }
 
 /// The command that runs `program` with `args` under the sandbox in `cwd`. `program` is a realpath.
@@ -993,6 +997,10 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
     for p in hides.held.iter().chain(&hides.targets).chain(&plan.hidden) {
         add(p, false);
     }
+    // The directory a `.git` file names keeps its place, so that its held names are the ones git reads.
+    for p in &plan.kept.pointed {
+        add(p, true);
+    }
     for e in hides.list.iter().filter(|e| e.effect == Effect::Hide) {
         let prefix = e.pattern.literal_prefix();
         add(&prefix, !e.pattern.matches(&prefix.to_string_lossy()));
@@ -1006,8 +1014,36 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
 /// protected name ([`protected_rels`]), the same list bubblewrap re-binds on Linux, so the two OSes hold the same names.
 /// Matched anywhere in a path and as a whole subtree (`(/|$)`), so renaming a parent cannot carry one out from under its
 /// rule and a directory's contents are held with it (`.claude/` whole, as Linux binds it).
-fn deny_write_regexes() -> Vec<String> {
-    protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect()
+fn deny_write_regexes(kept: &Kept) -> Vec<String> {
+    let names = format!("({})", PROTECTED_GIT.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
+    let keepers = format!("({})", KEEPERS.map(ci).join("|"));
+    let mut out: Vec<String> = protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect();
+    // Whatever a `.git` keeps in `modules` and `worktrees`, at any depth: no list of what exists is needed for these.
+    out.push(format!("/{}/{keepers}/(.+/)?{names}(/|$)", ci(".git")));
+    out.extend(kept.pointed.iter().map(|d| format!("^{}/{names}(/|$)", ci(&d.to_string_lossy()))));
+    out
+}
+
+/// SBPL filters for the names inside a keeper (`.git/modules`, `.git/worktrees`, and those of a kept repository) that lie
+/// in no repository the walk found: a call neither makes nor removes one, so it cannot put a repository there.
+fn between_repositories(kept: &Kept) -> Vec<String> {
+    kept.keepers
+        .iter()
+        .map(|k| {
+            let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
+            // Strictly inside: the repository's own name is not the call's to make or remove either.
+            let inside: Vec<String> = kept
+                .repositories
+                .iter()
+                .filter(|r| r.starts_with(k))
+                .map(|r| format!("(require-all (subpath {0}) (require-not (literal {0})))", lit(r)))
+                .collect();
+            if inside.is_empty() {
+                return under;
+            }
+            format!("(require-all {under} (require-not (require-any {})))", inside.join(" "))
+        })
+        .collect()
 }
 
 /// SBPL filters for the names of the directories that hold protected names, which a call neither makes nor removes on
@@ -1138,7 +1174,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     );
     write.push(re("^/dev/fd/"));
     p.push(format!("(allow file-write* {})", write.join(" ")));
-    let deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).collect();
+    let deny_write: Vec<String> = deny_write_regexes(&plan.kept).iter().map(|r| re(r)).collect();
     p.push(format!("(deny file-write* {})", deny_write.join(" ")));
     // A held name (`is_dotenv_name`) and a root-top hardlink to one are never written, renamed or removed: a rename
     // needs no read, so `mv .env notes.txt` in one call would let the next read the value under a name nothing holds.
@@ -1191,7 +1227,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     p.push(format!("(deny file-write-unlink {})", within.join(" ")));
     // A rename is checked on the name it makes and not on what the directory holds, so the names that hold protected
     // ones are not made either, nor removed.
-    p.push(format!("(deny file-write-create file-write-unlink {})", containing_names(plan).join(" ")));
+    let mut containing = containing_names(plan);
+    containing.extend(between_repositories(&plan.kept));
+    p.push(format!("(deny file-write-create file-write-unlink {})", containing.join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is
     // checked on the name being made and `file-write-unlink` on the name going away (or the rename's
@@ -1280,6 +1318,19 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
             }
         }
     }
+    // What the roots' repositories keep: `modules` and `worktrees` read-only, each repository in them writable on top,
+    // its protected names read-only again. A parent comes before what is in it, so the innermost bind decides.
+    let mut kept: Vec<(&PathBuf, &str)> = plan.kept.keepers.iter().map(|k| (k, "--ro-bind")).collect();
+    kept.extend(plan.kept.repositories.iter().map(|r| (r, "--bind")));
+    kept.sort();
+    for (p, how) in kept {
+        push(&[&s(how), &p.into(), &p.into()]);
+    }
+    for p in plan.kept.held() {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
+            push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
+        }
+    }
     let mut masks: Vec<PathBuf> = plan.hidden.clone();
     if let Some(home) = &plan.home {
         masks.extend(DENY_READ_DIRS.iter().map(|d| home.join(d)));
@@ -1354,6 +1405,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         }
     }
 
@@ -1702,6 +1754,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
 
         // write: none drops every root write, keeps tmp
@@ -1996,6 +2049,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
         let a: Vec<String> = bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let joined = a.join(" ");
@@ -2034,6 +2088,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
         let a: Vec<String> = bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         for rel in &rels {
@@ -2121,7 +2176,7 @@ mod tests {
 
     #[test]
     fn seatbelt_denies_writing_every_protected_name() {
-        let rx = deny_write_regexes();
+        let rx = deny_write_regexes(&Kept::default());
         for rel in protected_rels() {
             assert!(rx.contains(&format!("/{}(/|$)", ci(&rel))), "{rel} has no whole-subtree deny-write regex");
         }

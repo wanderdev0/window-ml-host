@@ -73,6 +73,13 @@ pub fn rel_of(root: &Path, parent: &Path, name: &str) -> String {
 /// case-insensitively: the default macOS volume is, and refusing one name too many costs nothing.
 pub fn is_protected(rel: &str) -> bool {
     let rel = rel.to_lowercase();
+    // What the root's repository keeps in `modules` and `worktrees`, at any depth.
+    if let Some((keeper, rest)) = rel.strip_prefix(".git/").and_then(|r| r.split_once('/'))
+        && crate::kept::KEEPERS.contains(&keeper)
+        && rest.split('/').any(|c| sandbox::PROTECTED_GIT.contains(&c))
+    {
+        return true;
+    }
     sandbox::protected_rels().any(|p| {
         let p = p.to_lowercase();
         rel == p || rel.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
@@ -441,6 +448,9 @@ mod tests {
         assert!(!is_protected(".git/HEAD"));
         assert!(is_protected(".git/commondir") && is_protected(".git/config.worktree"));
         assert!(!is_protected(".git/config.worktree2"), "a longer name is another name");
+        assert!(is_protected(".git/modules/a/config") && is_protected(".git/worktrees/w/HOOKS/pre-commit"));
+        assert!(is_protected(".git/modules/libs/x/modules/y/commondir"));
+        assert!(!is_protected(".git/modules/a/HEAD") && !is_protected(".git/other/a/config"));
         assert!(is_protected(".config/git/config"));
         assert!(!is_protected(".config/other/config"));
         assert!(!is_protected(".config/gitk"), "a longer name is another name");

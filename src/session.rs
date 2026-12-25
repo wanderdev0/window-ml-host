@@ -22,6 +22,7 @@ use crate::gitfacts::Git;
 use crate::glob;
 use crate::held;
 use crate::hide_list::{self, Effect};
+use crate::kept::{self, Kept};
 use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
 use crate::procs;
@@ -1323,6 +1324,15 @@ impl Session {
             } else {
                 ExecScope::Any
             };
+            // Found now, and not at the spawn: what a call since made is held too. A call that writes no root needs none.
+            let kept = if env.write == sandbox::WriteScope::None {
+                Kept::default()
+            } else {
+                match kept::find(&p.config.roots) {
+                    Ok(k) => k,
+                    Err(m) => return failed(Fail("SandboxFailed", m)),
+                }
+            };
             let plan = Plan {
                 roots: p.config.roots.clone(),
                 tmp: tmp.clone(),
@@ -1345,6 +1355,7 @@ impl Session {
                 exec,
                 proxy: call_proxy.as_ref().map(|x| x.port),
                 proxy_socket: call_proxy.as_ref().and_then(|x| x.socket.clone()),
+                kept,
             };
             if !self.host.sandbox.can_hold(&plan) {
                 return failed(Fail(

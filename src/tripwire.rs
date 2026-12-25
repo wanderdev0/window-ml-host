@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::kept::{self, Kept};
 use crate::sandbox::protected_rels;
 
 /// What a name looked like: enough to tell a create, a remove, an edit, a `chmod` or a replacement apart. `ctime` is
@@ -77,7 +78,7 @@ pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 
 /// The names one root is read for: every protected name (`sandbox::protected_rels()`), and each entry of
 /// `.git/hooks` that exists (at most [`MAX_HOOKS`]). An absent name is recorded too, so its creation shows.
-fn names_of(root: &Path) -> Vec<String> {
+fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
     let mut names: Vec<String> = protected_rels().collect();
     if let Ok(rd) = std::fs::read_dir(root.join(".git").join("hooks")) {
         let mut hooks: Vec<String> =
@@ -86,6 +87,9 @@ fn names_of(root: &Path) -> Vec<String> {
         hooks.truncate(MAX_HOOKS);
         names.extend(hooks);
     }
+    names.extend(kept.held().filter_map(|h| Some(h.strip_prefix(root).ok()?.to_string_lossy().into_owned())));
+    names.sort();
+    names.dedup();
     names
 }
 
@@ -93,12 +97,13 @@ fn names_of(root: &Path) -> Vec<String> {
 pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
     let mut out = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
+    let kept = kept::find(roots).unwrap_or_default();
     for root in roots {
         if seen.contains(&root) {
             continue;
         }
         seen.push(root);
-        for name in names_of(root) {
+        for name in names_of(root, &kept) {
             let stamp = Stamp::of(&root.join(&name));
             out.push((root.clone(), name, stamp));
         }
@@ -167,11 +172,19 @@ pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
         };
         out.push(Change { root: root.clone(), name: name.clone(), change });
     }
-    // A hook present before and gone now is not among the names read now.
+    // A name read before and not among the names read now (a hook that is gone, a kept repository the walk no longer
+    // reaches) is compared by itself.
     for (root, name, stamp) in &before.0 {
-        if stamp.is_some() && !now.0.iter().any(|(r, n, _)| r == root && n == name) {
-            out.push(Change { root: root.clone(), name: name.clone(), change: "removed" });
+        if now.0.iter().any(|(r, n, _)| r == root && n == name) {
+            continue;
         }
+        let change = match (stamp, Stamp::of(&root.join(name))) {
+            (Some(_), None) => "removed",
+            (None, Some(_)) => "created",
+            (Some(a), Some(b)) if *a != b => "modified",
+            _ => continue,
+        };
+        out.push(Change { root: root.clone(), name: name.clone(), change });
     }
     out.sort_by(|a, b| (&a.root, &a.name).cmp(&(&b.root, &b.name)));
     out

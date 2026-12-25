@@ -24,6 +24,8 @@ From a release, one line: [`docs/INSTALL.md`](docs/INSTALL.md). window.ml's Sett
 ```bash
 cargo build --release              # target/release/wmlhost; no hub code (the `hub` feature is off by default)
 cargo test                         # unit tests, and tests/stdio.rs driving the binary over stdio
+cargo test --features test-provider --target-dir target/test-provider --test test_provider
+                                   # a credentialed test program that does not do what it says (Cargo.toml)
 node --test clients/node/*.test.mjs && node clients/node/smoke.mjs target/release/wmlhost
 target/release/wmlhost install --extension-id <the extension's 32-letter id> [--browser chrome|brave|…|all]
 ```

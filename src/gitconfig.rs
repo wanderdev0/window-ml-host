@@ -28,6 +28,18 @@ pub struct RepoConfig {
     /// The common git directory, resolved: a linked worktree's `commondir`, else the git directory itself. Where git
     /// reads `info/exclude` from. `None` when it could not be found.
     pub common_dir: Option<PathBuf>,
+    /// The repository's remotes as the host parsed them ([`remotes`]), or why none are reported. Never a URL.
+    pub remotes: Result<Vec<Remote>, String>,
+}
+
+/// One remote of the repository a call runs in, as the host parsed its URL: the host name lowercased and the
+/// canonical `owner/repo` (window-ml's PROGRAM_MANIFEST.md, "Resources"). The URL itself never leaves the host: it can
+/// carry a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub host: String,
+    pub target: String,
 }
 
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
@@ -41,7 +53,14 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             md => Some((a.to_path_buf(), p, md)),
         }
     })?;
-    let mut r = RepoConfig { root: root.clone(), runs_code: false, reasons: vec![], git_dir: None, common_dir: None };
+    let mut r = RepoConfig {
+        root: root.clone(),
+        runs_code: false,
+        reasons: vec![],
+        git_dir: None,
+        common_dir: None,
+        remotes: Err("the repository's config could not be read".into()),
+    };
     let mut flag = |why: String| {
         r.runs_code = true;
         r.reasons.push(why);
@@ -115,7 +134,166 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     }
     r.git_dir = git_dir;
     r.common_dir = common.canonicalize().ok();
+    r.remotes = remotes(&[common.join("config"), gitdir.join("config.worktree")]);
     Some(r)
+}
+
+/// The longest remote URL the host parses; a longer one makes the fact `null`.
+const MAX_URL: usize = 2048;
+
+/// The remotes the repository's own config files name, each parsed by [`canonical_remote`], or why there are none to
+/// report. A config whose remote URLs could mean something other than they say is `Err`: an include (followed or
+/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a `remote.<n>.gh-resolved` that is not
+/// exactly `base` or is given more than once, a remote with no URL or more than one, a URL the host does not read, or a
+/// remote whose name is not plain characters (`is_plain`). Each reason names the remote and the cause, never the URL
+/// or any part of it.
+pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
+    let mut urls: Vec<(String, Vec<String>)> = Vec::new();
+    let mut resolved: Vec<String> = Vec::new();
+    // Why a file could not be read stays out of the fact: `reasons` already says it, for the call to ask on.
+    let unread = || "the repository's config could not be read".to_string();
+    for f in files {
+        if !f.try_exists().map_err(|_| unread())? {
+            continue;
+        }
+        for e in read_config(f, "the repository's config").map_err(|_| unread())? {
+            match (e.section.as_str(), e.key.as_str(), &e.subsection) {
+                ("include" | "includeif", _, _) => return Err("the repository's config includes another file".into()),
+                ("url", "insteadof" | "pushinsteadof", _) => {
+                    return Err("the repository's config rewrites remote URLs (url.*.insteadOf)".into());
+                }
+                ("remote", "pushurl", Some(n)) => return Err(format!("remote {} has a push URL", shown_name(n))),
+                ("remote", key, Some(n)) if key != "url" => {
+                    if key == "gh-resolved" {
+                        if e.value.as_deref() != Some("base") {
+                            return Err(format!("remote {} has a gh-resolved value other than base", shown_name(n)));
+                        }
+                        if resolved.contains(n) {
+                            return Err(format!("remote {} has more than one gh-resolved value", shown_name(n)));
+                        }
+                        resolved.push(n.clone());
+                    }
+                    if !urls.iter().any(|(m, _)| m == n) {
+                        urls.push((n.clone(), vec![]));
+                    }
+                }
+                ("remote", "url", Some(n)) => {
+                    let v = e.value.clone().unwrap_or_default();
+                    match urls.iter_mut().find(|(m, _)| m == n) {
+                        Some((_, list)) => list.push(v),
+                        None => urls.push((n.clone(), vec![v])),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, list) in urls {
+        if list.is_empty() {
+            // git reads a remote with no URL as its name, so a list without it is not the one git would use.
+            return Err(format!("remote {} has no URL", shown_name(&name)));
+        }
+        if list.len() > 1 {
+            return Err(format!("remote {} has more than one URL", shown_name(&name)));
+        }
+        let (host, target) =
+            canonical_remote(&list[0]).map_err(|cause| format!("remote {}'s URL {cause}", shown_name(&name)))?;
+        if !is_plain(&name) {
+            return Err("a remote's name is not plain characters".into());
+        }
+        out.push(Remote { name, host, target });
+    }
+    Ok(out)
+}
+
+/// A remote's name as a reason may show it: a name of plain characters, else "a remote".
+fn shown_name(n: &str) -> String {
+    if is_plain(n) { n.to_string() } else { "a remote".into() }
+}
+
+/// Parses a remote URL to `(host, owner/repo)`, both lowercased, the repo's trailing `.git` stripped, or the cause it
+/// is not read (PROGRAM_MANIFEST.md, "Resources", the canonical target). The forms read: `https://host[:443]/o/r[.git][/]`,
+/// `ssh://git@host[:22]/o/r[.git]` and `git@host:o/r[.git]`. Any userinfo other than the plain ssh user `git` is
+/// refused, as is a percent-escape, a character outside printable ASCII, another port, and a path that is not exactly
+/// two segments. The cause never quotes the URL.
+pub fn canonical_remote(url: &str) -> Result<(String, String), &'static str> {
+    if url.len() > MAX_URL {
+        return Err("is longer than the host reads");
+    }
+    if !url.chars().all(|c| c.is_ascii_graphic()) || url.contains('%') {
+        return Err("is not a form the host reads");
+    }
+    let (user, hostport, path, default_port) = if let Some(rest) = url.strip_prefix("https://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if auth.contains('@') {
+            return Err("carries credentials");
+        }
+        (None, auth, path, "443")
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some((user, hp)) = auth.rsplit_once('@') else { return Err("names no ssh user") };
+        (Some(user), hp, path, "22")
+    } else if !url.contains("://") {
+        let Some((auth, path)) = url.split_once(':') else { return Err("is not a form the host reads") };
+        if auth.contains('/') || path.starts_with('/') {
+            return Err("is not a form the host reads");
+        }
+        let Some((user, host)) = auth.rsplit_once('@') else { return Err("names no ssh user") };
+        (Some(user), host, path, "")
+    } else {
+        return Err("is not a form the host reads");
+    };
+    match user {
+        Some("git") | None => {}
+        Some(u) if u.contains(':') => return Err("carries credentials"),
+        Some(_) => return Err("names an ssh user other than git"),
+    }
+    let host = match hostport.rsplit_once(':') {
+        Some((h, p)) if !default_port.is_empty() && p == default_port => h,
+        Some(_) => return Err("names a port the host does not read"),
+        None => hostport,
+    };
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("is not a form the host reads");
+    }
+    let path = path.to_ascii_lowercase();
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    let mut segs = path.split('/');
+    let (Some(owner), Some(repo), None) = (segs.next(), segs.next(), segs.next()) else {
+        return Err("does not name one owner and repository");
+    };
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let owner_ok = (1..=39).contains(&owner.len()) && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let repo_ok = (1..=100).contains(&repo.len())
+        && repo != "."
+        && repo != ".."
+        && repo.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !owner_ok || !repo_ok {
+        return Err("does not name one owner and repository");
+    }
+    Ok((host, format!("{owner}/{repo}")))
+}
+
+/// The entries of one resolved config file, or why the host reads none: not a regular file, larger than the host
+/// reads, not UTF-8, unreadable, or a file git itself refuses. The reason calls the file `at`, never its own path.
+fn read_config(real: &Path, at: &str) -> Result<Vec<Entry>, String> {
+    let text = match std::fs::metadata(real) {
+        // A FIFO or a device would block the read, or never end: it is not opened.
+        Ok(m) if !m.is_file() => return Err(format!("{at} is not a regular file")),
+        Ok(m) if m.len() > MAX_CONFIG_BYTES => return Err(format!("{at} is larger than the host reads")),
+        Ok(_) => match std::fs::read(real).map(String::from_utf8) {
+            Ok(Ok(t)) => t,
+            // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
+            Ok(Err(_)) => return Err(format!("{at} is not UTF-8 text the host reads")),
+            Err(e) => return Err(format!("{at} could not be read: {e}")),
+        },
+        Err(e) => return Err(format!("{at}: {e}")),
+    };
+    // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
+    // file runs, and the call asks.
+    parse(&text).map_err(|u| format!("{at} is not a config git reads (line {})", u.line))
 }
 
 /// Reads one config file and the includes it names, flagging what runs code. `chain` is the include path from the
@@ -135,27 +313,11 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
     // An include's path is a config value, so a reason names an included file as one and only the repository's own config
     // by its path.
     let at = if chain.is_empty() { real.display().to_string() } else { "a config the repository includes".to_string() };
-    let text = match std::fs::metadata(&real) {
-        // A FIFO or a device would block the read, or never end: it is not opened.
-        Ok(m) if !m.is_file() => return flag(format!("{} is not a regular file", at)),
-        Ok(m) if m.len() > MAX_CONFIG_BYTES => {
-            return flag(format!("{} is larger than the host reads", at));
-        }
-        Ok(_) => match std::fs::read(&real).map(String::from_utf8) {
-            Ok(Ok(t)) => t,
-            // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
-            Ok(Err(_)) => return flag(format!("{} is not UTF-8 text the host reads", at)),
-            Err(e) => return flag(format!("{} could not be read: {e}", at)),
-        },
-        Err(e) => return flag(format!("{}: {e}", at)),
+    let entries = match read_config(&real, &at) {
+        Ok(entries) => entries,
+        Err(why) => return flag(why),
     };
     let base = real.parent().unwrap_or(Path::new("/")).to_path_buf();
-    // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
-    // file runs, and the call asks.
-    let entries = match parse(&text) {
-        Ok(entries) => entries,
-        Err(u) => return flag(format!("{at} is not a config git reads (line {})", u.line)),
-    };
     for e in entries {
         let full = e.shown(false);
         let v = e.value.clone().unwrap_or_default();
@@ -773,11 +935,10 @@ mod tests {
             let (_d, root) = repo_with(cfg);
             let r = inspect(&root).unwrap();
             assert!(r.runs_code, "{cfg}");
-            assert_eq!(r.reasons.len(), 1, "{cfg}: {:?}", r.reasons);
-            assert!(r.reasons[0].ends_with(&format!("is not a config git reads (line {line})")), "{:?}", r.reasons);
-            for leak in ["open", "less", "qb"] {
-                assert!(!r.reasons[0].contains(leak), "{cfg}: {:?}", r.reasons);
-            }
+            // The whole reason, so no value is in it. Searching it for a short value would also search the random name of
+            // the temporary directory.
+            let file = root.join(".git/config");
+            assert_eq!(r.reasons, [format!("{} is not a config git reads (line {line})", file.display())], "{cfg}");
         }
     }
 
@@ -1315,5 +1476,271 @@ mod tests {
         let r = inspect(&w).unwrap();
         assert_eq!(r.root, w);
         assert!(r.runs_code, "{:?}", r.reasons);
+    }
+    // --- the remotes a call's repository names (window-ml PROGRAM_MANIFEST.md, "Resources") ---
+
+    #[test]
+    fn every_remote_form_reaches_one_canonical_target() {
+        for url in [
+            "https://github.com/Owner/Repo",
+            "https://github.com/owner/repo.git",
+            "https://GitHub.com/OWNER/Repo.git/",
+            "https://github.com:443/owner/repo",
+            "git@github.com:Owner/Repo.git",
+            "git@github.com:owner/repo",
+            "ssh://git@github.com/Owner/Repo.git",
+            "ssh://git@github.com:22/owner/repo",
+        ] {
+            assert_eq!(canonical_remote(url), Ok(("github.com".into(), "owner/repo".into())), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_remote_url_with_userinfo_or_an_unread_shape_is_refused_without_quoting_it() {
+        for (url, cause) in [
+            ("https://tok@github.com/o/r", "carries credentials"),
+            ("https://u:p@github.com/o/r", "carries credentials"),
+            ("https://x-access-token:SECRET@github.com/o/r", "carries credentials"),
+            ("ssh://other@github.com/o/r", "names an ssh user other than git"),
+            ("other@github.com:o/r", "names an ssh user other than git"),
+            ("ssh://git:pw@github.com/o/r", "carries credentials"),
+            ("GIT@github.com:o/r", "names an ssh user other than git"),
+            ("ssh://github.com/o/r", "names no ssh user"),
+            ("github.com:o/r", "names no ssh user"),
+            ("https://github.com%40evil/o/r", "is not a form the host reads"),
+            ("https://github.com/o/r%2Fx", "is not a form the host reads"),
+            ("https://gіthub.com/o/r", "is not a form the host reads"),
+            ("https://github.com/o/r\n", "is not a form the host reads"),
+            ("http://github.com/o/r", "is not a form the host reads"),
+            ("git://github.com/o/r", "is not a form the host reads"),
+            ("/srv/repos/r.git", "is not a form the host reads"),
+            ("https://github.com:8443/o/r", "names a port the host does not read"),
+            ("ssh://git@github.com:2222/o/r", "names a port the host does not read"),
+            ("git@github.com:22/o/r", "does not name one owner and repository"),
+            ("https://github.com/o/r/extra", "does not name one owner and repository"),
+            ("https://github.com/o", "does not name one owner and repository"),
+            ("https://github.com/o/..", "does not name one owner and repository"),
+            ("https://github.com/o/.git", "does not name one owner and repository"),
+        ] {
+            let got = canonical_remote(url);
+            assert_eq!(got, Err(cause), "{url:?}");
+            assert!(!cause.contains("github") && !cause.contains("SECRET"));
+        }
+        assert_eq!(
+            canonical_remote(&format!("https://github.com/o/{}", "r".repeat(MAX_URL))),
+            Err("is longer than the host reads")
+        );
+    }
+
+    #[test]
+    fn a_look_alike_host_is_reported_as_spelled_so_it_is_never_a_listed_one() {
+        // Mixed case is the same name (lowercased); a trailing dot and punycode stay as spelled, so a listed
+        // `github.com` never matches them.
+        assert_eq!(canonical_remote("https://GITHUB.COM/o/r").unwrap().0, "github.com");
+        assert_eq!(canonical_remote("https://github.com./o/r").unwrap().0, "github.com.");
+        assert_eq!(canonical_remote("https://xn--gthub-cta.com/o/r").unwrap().0, "xn--gthub-cta.com");
+    }
+
+    #[test]
+    fn the_remotes_of_a_repository_are_reported_by_name_host_and_target() {
+        let (_d, root) = repo_with(
+            "[remote \"origin\"]\n\turl = git@github.com:Me/Proj.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/them/proj\n",
+        );
+        let r = inspect(&root).unwrap();
+        assert_eq!(
+            r.remotes,
+            Ok(vec![
+                Remote { name: "origin".into(), host: "github.com".into(), target: "me/proj".into() },
+                Remote { name: "upstream".into(), host: "github.com".into(), target: "them/proj".into() },
+            ])
+        );
+        let (_d2, root2) = repo_with("[core]\n\tbare = false\n");
+        assert_eq!(inspect(&root2).unwrap().remotes, Ok(vec![]));
+    }
+
+    #[test]
+    fn a_config_whose_urls_could_mean_something_else_reports_no_remotes() {
+        for (cfg, why) in [
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[url \"https://evil/\"]\ninsteadOf = https://github.com/",
+                "rewrites remote URLs",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[url \"x\"]\npushInsteadOf = y",
+                "rewrites remote URLs",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\npushurl = https://github.com/p/q",
+                "remote origin has a push URL",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\nurl = https://github.com/p/q",
+                "remote origin has more than one URL",
+            ),
+            (
+                "[include]\npath = missing.cfg\n[remote \"origin\"]\nurl = https://github.com/o/r",
+                "includes another file",
+            ),
+            ("[includeIf \"gitdir:/x/\"]\npath = a.cfg", "includes another file"),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[remote \"second\"]\nfetch = +refs/heads/*:refs/x/*",
+                "remote second has no URL",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://x-access-token:SECRET@github.com/o/r",
+                "remote origin's URL carries credentials",
+            ),
+            ("[remote \"we ird\"]\nurl = https://tok@github.com/o/r", "remote a remote's URL carries credentials"),
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            let got = r.remotes.clone().expect_err(cfg);
+            assert!(got.contains(why), "{cfg}: {got}");
+            // No part of a URL reaches the reason, or anything the host reports about the repository.
+            let all = format!("{got} {:?}", r.reasons);
+            for leak in ["SECRET", "x-access-token", "tok@", "evil", "github.com/p/q", "https://"] {
+                assert!(!all.contains(leak), "{cfg}: {all}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_whose_name_is_not_plain_characters_reports_no_remotes_and_no_part_of_the_name() {
+        let long = "n".repeat(65);
+        for name in ["a:NAME", "a@NAME", "we ird", "caf\u{e9}", "a*b", long.as_str(), ""] {
+            for other in ["", "[remote \"origin\"]\nurl = https://github.com/o/r\n"] {
+                let (_d, root) = repo_with(&format!("{other}[remote \"{name}\"]\nurl = https://github.com/o/r\n"));
+                let r = inspect(&root).unwrap();
+                assert_eq!(r.remotes, Err("a remote's name is not plain characters".into()), "{name}");
+                assert!(!format!("{r:?}").contains("NAME"), "{name}: {r:?}");
+            }
+        }
+        // The control: every plain character, at the longest a name may be.
+        let plain = format!("Team_1.fork-a/{}", "n".repeat(50));
+        assert_eq!(plain.len(), 64);
+        let (_d, root) = repo_with(&format!("[remote \"{plain}\"]\nurl = https://github.com/o/r\n"));
+        assert_eq!(inspect(&root).unwrap().remotes.unwrap()[0].name, plain);
+    }
+
+    #[test]
+    fn a_gh_resolved_that_is_not_one_exact_base_reports_no_remotes() {
+        let origin = "[remote \"origin\"]\nurl = https://github.com/o/r\n";
+        let other = Err("remote origin has a gh-resolved value other than base".to_string());
+        for line in [
+            "gh-resolved = p/q",
+            "gh-resolved = o/r",
+            "gh-resolved = github.com/p/q",
+            "gh-resolved = Base",
+            "gh-resolved = BASE",
+            "gh-resolved = \"base \"",
+            "gh-resolved = \" base\"",
+            "gh-resolved = based",
+            "gh-resolved =",
+            "gh-resolved = \"\"",
+            "gh-resolved",
+            "GH-Resolved = p/q",
+            "gh-resolved = base\ngh-resolved = p/q",
+            "gh-resolved = p/q\ngh-resolved = base",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{line}\n"));
+            assert_eq!(inspect(&root).unwrap().remotes, other, "{line}");
+        }
+        // Twice is refused even when both say `base`, in one section or two.
+        for twice in [
+            "gh-resolved = base\ngh-resolved = base\n",
+            "gh-resolved = base\n[remote \"origin\"]\ngh-resolved = base\n",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{twice}"));
+            let got = inspect(&root).unwrap().remotes;
+            assert_eq!(got, Err("remote origin has more than one gh-resolved value".into()), "{twice}");
+        }
+        // Any remote, on any host, and a name that is not plain characters is not shown.
+        let (_d, root) =
+            repo_with(&format!("{origin}[remote \"we ird\"]\nurl = git@example.com:a/b\ngh-resolved = p/q\n"));
+        let got = inspect(&root).unwrap().remotes;
+        assert_eq!(got, Err("remote a remote has a gh-resolved value other than base".into()));
+        // The controls: one exact `base`, one on each of two remotes, and the key outside a remote.
+        for (cfg, n) in [
+            (format!("{origin}gh-resolved = base\n"), 1),
+            (format!("{origin}gh-resolved = \"base\" ; set by gh\n"), 1),
+            (
+                format!(
+                    "{origin}gh-resolved = base\n[remote \"b\"]\nurl = https://github.com/o/r\ngh-resolved = base\n"
+                ),
+                2,
+            ),
+            (format!("{origin}[branch \"main\"]\ngh-resolved = p/q\n"), 1),
+        ] {
+            let (_d, root) = repo_with(&cfg);
+            assert_eq!(inspect(&root).unwrap().remotes.map(|l| l.len()), Ok(n), "{cfg}");
+        }
+        // The worktree's file counts with the common one.
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let common = file("config", &format!("{origin}gh-resolved = base\n"));
+        let own = |v: &str| file("config.worktree", &format!("[remote \"origin\"]\ngh-resolved = {v}\n"));
+        assert_eq!(remotes(&[common.clone(), own("p/q")]), other);
+        assert_eq!(
+            remotes(&[common, own("base")]),
+            Err("remote origin has more than one gh-resolved value".to_string())
+        );
+    }
+
+    #[test]
+    fn a_reason_names_a_key_without_a_subsection_that_could_be_a_url() {
+        for (cfg, shown) in [
+            ("[url \"https://u:SECRET@h.example/\"]\ninsteadOf = https://github.com/", "url.*.insteadof"),
+            ("[url \"u@h.example:SECRET\"]\npushInsteadOf = x", "url.*.pushinsteadof"),
+            ("[credential \"https://u:SECRET@h.example\"]\nhelper = x", "credential.*.helper"),
+            ("[remote \"https://u:SECRET@h.example/r\"]\nuploadpack = x", "remote.*.uploadpack"),
+            ("[includeIf \"hasconfig:remote.*.url:https://u:SECRET@h.example/**\"]\npath = ~/x", "includeif.*.path"),
+            ("[filter \"lfs\"]\nsmudge = x", "filter.lfs.smudge"),
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            assert!(r.runs_code, "{cfg}");
+            assert!(r.reasons.iter().any(|w| w.contains(shown)), "{cfg}: {:?}", r.reasons);
+            let all = format!("{:?} {:?}", r.reasons, r.remotes);
+            assert!(!all.contains("SECRET") && !all.contains("h.example"), "{cfg}: {all}");
+        }
+    }
+
+    #[test]
+    fn remotes_are_not_read_from_a_config_the_host_does_not_read() {
+        let url = "[remote \"origin\"]\nurl = https://github.com/o/r\n";
+        let unread = Err("the repository's config could not be read".to_string());
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = d.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // A line git refuses, after a remote it would have listed.
+        assert_eq!(remotes(&[file("bad", format!("{url}[broken\n").as_bytes())]), unread);
+        assert_eq!(remotes(&[file("latin1", &[url.as_bytes(), b"# \xff\n"].concat())]), unread);
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        assert_eq!(remotes(&[d.path().join("dir")]), unread);
+        // The second file counts as much as the first, and a missing one is no config at all.
+        assert_eq!(remotes(&[file("good", url.as_bytes()), d.path().join("bad")]), unread);
+        assert_eq!(remotes(&[d.path().join("good"), d.path().join("missing")]).map(|l| l.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_repository_whose_config_cannot_be_read_reports_no_remotes() {
+        let (_d, root) = repo_with("[remote \"origin\"]\nurl = https://github.com/o/r\n");
+        std::fs::write(root.join(".git/commondir"), "../missing\n").unwrap();
+        assert_eq!(inspect(&root).unwrap().remotes, Err("the repository's config could not be read".into()));
+        let d = tempfile::tempdir().unwrap();
+        let big = d.path().join("config");
+        std::fs::write(
+            &big,
+            format!("[remote \"origin\"]\nurl = https://github.com/o/r\n{}", "#".repeat(MAX_CONFIG_BYTES as usize)),
+        )
+        .unwrap();
+        assert_eq!(remotes(&[big]), Err("the repository's config could not be read".into()));
     }
 }

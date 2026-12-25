@@ -126,11 +126,12 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
                "fingerprint": "16777234:1152921500312187:134512:1760000000123456789" },
   "cwd": { "path": "/Users/me/src/proj", "inRoot": true },  // + "containsSecret" with walkCwd
   "env": { "set": ["LC_ALL"], "secrets": [], "free": true }, // names only; free: every name is on the FREE list
-  "repo": { "root": "/Users/me/src/proj", "reasons": [] },  // null outside a git repository
+  "repo": { "root": "/Users/me/src/proj", "reasons": [],    // null outside a git repository
+            "remotes": [{ "name": "origin", "host": "github.com", "target": "me/proj" }] },  // or null + "remotesWhy"
   "repoConfigRunsCode": false,                  // the repository's own config makes git run a program; false with no repository
   "paths": [{ "arg": 3, "given": "HEAD~1", "path": "/Users/me/src/proj/HEAD~1",
               "inRoot": true, "secret": false, "exists": false }],
-  "credential": null,                           // { provider, ports, profile } when the spawn asked for one and it is honoured
+  "credential": null,                           // { provider, ports, hosts, profile, scopeEnforced } when the spawn asked for one and it is honoured
   "effects": "unknown",                         // from the program manifest once one exists (root F); "unknown" until then
   "mode": "host",
   "sandboxed": true,
@@ -202,6 +203,26 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   `true` with the reason. A path a gitfile or a `commondir` file names is shown to at most 256 characters, a cut one
   ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
   `repo` is `null`: there is no repository config to run. The person's global config is not read.
+- **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
+  in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
+  is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's
+  PROGRAM_MANIFEST.md, "Resources"). The host knows no manifest; which hosts count is the describer's rule. Read forms:
+  `https://host[:443]/o/r`, `ssh://git@host[:22]/o/r` and `git@host:o/r`, each with an optional `.git`. A repository
+  with no remote is `[]`.
+  - `remotes` is `null` when the host could not tell, and `remotesWhy` says why. Causes:
+    - any `include` or `includeIf`;
+    - a `url.*.insteadOf` or `pushInsteadOf`;
+    - a `remote.<n>.pushurl`;
+    - a `remote.<n>.gh-resolved` whose value is not exactly `base`, or more than one of them on a remote;
+    - a remote with more than one URL;
+    - a remote whose name is not plain characters;
+    - a config it cannot read;
+    - a URL that is longer than 2048 characters, or outside printable ASCII;
+    - a percent-escape, another port, or a path that is not exactly two segments;
+    - a URL that carries any userinfo other than the plain ssh user `git`.
+  - **No remote URL ever leaves the host**, because a URL can hold a token. The URL is not in this fact, not in
+    `remotesWhy` (which names the remote and the cause: "remote origin's URL carries credentials"), and not in any
+    error. A remote whose name is not plain characters is named "a remote".
 - **`env.free`**: every variable the call sets is one of `LANG`, `LC_*`, `TZ`, `NO_COLOR`, `COLUMNS`, or `TERM=dumb`.
 - **`secret`** is the host's name check (`.env`, `*.pem`, `id_*`, `.ssh/`, …; the list is `SECRET_PATTERNS` in
   `src/facts.rs`) on the resolved path and on the path as given.
@@ -324,7 +345,10 @@ one that answers anonymously without saying so:
 - Not over the hub (`CredentialRefused`): only a connection on this machine may send the person's token.
 
 The facts then carry `"credential": { "provider": "github", "ports": [443], "hosts": [<names>], "profile":
-"credentialed:github" }`.
+"credentialed:github", "scopeEnforced": false }`. `scopeEnforced` says whether the credential itself is held to the
+resource a policy allowed. github's is `false`: `gh auth token` is the person's own token, which reaches every
+repository they can write to, so the repository a policy names is decided by the policy and the describer and not
+narrowed on the wire.
 At `start`, after the verdict and before the program runs, the host obtains the token by running the call's own
 resolved binary unconfined with the provider's arguments (`gh auth token --hostname github.com`), in an environment of
 the host's `HOME`, `USER`, `LOGNAME`, the call's `PATH` and the person's own `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
@@ -334,7 +358,9 @@ with `SecretUnavailable` and the program never runs. The child gets `GH_TOKEN`, 
 directory under its `$TMPDIR` (none of the person's gh config is read), `GH_PROMPT_DISABLED=1`,
 `GH_NO_UPDATE_NOTIFIER=1` and `GH_TELEMETRY=0`, and the call's proxy in `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
 `http_proxy`, `ALL_PROXY` and `all_proxy` (`http://127.0.0.1:<port>`), with `NO_PROXY` and `no_proxy` empty. The token
-never crosses the protocol.
+never crosses the protocol. The child also gets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, which a call
+cannot set: a git it runs reads the repository's own config and no other, so the person's global identity,
+`safe.directory` and URL rewrites do not apply inside a credentialed call.
 
 The host starts a CONNECT proxy for the call on `127.0.0.1:<ephemeral>` (`src/proxy.rs`) and closes it before `done`.
 On Linux the call has no network of its own (`--unshare-net`): the proxy listens on a unix socket bound into the

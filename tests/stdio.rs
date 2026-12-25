@@ -1394,6 +1394,58 @@ fn a_plain_repository_runs_no_code_and_a_plain_directory_is_no_repository() {
     h.close();
 }
 
+// --- the repository's remotes, by name, host and canonical target (window-ml PROGRAM_MANIFEST.md, "Resources") ---
+
+#[test]
+fn spawn_reports_each_remote_by_name_host_and_target_and_never_its_url() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "git@github.com:Me/Proj.git"]);
+    git(&["remote", "add", "fork", "https://GitLab.example/Them/proj"]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(
+        f["repo"]["remotes"],
+        json!([
+            { "name": "origin", "host": "github.com", "target": "me/proj" },
+            { "name": "fork", "host": "gitlab.example", "target": "them/proj" },
+        ]),
+        "{f}"
+    );
+    assert_eq!(f["repo"].get("remotesWhy"), None);
+    h.close();
+}
+
+#[test]
+fn a_remote_url_with_a_token_nulls_the_remotes_and_no_byte_of_it_reaches_the_facts() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://x-access-token:SECRET123@github.com/o/r.git"]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r }));
+    assert_eq!(f["repo"]["remotes"], Value::Null, "{f}");
+    assert_eq!(f["repo"]["remotesWhy"], "remote origin's URL carries credentials");
+    let all = f.to_string();
+    for leak in ["SECRET123", "x-access-token", "https://"] {
+        assert!(!all.contains(leak), "{leak} in {all}");
+    }
+    h.close();
+}
+
+#[test]
+fn a_repository_with_no_remote_reports_an_empty_list() {
+    let (_d, r) = root();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    assert_eq!(h.ok("spawn", json!({ "argv": ["true"], "cwd": r }))["repo"]["remotes"], json!([]));
+    h.close();
+}
+
 #[test]
 fn a_walked_argument_or_cwd_reports_the_secrets_beneath_it() {
     let (_d, r) = root();
@@ -3647,7 +3699,8 @@ fn a_credentialed_gh_reaches_only_its_proxy_and_the_proxy_only_the_listed_hosts(
     ]);
     assert_eq!(
         f["credential"],
-        json!({ "provider": "github", "ports": [443], "hosts": hosts, "profile": "credentialed:github" })
+        json!({ "provider": "github", "ports": [443], "hosts": hosts, "profile": "credentialed:github",
+                "scopeEnforced": false })
     );
     assert_eq!(f["placement"], "host-sandbox");
     let out = text(&h.read_all(&d["stdout"]));
@@ -4170,6 +4223,8 @@ fn a_credentialed_call_cannot_set_any_environment_name_that_would_point_gh_elsew
         "gh_token",
         "Gh_Token",
         "GH_HOST",
+        "GH_REPO",
+        "gh_repo",
         "GH_CONFIG_DIR",
         "gh_config_dir",
         "GH_ENTERPRISE_TOKEN",
@@ -4202,6 +4257,102 @@ fn a_credentialed_call_cannot_set_any_environment_name_that_would_point_gh_elsew
     // The control: a name on the free list is accepted, so the refusals above are not a blanket no-env rule.
     h.ok("spawn", json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred, "env": { "LC_ALL": "C" } }));
     h.close();
+}
+
+#[test]
+fn a_repository_or_host_named_in_the_hosts_own_environment_never_reaches_a_credentialed_call() {
+    // The call's own `env` is the row above; this is the environment the host itself was started with.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let (_d, r) = root();
+    let (_b, bin) = fake_program("gh", "echo \"repo=[$GH_REPO] host=[$GH_HOST] lang=[$LC_ALL]\"");
+    let mut h = Host::start_with_env(&[("GH_REPO", "p/q"), ("GH_HOST", "ghe.example.com"), ("LC_ALL", "C")]);
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    configure_with(&mut h, &r, &bin, true);
+    let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+    let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred }));
+    // `LC_ALL` is the control: a variable the base passes does arrive.
+    assert_eq!(text(&h.read_all(&d["stdout"])).trim(), "repo=[] host=[] lang=[C]");
+    h.close();
+}
+
+/// The folder of the git program itself, for a call's `path`. `/usr/bin/git` on macOS is a launcher that first looks
+/// for the selected developer tools.
+fn real_git_dir() -> PathBuf {
+    let out = std::process::Command::new("git").arg("--exec-path").output().expect("git runs");
+    let git = Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("git");
+    git.canonicalize().expect("git is in its own exec path").parent().unwrap().to_path_buf()
+}
+
+#[test]
+fn a_git_under_a_credentialed_call_reads_the_repositorys_config_and_no_other() {
+    // Both of the person's global files rewrite the remote's URL and name another repository for gh. The same git reads
+    // them once the host's two names are unset, under the same profile, so they are there and readable.
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let (_d, r) = root();
+    let repo = r.join("proj");
+    std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/refs")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/me/proj\n",
+    )
+    .unwrap();
+    let body = "ask() {\n\
+                echo \"$1 url=[$(git remote get-url origin)]\"\n\
+                echo \"$1 resolved=[$(git config --get remote.origin.gh-resolved)]\"\n\
+                echo \"$1 identity=[$(git config --get user.name)]\"\n\
+                }\n\
+                echo \"global=[$GIT_CONFIG_GLOBAL] nosystem=[$GIT_CONFIG_NOSYSTEM]\"\n\
+                ask held\n\
+                git config --show-origin --list | while read -r l; do echo \"from $l\"; done\n\
+                unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM\n\
+                ask unset";
+    let (_b, bin) = fake_program("gh", body);
+    let git_dir = real_git_dir();
+    for file in [".gitconfig", ".config/git/config"] {
+        let planted = home.join(file);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(
+            &planted,
+            "[url \"https://github.com/other/\"]\n\tinsteadOf = https://github.com/me/\n\
+             [remote \"origin\"]\n\tgh-resolved = p/q\n[user]\n\tname = Person\n",
+        )
+        .unwrap();
+        let mut h = Host::start_with_env(&[("HOME", home.to_str().unwrap())]);
+        if !holds_credentials(&mut h) {
+            return h.close();
+        }
+        h.ok("configure", json!({ "roots": [r], "sandbox": true, "path": [bin, git_dir, "/usr/bin", "/bin"] }));
+        let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+        let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": repo, "credential": cred }));
+        assert_eq!(d["envelope"]["profile"], json!("credentialed:github"), "{d}");
+        let out = text(&h.read_all(&d["stdout"]));
+        let all = format!("{file}: {out}{}", text(&h.read_all(&d["stderr"])));
+        for line in [
+            "global=[/dev/null] nosystem=[1]",
+            "held url=[https://github.com/me/proj]",
+            "held resolved=[]",
+            "held identity=[]",
+            "unset url=[https://github.com/other/proj]",
+            "unset resolved=[p/q]",
+            "unset identity=[Person]",
+        ] {
+            assert!(out.lines().any(|l| l == line), "no line {line:?} in {all}");
+        }
+        // Every value came from the repository's file or from the host's own settings, and some came from each.
+        let from: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("from ")).collect();
+        assert!(from.iter().any(|l| l.starts_with("file:.git/config")), "{all}");
+        assert!(from.iter().any(|l| l.starts_with("command line:")), "{all}");
+        assert!(from.iter().all(|l| l.starts_with("file:.git/config") || l.starts_with("command line:")), "{all}");
+        std::fs::remove_file(&planted).unwrap();
+        h.close();
+    }
 }
 
 #[test]

@@ -5609,7 +5609,7 @@
     {
       "name": "hostile/manifest-unknown-key",
       "reply": {
-        "error": "manifest: unknown field `nonsense`, expected one of `$schema`, `program`, `version`, `entrypoint`, `okCodes`, `echoes`, `env`, `reveals`, `credential`, `network`, `flavours`, `command`"
+        "error": "manifest: unknown field `nonsense`, expected one of `$schema`, `program`, `version`, `entrypoint`, `okCodes`, `echoes`, `env`, `reveals`, `credential`, `network`, `flavours`, `resources`, `command`"
       },
       "request": "{\"argv\":[\"rm\",\"a\"],\"manifest\":{\"command\":{\"clusters\":true,\"dashIsPath\":true,\"effects\":[\"write-names\"],\"flags\":{\"-R\":{\"recursive\":true},\"-d\":{},\"-f\":{},\"-i\":{},\"-r\":{\"recursive\":true},\"-v\":{}},\"noPaths\":\"nothing\",\"optionsFirst\":true,\"paths\":\"operands\",\"terminator\":\"--\"},\"echoes\":false,\"nonsense\":1,\"okCodes\":[0],\"program\":\"rm\",\"version\":{\"args\":[],\"pattern\":\"\",\"range\":\"*\"}}}"
     },

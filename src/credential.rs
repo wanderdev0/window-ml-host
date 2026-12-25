@@ -40,10 +40,23 @@ pub struct Provider {
     pub fixed_env: &'static [(&'static str, &'static str)],
     /// The host's own variables the TOKEN FETCH sees (where the person's program keeps its config); never the call.
     pub fetch_pass: &'static [&'static str],
+    /// Whether the credential itself is held to the call's resource scope (the repository a policy allowed), reported
+    /// as `credential.scopeEnforced`. `false` when the token reaches every resource the person can: the scope is then
+    /// decided by the policy and the describer, and nothing on the wire narrows it.
+    pub scope_enforced: bool,
 }
 
 /// Every provider this host holds.
-pub const PROVIDERS: &[Provider] = &[Provider {
+pub const PROVIDERS: &[Provider] = &[
+    GITHUB,
+    #[cfg(feature = "test-provider")]
+    WMLTARGET,
+];
+
+#[cfg(all(feature = "test-provider", not(debug_assertions)))]
+compile_error!("`test-provider` is for tests: an optimized build must not hold it");
+
+const GITHUB: Provider = Provider {
     name: "github",
     program: "gh",
     ports: &[443],
@@ -61,7 +74,26 @@ pub const PROVIDERS: &[Provider] = &[Provider {
     config_env: "GH_CONFIG_DIR",
     fixed_env: &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_TELEMETRY", "0")],
     fetch_pass: &["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN"],
-}];
+    // `gh auth token` is the person's own OAuth token: every repository they can write to.
+    scope_enforced: false,
+};
+
+/// The tests' own provider: its program is tests/bin/wmltarget.rs, and its one host is a name only the proxy of this
+/// build can reach.
+#[cfg(feature = "test-provider")]
+const WMLTARGET: Provider = Provider {
+    name: "wmltarget",
+    program: "wmltarget",
+    ports: &[443],
+    hosts: &["target.test"],
+    profile: "credentialed:wmltarget",
+    token_args: &["print-token"],
+    token_env: "WMLTARGET_TOKEN",
+    config_env: "WMLTARGET_CONFIG_DIR",
+    fixed_env: &[],
+    fetch_pass: &[],
+    scope_enforced: false,
+};
 
 /// The manifests a credential is honoured for: byte copies of window-ml's shipped ones, pinned with the rest of
 /// `vectors/program-manifests/` (`tests/manifest_vectors.rs`). A unit test holds every vector manifest that names a
@@ -72,6 +104,8 @@ pub const PROVIDERS: &[Provider] = &[Provider {
 const PINNED: &[(&str, &[u8])] = &[
     ("gh.json", include_bytes!("../vectors/program-manifests/manifests/gh.json")),
     ("gh.json", include_bytes!("../pinned/gh.v1.json")),
+    #[cfg(feature = "test-provider")]
+    ("wmltarget.json", include_bytes!("../tests/fixtures/manifests/wmltarget.json")),
 ];
 
 /// The variables a credentialed call's proxy URL goes in (every client's spelling), and those emptied so no host is
@@ -216,6 +250,10 @@ fn token_from(b: &[u8]) -> Option<String> {
     let s = s.strip_suffix('\r').unwrap_or(s);
     (!s.is_empty() && s.len() <= MAX_TOKEN && s.bytes().all(|c| c.is_ascii_graphic())).then(|| s.to_string())
 }
+
+/// What every credentialed call's environment holds for the git its program runs: the repository's own config, which
+/// the host reads for the facts, is the only config file git reads. A call may not set either name (src/env.rs).
+pub const GIT_ENV: &[(&str, &str)] = &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
 
 /// What a credentialed `gh` may exec beside its own chain: `git`, the first on the call's PATH as gh finds it, and from
 /// git's exec path `git` itself (how git runs its own subcommands) and the https remote helpers. Missing pieces are left

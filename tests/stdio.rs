@@ -2028,7 +2028,11 @@ fn a_linked_worktrees_git_file_is_read_only_and_git_works_in_the_worktree() {
         return h.close();
     }
     h.ok("configure", json!({ "roots": [m, w, o] }));
-    for roots in git_file_scopes() {
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
         let mut run = |argv: Value| {
             let args = json!({ "argv": argv, "cwd": w });
             if roots { run_envelope(&mut h, args, json!({ "write": "roots", "exec": "any" })).1 } else { h.run(args).1 }
@@ -2064,11 +2068,6 @@ fn a_linked_worktrees_git_file_is_read_only_and_git_works_in_the_worktree() {
         assert_eq!(d["code"] == 0, !roots, "git checkout of a top-level file (roots: {roots}): {d}");
     }
     h.close();
-}
-
-/// Whether to run a `.git` file's row under today's floor and under `write: "roots"`.
-fn git_file_scopes() -> Vec<bool> {
-    if cfg!(target_os = "macos") { vec![false, true] } else { vec![false] }
 }
 
 /// An absent `.git` is not made as a file on macOS, at any depth. On Linux the floor reports one at a root's top.

@@ -427,9 +427,10 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
                             continue;
                         }
                         if let Some((_, held)) = PROTECTED_WITHIN.iter().find(|(dir, _)| *dir == name) {
-                            // A project may keep a regular file named `.config` (the Linux kernel does). It gets a
-                            // file's rights, the root's edit grant: file-level ops on a file are a hard Landlock error.
-                            if name == ".config" && !ent.file_type().is_ok_and(|t| t.is_dir()) {
+                            // A project may keep a regular file named `.config` (the Linux kernel does), and a linked
+                            // worktree's `.git` is one. It gets a file's rights, the root's edit grant: file-level ops
+                            // on a file are a hard Landlock error. The read-only bind holds `.git`.
+                            if !ent.file_type().is_ok_and(|t| t.is_dir()) {
                                 continue;
                             }
                             write_files.push(ent.path());
@@ -2104,14 +2105,16 @@ mod tests {
     }
 
     #[test]
-    fn landlock_gives_a_regular_file_named_config_the_roots_edit_grant_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join(".config");
-        std::fs::write(&file, "x").unwrap();
-        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
-        let rules = landlock_rules(&pl, 4);
-        assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
-        assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+    fn landlock_gives_a_regular_file_named_config_or_git_the_roots_edit_grant_alone() {
+        for name in [".config", ".git"] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join(name);
+            std::fs::write(&file, "x").unwrap();
+            let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+            let rules = landlock_rules(&pl, 4);
+            assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
+            assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+        }
     }
 
     #[test]

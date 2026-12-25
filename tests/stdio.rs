@@ -1948,6 +1948,49 @@ fn write_roots_holds_the_git_directory_of_config_and_leaves_its_siblings_writabl
     h.close();
 }
 
+/// A project may keep a regular file named `.config` (the Linux kernel does): a call there runs and edits it in place.
+#[test]
+fn write_roots_edits_a_regular_file_named_config() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".config"), "a\n").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    if cfg!(target_os = "linux") && landlock_abi(&mut h).is_none() {
+        return h.close();
+    }
+    let d = roots_envelope(&mut h, &r, "echo b >> .config");
+    assert_eq!(d["code"], 0, "{d}");
+    assert_eq!(std::fs::read_to_string(r.join(".config")).unwrap(), "a\nb\n");
+    h.close();
+}
+
+/// With no envelope the top level is not name-immutable; the directory that holds a protected name still cannot be
+/// moved away. On Linux it can (docs/SANDBOX.md, the limits of a protected name).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_that_holds_a_protected_name_cannot_be_moved_on_macos() {
+    let (_d, r) = root();
+    for d in [".config/git", ".git/hooks", "plain"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    for name in [".config", ".git"] {
+        let (_, d) = h.run(json!({ "argv": ["mv", name, "other"], "cwd": r }));
+        assert_ne!(d["code"], 0, "{name}: {d}");
+        assert!(r.join(name).exists() && !r.join("other").exists(), "{name}");
+    }
+    let (_, d) = h.run(json!({ "argv": ["mv", "plain", "other"], "cwd": r }));
+    assert_eq!(d["code"], 0, "another directory is moved: {d}");
+    h.close();
+}
+
 #[test]
 fn write_roots_withholds_make_dir_so_envrc_cannot_appear_as_a_directory() {
     let (_d, r) = root();

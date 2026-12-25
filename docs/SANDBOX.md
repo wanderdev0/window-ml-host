@@ -168,7 +168,8 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   only on each root inode (so an existing top-level file stays editable and `touch inside` / `mkdir .vscode` / `rm x`
   / `ln -s` / `mv` at the top level do not), file-level ops on each `.git` (so `git add` can create `.git/index`)
   and each `.config`, full write on each other existing non-protected top-level DIRECTORY and each existing
-  non-protected child directory of `.git` and `.config`, and full write on `tmp`. Symlinks are never granted (a dangling
+  non-protected child directory of `.git` and `.config`, and full write on `tmp`. A regular file named `.config` has a
+  file's rights: it is edited in place, by the root's grant. Symlinks are never granted (a dangling
   one would break the ruleset, a live one would grant a path the enumeration never judged). A missing path is "no
   grant": dropping a grant only narrows. Under an ABSENT envelope the Linux write is the bwrap binds alone, gap included
   — the enumeration does not run.

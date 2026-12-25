@@ -418,7 +418,11 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
                             continue;
                         }
                         if let Some((_, held)) = PROTECTED_WITHIN.iter().find(|(dir, _)| *dir == name) {
-                            // A regular file of that name (a worktree's `.git`) has the root's edit grant alone.
+                            // A project may keep a regular file named `.config` (the Linux kernel does). It gets a
+                            // file's rights, the root's edit grant: file-level ops on a file are a hard Landlock error.
+                            if name == ".config" && !ent.file_type().is_ok_and(|t| t.is_dir()) {
+                                continue;
+                            }
                             write_files.push(ent.path());
                             // one level down: full write on each existing DIRECTORY except the
                             // protected ones, so `git add` works and an absent `.git/hooks` or `.config/git`
@@ -2059,6 +2063,17 @@ mod tests {
         // File-level only: a grant of the whole tree would let a call make an absent `git` directory.
         assert!(!rules.write_trees.contains(&root.path().join(".config")), "{rules:?}");
         assert!(rules.write_files.contains(&root.path().join(".config")), "{rules:?}");
+    }
+
+    #[test]
+    fn landlock_gives_a_regular_file_named_config_the_roots_edit_grant_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(".config");
+        std::fs::write(&file, "x").unwrap();
+        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+        let rules = landlock_rules(&pl, 4);
+        assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
+        assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
     }
 
     #[test]

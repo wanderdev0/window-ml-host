@@ -17,18 +17,36 @@ pub const MAX_NAMES: usize = 100_000;
 /// The directories of a git directory that keep other repositories.
 pub const KEEPERS: [&str; 2] = ["modules", "worktrees"];
 
+/// The directories of a repository whose names are its branches' and tags': one called like a protected name is a
+/// branch, unless it lies in a directory with git's own shape ([`has_git_shape`]).
+pub const BRANCH_DIRS: [&str; 2] = ["refs", "logs"];
+
 /// What the walk found, every path real and inside a root, each list sorted (a parent before what is in it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Kept {
     /// Each existing `modules` and `worktrees` directory of a git directory: a call makes and removes no name in one.
     pub keepers: Vec<PathBuf>,
-    /// Each directory that holds a protected name: git may use it as a repository.
+    /// Each directory that holds a protected name, or in a `refs` or `logs` has git's own shape: git may use it as a
+    /// repository.
     pub repositories: Vec<PathBuf>,
     /// Those of the repositories that a root's `.git` file names, wherever in a root they are.
     pub pointed: Vec<PathBuf>,
+    /// Those of the repositories that lie in the `refs` or `logs` of another one.
+    pub among_branches: Vec<PathBuf>,
 }
 
 impl Kept {
+    /// The directories of branch names of every repository found, whether they exist or not. In one, only the names of a
+    /// repository listed in `among_branches` are held.
+    pub fn branch_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.repositories.iter().flat_map(|r| BRANCH_DIRS.iter().map(move |n| r.join(n)))
+    }
+
+    /// Whether `p` is such a directory or lies in one.
+    pub fn is_among_branches(&self, p: &Path) -> bool {
+        self.branch_dirs().any(|d| p.starts_with(d))
+    }
+
     /// Every name held in the repositories and the keepers, the absent ones included.
     pub fn held(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.repositories.iter().chain(&self.keepers).flat_map(|r| PROTECTED_GIT.iter().map(move |n| r.join(n)))
@@ -77,11 +95,24 @@ fn find_within(roots: &[PathBuf], bounds: Bounds) -> Result<Kept, String> {
             return Err(too_many_repositories(root));
         }
     }
-    for list in [&mut kept.keepers, &mut kept.repositories, &mut kept.pointed] {
+    for list in [&mut kept.keepers, &mut kept.repositories, &mut kept.pointed, &mut kept.among_branches] {
         list.sort();
         list.dedup();
     }
     Ok(kept)
+}
+
+/// Whether `full`, a resolved path, is a protected name of a directory that a root's `.git` file points at, or beneath
+/// one. Read from the disk at each question, and compared in any case, as `put::is_protected` does.
+pub fn is_pointed_name(full: &Path, roots: &[PathBuf]) -> bool {
+    let full = full.to_string_lossy().to_lowercase();
+    roots.iter().filter_map(|r| git_dir(r)).filter(|(_, pointed)| *pointed).any(|(dir, _)| {
+        let dir = dir.to_string_lossy().to_lowercase();
+        let Some(rel) = full.strip_prefix(&dir).and_then(|r| r.strip_prefix('/')) else { return false };
+        let mut parts = rel.split('/');
+        let first = parts.next().unwrap_or_default();
+        PROTECTED_GIT.contains(&first) || KEEPERS.contains(&first) && parts.any(|c| PROTECTED_GIT.contains(&c))
+    })
 }
 
 /// The git directory of the repository at `root`'s top, resolved, and whether a `.git` file names it. `None` when there
@@ -98,6 +129,13 @@ fn git_dir(root: &Path) -> Option<(PathBuf, bool)> {
     dir.is_dir().then_some((dir, true))
 }
 
+/// Whether git would take `dir` for a repository by what is in it: `HEAD`, `objects` and `refs`. (With a `commondir` git
+/// asks for `HEAD` alone, so that is enough beside one.)
+fn has_git_shape(dir: &Path) -> bool {
+    dir.join("HEAD").symlink_metadata().is_ok()
+        && (dir.join("commondir").is_file() || dir.join("objects").is_dir() && dir.join("refs").is_dir())
+}
+
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
@@ -106,8 +144,9 @@ fn is_real_dir(p: &Path) -> bool {
 /// held.
 fn walk(root: &Path, top: PathBuf, kept: &mut Kept, names: &mut usize, bounds: Bounds) -> Result<(), String> {
     kept.keepers.push(top.clone());
-    let mut stack = vec![top];
-    while let Some(dir) = stack.pop() {
+    // Each directory with whether it is, or lies in, a `refs` or `logs` of a repository.
+    let mut stack = vec![(top, false)];
+    while let Some((dir, branches)) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             // Gone since its parent was read.
@@ -132,7 +171,10 @@ fn walk(root: &Path, top: PathBuf, kept: &mut Kept, names: &mut usize, bounds: B
             }
         }
         // A keeper that holds a name has a submodule or a worktree called that: held, and still no repository.
-        let repository = holds && !kept.keepers.contains(&dir);
+        let repository = !kept.keepers.contains(&dir) && if branches { has_git_shape(&dir) } else { holds };
+        if repository && branches {
+            kept.among_branches.push(dir.clone());
+        }
         if repository && !kept.repositories.contains(&dir) {
             kept.repositories.push(dir.clone());
             if kept.repositories.len() > bounds.repositories {
@@ -147,7 +189,12 @@ fn walk(root: &Path, top: PathBuf, kept: &mut Kept, names: &mut usize, bounds: B
                 }
             }
         }
-        stack.extend(below);
+        // A repository's own directories are read as a repository's, wherever it lies.
+        let named = |b: &Path, of: &[&str]| b.file_name().is_some_and(|n| is_one_of(&n.to_string_lossy(), of));
+        stack.extend(below.into_iter().map(|b| {
+            let branches = if repository { named(&b, &BRANCH_DIRS) } else { branches };
+            (b, branches)
+        }));
     }
     Ok(())
 }
@@ -216,6 +263,31 @@ mod tests {
         assert_eq!(k.keepers, keepers.map(|a| g.join(a)));
         let listed = (all.len() + keepers.len()) * PROTECTED_GIT.len();
         assert_eq!(k.held().count(), listed, "an absent name is listed too");
+    }
+
+    #[test]
+    fn among_branches_a_directory_is_a_repository_only_with_gits_own_shape() {
+        let (_d, r) = root();
+        let a = r.join(".git/modules/a");
+        repository(&a);
+        for branch in ["refs/heads/fix/hooks", "refs/remotes/origin/config", "logs/refs/heads/fix/hooks"] {
+            fs::create_dir_all(a.join(branch).parent().unwrap()).unwrap();
+            fs::write(a.join(branch), "").unwrap();
+        }
+        let k = find(std::slice::from_ref(&r)).unwrap();
+        assert_eq!((k.repositories, k.among_branches), (vec![a.clone()], vec![]));
+        // One with the shape is held, with or without a protected name in it yet, and so is what it keeps.
+        let x = a.join("refs/x");
+        for d in ["objects", "refs", "modules"] {
+            fs::create_dir_all(x.join(d)).unwrap();
+        }
+        repository(&x.join("modules/y"));
+        assert_eq!(find(std::slice::from_ref(&r)).unwrap().among_branches, [] as [PathBuf; 0], "no HEAD");
+        fs::write(x.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let k = find(&[r]).unwrap();
+        assert_eq!(k.repositories, [a, x.clone(), x.join("modules/y")]);
+        assert_eq!(k.among_branches, std::slice::from_ref(&x));
+        assert!(k.keepers.contains(&x.join("modules")) && k.is_among_branches(&x.join("modules/y")));
     }
 
     #[test]

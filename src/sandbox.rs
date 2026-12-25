@@ -997,8 +997,9 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
     for p in hides.held.iter().chain(&hides.targets).chain(&plan.hidden) {
         add(p, false);
     }
-    // The directory a `.git` file names keeps its place, so that its held names are the ones git reads.
-    for p in &plan.kept.pointed {
+    // The directory a `.git` file names, and a repository among branches, keep their place, so that their held names are
+    // the ones git reads.
+    for p in plan.kept.pointed.iter().chain(&plan.kept.among_branches) {
         add(p, true);
     }
     for e in hides.list.iter().filter(|e| e.effect == Effect::Hide) {
@@ -1014,13 +1015,25 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
 /// protected name ([`protected_rels`]), the same list bubblewrap re-binds on Linux, so the two OSes hold the same names.
 /// Matched anywhere in a path and as a whole subtree (`(/|$)`), so renaming a parent cannot carry one out from under its
 /// rule and a directory's contents are held with it (`.claude/` whole, as Linux binds it).
-fn deny_write_regexes(kept: &Kept) -> Vec<String> {
+fn deny_write_regexes() -> Vec<String> {
+    protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect()
+}
+
+/// SBPL filters for the protected names of what the roots' repositories keep, which [`deny_write_regexes`] does not
+/// reach: at any depth under a `.git`'s `modules` and `worktrees`, but not among a found repository's branches, where a
+/// name is held only in a repository the walk found there.
+fn kept_names(kept: &Kept) -> Vec<String> {
     let names = format!("({})", PROTECTED_GIT.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
     let keepers = format!("({})", KEEPERS.map(ci).join("|"));
-    let mut out: Vec<String> = protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect();
-    // Whatever a `.git` keeps in `modules` and `worktrees`, at any depth: no list of what exists is needed for these.
-    out.push(format!("/{}/{keepers}/(.+/)?{names}(/|$)", ci(".git")));
-    out.extend(kept.pointed.iter().map(|d| format!("^{}/{names}(/|$)", ci(&d.to_string_lossy()))));
+    let any = re(&format!("/{}/{keepers}/(.+/)?{names}(/|$)", ci(".git")));
+    let branches: Vec<String> = kept.branch_dirs().map(|d| re(&format!("^{}/", ci(&d.to_string_lossy())))).collect();
+    let mut out = vec![if branches.is_empty() {
+        any
+    } else {
+        format!("(require-all {any} (require-not (require-any {})))", branches.join(" "))
+    }];
+    let found = kept.pointed.iter().chain(kept.repositories.iter().filter(|r| kept.is_among_branches(r)));
+    out.extend(found.map(|d| re(&format!("^{}/{names}(/|$)", ci(&d.to_string_lossy())))));
     out
 }
 
@@ -1031,12 +1044,13 @@ fn between_repositories(kept: &Kept) -> Vec<String> {
         .iter()
         .map(|k| {
             let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
-            // Strictly inside: the repository's own name is not the call's to make or remove either.
+            // Strictly inside: the repository's own name is not the call's to make or remove either. One regex each: a
+            // `subpath` less its `literal` says the same, and took 4 s to load for 256 of them (measured).
             let inside: Vec<String> = kept
                 .repositories
                 .iter()
                 .filter(|r| r.starts_with(k))
-                .map(|r| format!("(require-all (subpath {0}) (require-not (literal {0})))", lit(r)))
+                .map(|r| re(&format!("^{}/", ci(&r.to_string_lossy()))))
                 .collect();
             if inside.is_empty() {
                 return under;
@@ -1174,7 +1188,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     );
     write.push(re("^/dev/fd/"));
     p.push(format!("(allow file-write* {})", write.join(" ")));
-    let deny_write: Vec<String> = deny_write_regexes(&plan.kept).iter().map(|r| re(r)).collect();
+    let deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).chain(kept_names(&plan.kept)).collect();
     p.push(format!("(deny file-write* {})", deny_write.join(" ")));
     // A held name (`is_dotenv_name`) and a root-top hardlink to one are never written, renamed or removed: a rename
     // needs no read, so `mv .env notes.txt` in one call would let the next read the value under a name nothing holds.
@@ -1322,7 +1336,11 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     // its protected names read-only again. A parent comes before what is in it, so the innermost bind decides.
     let mut kept: Vec<(&PathBuf, &str)> = plan.kept.keepers.iter().map(|k| (k, "--ro-bind")).collect();
     kept.extend(plan.kept.repositories.iter().map(|r| (r, "--bind")));
+    // The bind of a repository covers the ones made above, so the way to one among its branches is bound again.
+    let above: Vec<PathBuf> = held_ancestors(plan, &Hides::default());
+    kept.extend(above.iter().filter(|a| plan.kept.is_among_branches(a)).map(|a| (a, "--bind")));
     kept.sort();
+    kept.dedup();
     for (p, how) in kept {
         push(&[&s(how), &p.into(), &p.into()]);
     }
@@ -2175,8 +2193,24 @@ mod tests {
     }
 
     #[test]
+    fn the_names_that_hold_protected_ones_are_matched_in_any_case_and_in_both_spellings_of_the_home() {
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        std::fs::create_dir(d.join("real")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("home")).unwrap();
+        let text = containing_names(&Plan { home: Some(d.join("home")), ..plan() }).join(" ");
+        for keeper in KEEPERS {
+            assert!(text.contains(&ci(keeper)), "{keeper}: {text}");
+        }
+        for home in ["home", "real"] {
+            let want = re(&format!("^{}/{}$", ci(&d.join(home).to_string_lossy()), ci(".config")));
+            assert!(text.contains(&want), "{want}: {text}");
+        }
+    }
+
+    #[test]
     fn seatbelt_denies_writing_every_protected_name() {
-        let rx = deny_write_regexes(&Kept::default());
+        let rx = deny_write_regexes();
         for rel in protected_rels() {
             assert!(rx.contains(&format!("/{}(/|$)", ci(&rel))), "{rel} has no whole-subtree deny-write regex");
         }

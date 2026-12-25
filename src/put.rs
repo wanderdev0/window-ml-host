@@ -86,9 +86,10 @@ pub fn is_protected(rel: &str) -> bool {
     })
 }
 
-/// A target no verdict can allow: a protected name of its root, or a credential's.
-pub fn refused_target(full: &Path, rel: &str) -> bool {
-    is_protected(rel) || facts::looks_secret(full)
+/// A target no verdict can allow: a protected name of its root or of a directory a root's `.git` file points at, or a
+/// credential's.
+pub fn refused_target(full: &Path, rel: &str, roots: &[PathBuf]) -> bool {
+    is_protected(rel) || facts::looks_secret(full) || crate::kept::is_pointed_name(full, roots)
 }
 
 /// What a name in the parent directory is right now.
@@ -458,9 +459,9 @@ mod tests {
 
     #[test]
     fn a_credential_name_is_refused_anywhere() {
-        assert!(refused_target(Path::new("/w/.ssh/x"), ".ssh/x"));
-        assert!(refused_target(Path::new("/w/a/.env"), "a/.env"));
-        assert!(!refused_target(Path::new("/w/a/notes.txt"), "a/notes.txt"));
+        assert!(refused_target(Path::new("/w/.ssh/x"), ".ssh/x", &[]));
+        assert!(refused_target(Path::new("/w/a/.env"), "a/.env", &[]));
+        assert!(!refused_target(Path::new("/w/a/notes.txt"), "a/notes.txt", &[]));
     }
 
     // --- the rename ---

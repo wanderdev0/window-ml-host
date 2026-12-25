@@ -655,6 +655,7 @@ impl Session {
         // A mount whose root is no longer the deepest root holding it goes: its protected names were read against that
         // root, and the roots are the ceiling it was checked against. The rest stay.
         st.mounts.retain(|_, m| put::root_of(&m.path, &roots) == Some(&m.root));
+        st.mounts.values().for_each(|m| m.set_roots(&roots));
         st.config = Some(Config { roots, sandbox, path, timeout_ms, output_cap, memory_bound, memory_max, owner_loss });
         Ok(json!({ "roots": shown, "sandboxed": sandboxed, "memoryBound": memory_bound, "memoryMax": memory_max,
                    "onOwnerLoss": owner_loss.json() }))
@@ -1768,7 +1769,7 @@ impl Session {
         };
         let rel = put::rel_of(&root, &parent.path, name);
         let full = parent.path.join(name);
-        if put::refused_target(&full, &rel) {
+        if put::refused_target(&full, &rel, &config.roots) {
             return fail("Protected", format!("{rel} is a protected or credential name, which no write may touch"));
         }
         let fd = put::open_parent(&parent.path).map_err(|e| Fail("Failed", e.to_string()))?;

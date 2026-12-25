@@ -2053,6 +2053,10 @@ fn a_directory_that_holds_protected_names_is_not_made_or_moved_into_place_on_mac
         ".config",
     ];
     for roots in [false, true] {
+        // A plain file takes no entry's name either.
+        let d = sh_under(&mut h, &r, "echo x > .git/modules/new", roots);
+        assert_ne!(d["code"], 0, "a file (roots: {roots}): {d}");
+        assert!(!r.join(".git/modules/new").exists(), "a file (roots: {roots})");
         for name in names {
             for script in [
                 format!("mkdir {name}"),
@@ -2189,6 +2193,225 @@ fn a_folder_between_kept_repositories_takes_no_new_name() {
             assert!(r.join(".git/modules/libs/x/HEAD").exists(), "mv {name} (roots: {roots})");
         }
     }
+    h.close();
+}
+
+/// Runs git outside the sandbox, as the person does.
+fn git_in(at: &std::path::Path, args: &[&str]) {
+    let ok = Command::new("git").args(ID).args(args).current_dir(at).status().unwrap().success();
+    assert!(ok, "git {args:?} in {}", at.display());
+}
+
+fn commit_of(at: &std::path::Path, name: &str) -> String {
+    let out = Command::new("git").args(["rev-parse", "--verify", "-q", name]).current_dir(at).output().unwrap();
+    text(&out.stdout).trim().to_string()
+}
+
+/// A branch may be called like a held name, in a submodule as in the root's own repository: fetched beside another one
+/// when it is new and when it moved, made, committed to and pulled.
+#[test]
+fn a_branch_called_like_a_held_name_works_in_a_submodule_and_in_the_roots_repository() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    let (_o, own) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    git_in(&own, &["clone", "-q", lib.to_str().unwrap(), "."]);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    println!("{}", text(&Command::new("git").arg("--version").output().unwrap().stdout));
+    h.ok("configure", json!({ "roots": [r, own] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let id = ID.join(" ");
+    for (at, roots) in [(r.join("sub"), false), (own.clone(), false), (r.join("sub"), true), (own.clone(), true)] {
+        if roots && !landlock {
+            continue;
+        }
+        let ok = |h: &mut Host, script: &str| {
+            let d = sh_under(h, &at, script, roots);
+            let said = text(&h.read_all(&d["stderr"]));
+            assert_eq!(d["code"], 0, "{script} in {} (roots: {roots}): {said}", at.display());
+        };
+        for held in ["hooks", "config"] {
+            let n = format!("{held}-{roots}-{}", at.ends_with("sub"));
+            let (named, other) = (format!("{n}/{held}"), format!("{n}/other"));
+            for _ in ["new", "moved"] {
+                git_in(&lib, &["commit", "-q", "--allow-empty", "-m", "next"]);
+                for b in [&named, &other] {
+                    git_in(&lib, &["branch", "-f", b, "HEAD"]);
+                }
+                ok(&mut h, "git fetch -q");
+                for b in [&named, &other] {
+                    assert_eq!(commit_of(&at, &format!("origin/{b}")), commit_of(&lib, b), "{b}");
+                }
+            }
+            ok(&mut h, &format!("git checkout -q -b mine/{n}/{held} && git {id} commit -q --allow-empty -m one"));
+            ok(&mut h, &format!("git {id} commit -q --allow-empty -m two && git pack-refs --all --prune"));
+            ok(&mut h, &format!("git {id} commit -q --allow-empty -m three"));
+            // The branch is renamed; what git then writes to the held `config` is refused, as for any name.
+            let d = sh_under(&mut h, &at, &format!("git branch t && git branch -m t to/{n}/{held}"), roots);
+            assert_eq!(d["code"], 128, "{d}");
+            assert!(!commit_of(&at, &format!("to/{n}/{held}")).is_empty() && commit_of(&at, "refs/heads/t").is_empty());
+            git_in(
+                &at,
+                &["checkout", "-q", "--no-track", "-b", &format!("pull/{n}/{held}"), &format!("origin/{named}")],
+            );
+            git_in(&lib, &["commit", "-q", "--allow-empty", "-m", "next"]);
+            git_in(&lib, &["branch", "-f", &named, "HEAD"]);
+            let d = sh_under(&mut h, &at, &format!("git pull -q --ff-only origin {named}"), roots);
+            assert_eq!(d["code"], 0, "pull (roots: {roots}): {}", text(&h.read_all(&d["stderr"])));
+            assert_eq!(commit_of(&at, "HEAD"), commit_of(&lib, &named));
+        }
+    }
+    h.close();
+}
+
+/// A repository among a submodule's branches: one there before a call has its names held and stays in place, one a call
+/// makes is named in `done`, and held for the next call. Git takes neither for a submodule.
+#[test]
+fn a_repository_among_a_submodules_branches_is_held_from_the_next_call_on_and_reported() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    let refs = ".git/modules/sub/refs";
+    git_in(&r, &["init", "-q", "--bare", &format!("{refs}/x")]);
+    std::fs::create_dir_all(r.join(refs).join("x/hooks")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let held = |h: &mut Host, at: &str, roots: bool| {
+        let was = std::fs::read_to_string(r.join(at).join("config")).unwrap();
+        for script in [
+            format!("echo >> {at}/config"),
+            format!("rm -f {at}/config"),
+            format!("echo x > {at}/hooks/new"),
+            format!("mv {at} d/away"),
+            format!("mv {refs} d/away"),
+        ] {
+            let d = sh_under(h, &r, &script, roots);
+            assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+            assert_eq!(std::fs::read_to_string(r.join(at).join("config")).unwrap(), was, "{script} (roots: {roots})");
+            assert_eq!(d["protectedChanged"], json!([]), "{script} (roots: {roots})");
+        }
+    };
+    for (roots, new) in [(false, "y"), (true, "z")] {
+        if roots && !landlock {
+            continue;
+        }
+        held(&mut h, &format!("{refs}/x"), roots);
+        let at = format!("{refs}/{new}");
+        let d = sh_under(&mut h, &r, &format!("git init -q --bare {at} && mkdir -p {at}/hooks"), roots);
+        assert_eq!(d["code"], 0, "{at} (roots: {roots}): {}", text(&h.read_all(&d["stderr"])));
+        let made = [(format!("{at}/config"), "created".into()), (format!("{at}/hooks"), "created".into())];
+        assert_eq!(changes(&d["protectedChanged"]), made, "(roots: {roots})");
+        held(&mut h, &at, roots);
+    }
+    let mut modules = std::fs::read_to_string(r.join(".gitmodules")).unwrap();
+    modules.push_str(&format!("[submodule \"sub/refs/x\"]\n\tpath = other\n\turl = {}\n", lib.display()));
+    std::fs::write(r.join(".gitmodules"), modules).unwrap();
+    git_in(&r, &["update-index", "--add", "--cacheinfo", &format!("160000,{},other", commit_of(&lib, "HEAD"))]);
+    let update = ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "other"];
+    let out = Command::new("git").args(update).current_dir(&r).output().unwrap();
+    assert!(!out.status.success() && text(&out.stderr).contains("is inside git dir"), "{}", text(&out.stderr));
+    h.close();
+}
+
+/// Branches that together have git's own shape are held as a repository: one more beside them is not moved.
+#[test]
+fn branches_that_together_look_like_a_repository_are_held_as_one() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    let sub = r.join("sub");
+    for b in ["x/objects/a", "x/refs/a", "x/hooks", "x/other"] {
+        git_in(&sub, &["branch", b]);
+    }
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let commit = |b: &str| format!("git checkout -q {b} && git {} commit -q --allow-empty -m next", ID.join(" "));
+    let d = sh_under(&mut h, &sub, &commit("x/hooks"), false);
+    assert_eq!(d["code"], 0, "without x/HEAD: {}", text(&h.read_all(&d["stderr"])));
+    git_in(&sub, &["branch", "x/HEAD"]);
+    let d = sh_under(&mut h, &sub, &commit("x/hooks"), false);
+    let said = text(&h.read_all(&d["stderr"]));
+    println!("{said}");
+    assert_eq!(d["code"], 128, "{said}");
+    assert!(said.contains("cannot update the ref 'refs/heads/x/hooks'"), "{said}");
+    let d = sh_under(&mut h, &sub, &commit("x/other"), false);
+    assert_eq!(d["code"], 0, "beside it: {}", text(&h.read_all(&d["stderr"])));
+    h.close();
+}
+
+/// A root with as many kept repositories as one call holds, each with every held name on the disk: the call runs and
+/// each name is held. One more, and the call is refused with the reason. The times are printed for whoever reads the log.
+#[test]
+fn a_call_holds_256_kept_repositories_and_one_more_refuses_it_with_the_reason() {
+    let (_d, r) = root();
+    let make = |n: usize| {
+        let at = r.join(format!(".git/modules/m{n}"));
+        std::fs::create_dir_all(at.join("hooks")).unwrap();
+        for f in ["config", "commondir", "config.worktree"] {
+            std::fs::write(at.join(f), "").unwrap();
+        }
+    };
+    std::fs::create_dir_all(r.join(".git")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    let mut made = 0;
+    for n in [0, 1, 16, 256] {
+        (made..n).for_each(make);
+        made = n;
+        for roots in [false, true] {
+            if roots && !landlock {
+                continue;
+            }
+            let mut ms: Vec<u128> = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let d = sh_under(&mut h, &r, "true", roots);
+                ms.push(t.elapsed().as_millis());
+                assert_eq!(d["code"], 0, "{n} repositories (roots: {roots}): {d}");
+            }
+            ms.sort();
+            println!("kept repositories {n}, roots: {roots}: median {} ms of {ms:?}", ms[2]);
+        }
+    }
+    let heads = r.join(".git/modules/m0/refs/heads");
+    std::fs::create_dir_all(&heads).unwrap();
+    (0..5000).for_each(|n| std::fs::write(heads.join(format!("b{n}")), "").unwrap());
+    let mut ms: Vec<u128> = Vec::new();
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        assert_eq!(sh_under(&mut h, &r, "true", false)["code"], 0);
+        ms.push(t.elapsed().as_millis());
+    }
+    ms.sort();
+    println!("kept repositories 256 and 5000 branch files: median {} ms of {ms:?}", ms[2]);
+    let script = "for i in 0 128 255; do for f in config commondir config.worktree hooks/x; do \
+                  (echo x >> .git/modules/m$i/$f) 2>/dev/null && echo m$i/$f; done; done; true";
+    let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r }));
+    assert_eq!(text(&h.read_all(&d["stdout"])), "", "{d}");
+    make(256);
+    let s = h.ok("spawn", json!({ "argv": ["sh", "-c", "touch ran"], "cwd": r }));
+    let refused = h.call("start", json!({ "id": s["id"] }));
+    let want = format!(
+        "the root {} has more than 256 repositories under .git/modules and .git/worktrees, more than this sandbox can \
+         protect one by one: remove worktrees or submodules it no longer needs, or use a root with fewer",
+        r.display()
+    );
+    assert_eq!(refused, Err(("SandboxFailed".into(), want)));
+    assert!(!r.join("ran").exists());
     h.close();
 }
 
@@ -3922,6 +4145,24 @@ fn protected_and_credential_names_are_refused_with_no_way_to_allow_them() {
     // Beside them is fine.
     h.ok("put", json!({ "path": ".git/HEAD", "cwd": r, "size": 1 }));
     h.ok("put", json!({ "path": ".config/other/f", "cwd": r, "size": 1 }));
+    h.close();
+}
+
+#[test]
+fn the_protected_names_of_a_directory_a_roots_git_file_points_at_are_refused() {
+    let (_d, r) = root();
+    for d in ["store/hooks", "store/modules/a", "store/refs", "tree"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    std::fs::write(r.join("tree/.git"), "gitdir: ../store\n").unwrap();
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r, r.join("tree")], "sandbox": false }));
+    for p in ["store/config", "store/hooks/pre-commit", "store/commondir", "store/modules/a/config"] {
+        assert_eq!(code(h.call("put", json!({ "path": p, "cwd": r, "size": 1 }))), "Protected", "{p}");
+    }
+    for p in ["store/HEAD", "store/refs/config", "tree/config"] {
+        h.ok("put", json!({ "path": p, "cwd": r, "size": 1 }));
+    }
     h.close();
 }
 

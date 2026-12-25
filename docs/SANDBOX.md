@@ -270,6 +270,21 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   - Linux and the file writers (`put`, a mount's `store`, `remove` and `rename`) read the names from the top of each
     root, so a root that itself lies inside `.config` is not covered there, nor is a name deeper down. macOS matches at
     any depth. A mount's writers refuse a `.git` component at any depth.
+- **The repositories a root's own repository keeps have their names held too** (`src/kept.rs`): `config`, `hooks`,
+  `commondir` and `config.worktree` of each submodule under `.git/modules`, of each worktree under `.git/worktrees`, of
+  theirs in turn, and of the directory a root's `.git` file points at when it is inside a root. A walk finds them before
+  each sandboxed call that may write; it does not follow a symlink.
+  - A directory counts as a repository when it holds one of the four names.
+  - One call holds at most 256 repositories and the walk reads at most 100,000 names, over all roots. Past either, or at
+    a directory that cannot be read, the call is refused with `SandboxFailed` and the reason.
+  - An existing name is read-only on both systems. An absent one cannot be created on macOS; on Linux its creation is
+    reported in `done.protectedChanged`.
+  - Between the repositories a call makes, moves and removes no name: an existing submodule or worktree works, a new one
+    is not made there.
+  - Among a repository's branches (its `refs` and `logs`) a name is held only in a directory with git's own shape, a
+    `HEAD` beside `objects` and `refs`, so a branch may be called `fix/hooks`. A repository a call makes there is named
+    in `done.protectedChanged` and held from the next call on.
+  - `put` and a mount's writers refuse the same names.
 - **On macOS, `/usr/bin/git` is a launcher, and the host runs the git behind it.** The launcher starts the git of the
   selected developer folder, a second program that `exec: "program-only"` refuses. So for a program whose real path is
   `/usr/bin/git` and which loads `/usr/lib/libxcselect.dylib`, the host asks `/usr/bin/xcode-select -p` for the folder,

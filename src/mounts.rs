@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use base64::Engine;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -22,6 +23,7 @@ use crate::facts;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::install::Browser;
+use crate::kept;
 use crate::put::{self, Staged};
 use crate::session::Fail;
 use crate::walk;
@@ -527,6 +529,8 @@ pub struct Mount {
     pub path: PathBuf,
     pub root: PathBuf,
     pub writable: bool,
+    /// Every root as last configured: a `.git` file at the top of one may point into this mount.
+    roots: RwLock<Vec<PathBuf>>,
     fd: OwnedFd,
     dev_ino: DevIno,
     uploads: Option<Uploads>,
@@ -591,7 +595,8 @@ impl Mount {
         let fd = put::open_parent(&real).map_err(|e| Fail("MountRefused", e.to_string()))?;
         let held = dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?);
         let tilde = json!({ "path": tilde_form(&real, limits.home), "root": tilde_form(&root, limits.home) });
-        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None, tilde };
+        let roots = RwLock::new(limits.roots.to_vec());
+        let mut m = Mount { id, session, path: real, root, writable, roots, fd, dev_ino: held, uploads: None, tilde };
         let mut made = Made::default();
         if let (Some(u), Some(name)) = (uploads, folder) {
             match m.session_dir(u, name, create, &mut made) {
@@ -879,11 +884,19 @@ impl Mount {
         base.join(rel).to_string_lossy().into_owned()
     }
 
-    /// A name no write may touch: a protected name of the root (as `put` refuses) or anything with a `.git`
-    /// component, compared case-insensitively (a write under `.git/hooks` would run as code).
+    /// The roots of a new configuration, for a mount that stays through it.
+    pub fn set_roots(&self, roots: &[PathBuf]) {
+        *self.roots.write().unwrap() = roots.to_vec();
+    }
+
+    /// A name no write may touch: a protected name of the root or of a directory a root's `.git` file points at (as
+    /// `put` refuses) or anything with a `.git` component, compared case-insensitively (a write under `.git/hooks`
+    /// would run as code).
     pub fn protected(&self, rel: &str) -> bool {
         let r = self.root_rel(rel);
-        put::is_protected(&r) || r.split('/').any(|c| c.eq_ignore_ascii_case(".git"))
+        put::is_protected(&r)
+            || r.split('/').any(|c| c.eq_ignore_ascii_case(".git"))
+            || kept::is_pointed_name(&self.path.join(rel), &self.roots.read().unwrap())
     }
 
     fn require_writable(&self) -> Result<(), Fail> {

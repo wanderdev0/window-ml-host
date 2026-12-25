@@ -146,8 +146,9 @@ claims permit):
 - On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
 - On macOS, sandboxed at all: making a `.config` at a root's top or in the home directory, and, in a submodule, a branch
   whose name starts with `modules/` or `worktrees/` while `refs/heads` has no folder of that name (a later one, and a
-  commit on an existing one, work). `git init`, `git clone`, `git worktree add` and `git submodule add` into a root make
-  a `.git` or an entry of `.git/modules` or `.git/worktrees`, which are refused too.
+  commit on an existing one, work). `git worktree add` makes an entry of `.git/worktrees` and is refused; `git worktree
+  prune` and `git worktree remove` leave the entry in place. `git init`, `git clone` and `git submodule add` into a root
+  are refused as well: each writes a `.git/config`.
 - `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
   `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so

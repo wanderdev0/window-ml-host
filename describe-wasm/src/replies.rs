@@ -25,7 +25,7 @@ const BLESS: &str = "WML_DESCRIBE_BLESS";
 
 /// The kinds of recorded row and how many each contributes; `tools/describe-replay.mjs` asserts the same four counts, so
 /// a vector change fails here and there together.
-const COUNTS: [(&str, usize); 4] = [("calls", 507), ("flavoured", 25), ("resolved", 324), ("shapes", 8)];
+const COUNTS: [(&str, usize); 4] = [("calls", 530), ("flavoured", 25), ("resolved", 334), ("shapes", 8)];
 
 /// One request: its name and the exact bytes both sides feed to the describer.
 type Entry = (String, Vec<u8>);

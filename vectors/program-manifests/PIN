@@ -1,2 +1,2 @@
-window-ml manifest/resolved-rows (unmerged; the description before resolution): src/shell/manifests/*.json -> manifests/, tests/fixtures/program-calls/*.json -> calls/, tests/fixtures/program-calls-flavoured/*.json -> flavoured/, tests/fixtures/program-calls-resolved/*.json -> resolved/, tests/fixtures/sed-scanners/*.json -> scanners/
-sha256 638c08748c5299f8b4a5b47bed8dd1d81a06826232a203fd4e7d47a7c90e712b (tests/manifest_vectors.rs VECTOR_PIN; window-ml holds the same pin)
+window-ml main at d77d12c3: src/shell/manifests/*.json -> manifests/, tests/fixtures/program-calls/*.json -> calls/, tests/fixtures/program-calls-flavoured/*.json -> flavoured/, tests/fixtures/program-calls-resolved/*.json -> resolved/, tests/fixtures/sed-scanners/*.json -> scanners/
+sha256 abb0cf8bb4b576e54826a11273967f278eaf37e3f75d95effdfcbdd1d03555bf (tests/manifest_vectors.rs VECTOR_PIN; window-ml holds the same pin)

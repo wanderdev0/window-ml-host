@@ -73,10 +73,12 @@ pub fn rel_of(root: &Path, parent: &Path, name: &str) -> String {
 /// case-insensitively: the default macOS volume is, and refusing one name too many costs nothing.
 pub fn is_protected(rel: &str) -> bool {
     let rel = rel.to_lowercase();
-    sandbox::protected_rels().any(|p| {
-        let p = p.to_lowercase();
-        rel == p || rel.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
-    })
+    // Every write here makes a file, so a name protected as a file is refused whatever is there now.
+    sandbox::PROTECTED_AS_FILE.contains(&rel.as_str())
+        || sandbox::protected_rels().any(|p| {
+            let p = p.to_lowercase();
+            rel == p || rel.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// A target no verdict can allow: a protected name of its root, or a credential's.
@@ -439,6 +441,7 @@ mod tests {
         assert!(!is_protected(".bashrc2"));
         assert!(!is_protected("sub/.bashrc"), "the protected names are the root's own");
         assert!(!is_protected(".git/HEAD"));
+        assert!(is_protected(".git") && is_protected(".GIT"), "a write makes it a file");
         assert!(is_protected(".git/commondir") && is_protected(".git/config.worktree"));
         assert!(!is_protected(".git/config.worktree2"), "a longer name is another name");
         assert!(is_protected(".config/git/config"));

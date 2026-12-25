@@ -340,6 +340,15 @@ pub(crate) const PROTECTED_CONFIG: &[&str] = &["git"];
 /// The top-level directories that are writable except for the names listed with each.
 const PROTECTED_WITHIN: &[(&str, &[&str])] = &[(".git", PROTECTED_GIT), (".config", PROTECTED_CONFIG)];
 
+/// Names protected wherever they are not a directory. `.git` as a file says where a linked worktree's or a submodule's
+/// repository is; as a directory it is git's own to write, but for the names in `PROTECTED_GIT`.
+pub(crate) const PROTECTED_AS_FILE: &[&str] = &[".git"];
+
+/// Whether `path` exists and is not a directory: when a name in [`PROTECTED_AS_FILE`] is held.
+pub(crate) fn is_no_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+}
+
 /// Every protected name of a root, relative to it: those inside a directory (`PROTECTED_WITHIN`), then `PROTECTED_TOP`.
 /// Public so the integration tests enumerate the same list the sandbox binds.
 pub fn protected_rels() -> impl Iterator<Item = String> {
@@ -1117,7 +1126,12 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     );
     write.push(re("^/dev/fd/"));
     p.push(format!("(allow file-write* {})", write.join(" ")));
-    let deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).collect();
+    let mut deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).collect();
+    deny_write.extend(
+        PROTECTED_AS_FILE
+            .iter()
+            .map(|n| format!("(require-all (require-not (vnode-type DIRECTORY)) {})", re(&format!("/{}$", ci(n))))),
+    );
     p.push(format!("(deny file-write* {})", deny_write.join(" ")));
     // A held name (`is_dotenv_name`) and a root-top hardlink to one are never written, renamed or removed: a rename
     // needs no read, so `mv .env notes.txt` in one call would let the next read the value under a name nothing holds.
@@ -1252,6 +1266,12 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
         for rel in protected_rels() {
             let p = r.join(rel);
             if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
+                push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
+            }
+        }
+        for n in PROTECTED_AS_FILE {
+            let p = r.join(n);
+            if is_no_directory(&p) && !p.is_symlink() {
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
         }
@@ -2029,6 +2049,24 @@ mod tests {
         let a: Vec<String> = bwrap_args(&pl, bare.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let bare_s = bare.path().display().to_string();
         assert!(!a.iter().any(|x| x.starts_with(&bare_s) && x != &bare_s), "{a:?}");
+    }
+
+    #[test]
+    fn bwrap_binds_a_git_that_is_a_file_read_only_and_leaves_a_directory_to_git() {
+        let bound = |make: &dyn Fn(&Path)| {
+            let root = tempfile::tempdir().unwrap();
+            let git = root.path().join(".git");
+            make(&git);
+            let pl = Plan { roots: vec![root.path().to_path_buf()], ..plan() };
+            let a: Vec<String> =
+                bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            let p = git.display().to_string();
+            a.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == p && w[2] == p)
+        };
+        assert!(bound(&|p| std::fs::write(p, "gitdir: x\n").unwrap()));
+        assert!(!bound(&|p| std::fs::create_dir(p).unwrap()));
+        assert!(!bound(&|p| std::os::unix::fs::symlink("x", p).unwrap()), "a symlink is never followed into a bind");
+        assert!(!bound(&|_| ()));
     }
 
     #[test]

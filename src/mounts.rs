@@ -2022,8 +2022,8 @@ mod tests {
         let mtime = md.mtime() * 1_000_000_000 + md.mtime_nsec();
         assert_eq!(
             e,
-            &json!({ "path": "agent/r.txt", "kind": "file", "size": 12, "mtimeNs": mtime,
-                               "dev": md.dev(), "ino": md.ino() })
+            &json!({ "path": "agent/r.txt", "kind": "file", "size": 12, "mtimeNs": mtime.to_string(),
+                    "dev": md.dev().to_string(), "ino": md.ino().to_string() })
         );
     }
 

@@ -1148,12 +1148,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     );
     write.push(re("^/dev/fd/"));
     p.push(format!("(allow file-write* {})", write.join(" ")));
-    let mut deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).collect();
-    deny_write.extend(
-        PROTECTED_AS_FILE
-            .iter()
-            .map(|n| format!("(require-all (require-not (vnode-type DIRECTORY)) {})", re(&format!("/{}$", ci(n))))),
-    );
+    let deny_write: Vec<String> = deny_write_regexes().iter().map(|r| re(r)).collect();
     p.push(format!("(deny file-write* {})", deny_write.join(" ")));
     // A held name (`is_dotenv_name`) and a root-top hardlink to one are never written, renamed or removed: a rename
     // needs no read, so `mv .env notes.txt` in one call would let the next read the value under a name nothing holds.
@@ -1173,6 +1168,11 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         root_top_secrets_with(&plan.roots, &[], &hides.earlier).iter().map(|h| format!("(literal {})", lit(h))),
     );
     p.push(format!("(deny file-write* {})", held_write.join(" ")));
+    let as_file: Vec<String> = PROTECTED_AS_FILE
+        .iter()
+        .map(|n| format!("(require-all (require-not (vnode-type DIRECTORY)) {})", re(&format!("/{}$", ci(n)))))
+        .collect();
+    p.push(format!("(deny file-write* {})", as_file.join(" ")));
     if !hides.list.is_empty() {
         let roots: Vec<String> = plan.roots.iter().map(|r| format!("(subpath {})", lit(r))).collect();
         for e in &hides.list {
@@ -1190,7 +1190,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write* {})", t.join(" ")));
         }
         // A `show` releases a default hold, never a name that runs code later.
-        p.push(format!("(deny file-write* {})", deny_write.join(" ")));
+        p.push(format!("(deny file-write* {} {})", deny_write.join(" "), as_file.join(" ")));
         // A `show` whose group stays held releases no write either: a rename needs no read, so moving a linked
         // template to a plain name would let the next command read it.
         let unshown: Vec<String> = root_top_secrets_with(&plan.roots, &hides.shown, &hides.earlier)

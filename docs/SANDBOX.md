@@ -238,8 +238,9 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   closes the second condition, not the first. An ABSENT envelope keeps the gap on Linux in every case — that is what
   "today" means, and the report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md)
   names a protected top-level name, a protected name in `.git` or `.config`, or a hook that changed during the call, on
-  both OSes, and the host never reverts it. `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report
-  matches the disk. The report is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
+  both OSes, and the host never reverts it.
+  `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk. The report
+  is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
   entries are read per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
   `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count alone would
   not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to six bytes

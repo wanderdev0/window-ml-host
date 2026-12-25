@@ -38,7 +38,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | Processes (`exec: "program-only"`) | only the resolved set, by `literal`; `sh -c 'ls'` cannot exec `ls` | the same, by Landlock EXECUTE grants |
 | Credential stores (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `~/Library/Keychains`, `.config/gh`, `.config/gcloud`, `.netrc`, `.git-credentials`, `.pgpass`, `.env`, `.env.*`) | unreadable at ANY depth, matched by regex, case-insensitively | masked under `$HOME` only (an empty tmpfs or `/dev/null` bound over each that exists), and `.env` / `.env.*` / `.netrc` / `.git-credentials` / `.pgpass` also at the TOP of each root, with a hardlink there to one, and a symlink there with one of those names together with the regular file it resolves to, inside the roots or not (a dangling one, or one to a directory, a device or `/proc`, is not held); a deeper one is readable (the gap below); the `.env.example`, `.env.sample` and `.env.template` templates are readable on both |
 | …unless the call NAMES one | a marked path argument flagged `secret` is re-allowed by a `literal` rule: the person approved this exact path; a named directory reopens its own listing, not its entries | a named FILE is bound back read-only over its mask, after every writable bind, with the other links to its inode at a root's top; a named credential DIRECTORY is not masked, so its contents are open; a path named INSIDE a masked directory releases nothing, so the call reaches none of it (macOS lists it) |
-| Files that run code later (`.git/hooks/`, `.git/config`, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet |
+| Files that run code later (`.git/hooks/`, `.git/config`, `.git/commondir`, `.git/config.worktree`, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet, except a protected FILE in `.git` that does not exist yet, whose creation is reported in `done.protectedChanged` |
 | The session's held output | neither readable nor writable | masked (empty tmpfs) |
 
 Why each part exists: writes confined, or a process rewrites its way out of the network limit; network denied, or a
@@ -140,6 +140,8 @@ claims permit):
 - `cargo build` — creates `target/` at the top level.
 - `npm install` — creates `node_modules/` at the top level.
 - `git rebase` / `git worktree add` — new directories under `.git`.
+- `git config --worktree` and `git sparse-checkout`, sandboxed at all: `.git/config` and `.git/config.worktree` are
+  protected names.
 - On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
 - `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
   `.config/git/config`: that file is a protected name.
@@ -235,9 +237,10 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   are held read-only on Linux only when they lie at the root's top and exist when the call starts. `write: "roots"`
   closes the second condition, not the first. An ABSENT envelope keeps the gap on Linux in every case — that is what
   "today" means, and the report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md)
-  names a protected top-level name, `.git/config`, `.config/git` or hook that changed during the call, on both OSes, and
-  the host never reverts it. `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report
-  matches the disk. The report is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
+  names a protected top-level name, a protected name in `.git` or `.config`, or a hook that changed during the call, on
+  both OSes, and the host never reverts it.
+  `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk. The report
+  is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
   entries are read per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
   `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count alone would
   not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to six bytes

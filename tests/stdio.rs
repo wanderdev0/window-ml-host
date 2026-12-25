@@ -1902,6 +1902,103 @@ fn write_roots_holds_every_existing_protected_name_read_only() {
     h.close();
 }
 
+/// A committer for a test's own repositories.
+const ID: [&str; 6] = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+
+/// `.git/commondir` and `.git/config.worktree`, existing when the call starts, are not written, removed or replaced,
+/// under today's floor and under `write: "roots"`, and a commit in that repository still works.
+#[test]
+fn the_files_that_say_which_configuration_git_reads_are_read_only_and_a_commit_still_works() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(ID).args(args).current_dir(&r).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&["config", "extensions.worktreeConfig", "true"]);
+    // `.` is the git directory itself, so the repository reads as it did.
+    let held = [(".git/commondir", ".\n"), (".git/config.worktree", "[wml]\n\tprobe = kept\n")];
+    for (rel, body) in held {
+        std::fs::write(r.join(rel), body).unwrap();
+    }
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        let mut run = |argv: Value| {
+            let args = json!({ "argv": argv, "cwd": r });
+            if roots { run_envelope(&mut h, args, json!({ "write": "roots", "exec": "any" })).1 } else { h.run(args).1 }
+        };
+        for (rel, body) in held {
+            for script in [
+                format!("echo x >> {rel}"),
+                format!("rm -f {rel}"),
+                format!("echo x > .git/other && mv -f .git/other {rel}"),
+                format!("mv {rel} .git/other"),
+            ] {
+                let d = run(json!(["sh", "-c", script]));
+                assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                assert_eq!(std::fs::read_to_string(r.join(rel)).unwrap(), body, "{script} (roots: {roots})");
+                assert_eq!(d["protectedChanged"], json!([]), "{script} (roots: {roots})");
+            }
+        }
+        std::fs::write(r.join("a"), format!("{roots}")).unwrap();
+        let d = run(json!(["git", "add", "a"]));
+        assert_eq!(d["code"], 0, "git add (roots: {roots}): {d}");
+        let commit: Vec<&str> = ["git"].into_iter().chain(ID).chain(["commit", "-q", "-m", "next"]).collect();
+        let d = run(json!(commit));
+        assert_eq!(d["code"], 0, "git commit (roots: {roots}): {d}");
+    }
+    h.close();
+}
+
+/// The same two names, absent when the call starts. macOS refuses their creation. On Linux it is reported, as it is for
+/// an absent `.git/config`: a bind needs a file to hold, and `.git` takes new files so that git can work.
+#[test]
+fn an_absent_file_that_says_which_configuration_git_reads_is_refused_on_macos_and_reported_on_linux() {
+    let (_d, r) = root();
+    std::fs::create_dir(r.join(".git")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        for rel in [".git/config", ".git/commondir", ".git/config.worktree"] {
+            for script in [format!("echo x > {rel}"), format!("echo x > .git/other && mv .git/other {rel}")] {
+                let args = json!({ "argv": ["sh", "-c", script], "cwd": r });
+                let d = if roots {
+                    run_envelope(&mut h, args, json!({ "write": "roots", "exec": "any" })).1
+                } else {
+                    h.run(args).1
+                };
+                let at = format!("{script} (roots: {roots}): {d}");
+                if cfg!(target_os = "macos") {
+                    assert_ne!(d["code"], 0, "{at}");
+                    assert!(!r.join(rel).exists(), "{at}");
+                    assert_eq!(d["protectedChanged"], json!([]), "{at}");
+                } else {
+                    assert_eq!(d["code"], 0, "{at}");
+                    assert_eq!(changes(&d["protectedChanged"]), vec![(rel.into(), "created".into())], "{at}");
+                    std::fs::remove_file(r.join(rel)).unwrap();
+                }
+            }
+        }
+    }
+    h.close();
+}
+
 /// What a call may do in `.config`: nothing it holds under `git` can be written, made, removed or moved, and a sibling
 /// directory is written freely. `mv .config` and back is refused with it.
 #[test]

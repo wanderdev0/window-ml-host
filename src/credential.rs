@@ -261,6 +261,15 @@ pub const GIT_ENV: &[(&str, &str)] = &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT
 /// for which `in_root` holds is the repository's: none is added, and it is never run here (`--exec-path` runs
 /// unconfined).
 pub fn git_set(path: Option<&str>, in_root: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    git_set_behind(path, in_root, &crate::launcher::behind)
+}
+
+/// [`git_set`] with the lookup of the git a launcher starts given, so a test can answer it.
+fn git_set_behind(
+    path: Option<&str>,
+    in_root: &dyn Fn(&Path) -> bool,
+    behind: &dyn Fn(&Path) -> Option<Result<PathBuf, String>>,
+) -> Vec<PathBuf> {
     let Some(git) = path.and_then(|p| {
         p.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join("git")).find(|c| c.is_file())
     }) else {
@@ -271,6 +280,16 @@ pub fn git_set(path: Option<&str>, in_root: &dyn Fn(&Path) -> bool) -> Vec<PathB
         return vec![];
     }
     let mut out = vec![git.clone()];
+    // The program on PATH may be macOS's launcher, which `gh` starts itself, so it stays in the set; the host asks the
+    // git behind it. With none there, a call that runs git could only start the launcher's install prompt.
+    let git = match behind(&git) {
+        None => git,
+        Some(Ok(real)) if !in_root(&real) => {
+            out.push(real.clone());
+            real
+        }
+        Some(_) => return vec![],
+    };
     let exec_path = Command::new(&git)
         .arg("--exec-path")
         .env_clear()
@@ -371,6 +390,32 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_is_never_run_and_the_git_behind_it_joins_the_set() {
+        use crate::launcher::tests::script;
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let (marker, exec_dir) = (base.join("ran"), base.join("exec"));
+        std::fs::create_dir(&exec_dir).unwrap();
+        std::fs::write(exec_dir.join("git-remote-https"), "").unwrap();
+        let (launcher, real) = (base.join("git"), base.join("real-git"));
+        script(&launcher, &format!("#!/bin/sh\necho > {}\n", marker.display()));
+        script(&real, &format!("#!/bin/sh\necho {}\n", exec_dir.display()));
+        let path = base.to_string_lossy().into_owned();
+        let none = |_: &Path| false;
+        let found = |p: &Path| (p == launcher).then(|| Ok(real.clone()));
+        let want = vec![launcher.clone(), real.clone(), exec_dir.join("git-remote-https")];
+        assert_eq!(git_set_behind(Some(&path), &none, &found), want);
+        let missing = |_: &Path| Some(Err("none".to_string()));
+        assert_eq!(git_set_behind(Some(&path), &none, &missing), Vec::<PathBuf>::new(), "no git behind it");
+        let real_in_root = |p: &Path| p == real;
+        assert_eq!(git_set_behind(Some(&path), &real_in_root, &found), Vec::<PathBuf>::new(), "the repository's");
+        assert!(!marker.exists(), "the launcher was started");
+        // Control: the same file is run when nothing says it is a launcher.
+        git_set_behind(Some(&path), &none, &|_| None);
+        assert!(marker.exists());
+    }
+
+    #[test]
     fn a_git_inside_a_root_is_neither_run_nor_added() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -397,10 +442,8 @@ mod tests {
     }
 
     fn script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("gh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launcher::tests::script(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 

@@ -1,0 +1,218 @@
+//! launcher.rs — macOS's `/usr/bin/git` starts another git, the one in the selected developer folder: which file that is.
+//!
+//! A program-only call may exec its own program and no other, so the host runs the git the launcher would start by its
+//! own path. Only git: a launcher that sets up its program's environment (clang's finds the system headers) cannot be
+//! replaced by the program's path (docs/SANDBOX.md).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::facts::executable;
+
+/// The one launcher the host looks behind, by its real path.
+const GIT: &str = "/usr/bin/git";
+/// The library that reads the selection. A git that does not load it is a program of its own and runs as it is.
+const LIBRARY: &[u8] = b"/usr/lib/libxcselect.dylib";
+/// A launcher is about 200 KB; a larger file is a git, and is not read.
+const MAX_LAUNCHER: u64 = 1 << 20;
+/// Prints the selected developer folder. It starts nothing and asks the person nothing.
+const SELECT: &str = "/usr/bin/xcode-select";
+const SELECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest folder read from it (PATH_MAX is 1024 on macOS).
+const MAX_FOLDER: usize = 4096;
+
+/// Said when a launcher has no git to start. It names no path: the model reads it.
+pub const NO_GIT: &str = "git: no developer folder is selected on this Mac, or it holds no git";
+
+/// The git that `program` (a realpath) starts: `None` when it is not the launcher, and an error when it is one with no
+/// git behind it. Nothing of the call is read, its environment included.
+pub fn behind(program: &Path) -> Option<Result<PathBuf, String>> {
+    is_launcher(program).then(|| git_in(selected_folder()))
+}
+
+#[cfg(target_os = "macos")]
+fn is_launcher(program: &Path) -> bool {
+    program == Path::new(GIT) && loads_selector(program)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_launcher(_program: &Path) -> bool {
+    let _ = (GIT, loads_selector as fn(&Path) -> bool);
+    false
+}
+
+/// Whether the file at `p` names the library that reads the selection.
+fn loads_selector(p: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    let mut bytes = Vec::new();
+    f.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_LAUNCHER)
+        && f.take(MAX_LAUNCHER).read_to_end(&mut bytes).is_ok()
+        && bytes.windows(LIBRARY.len()).any(|w| w == LIBRARY)
+}
+
+/// The git of a developer folder, checked as any program is.
+fn git_in(folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    folder.and_then(|d| executable(&d.join("usr/bin/git"))).filter(|g| !is_launcher(g)).ok_or_else(|| NO_GIT.into())
+}
+
+/// The developer folder this Mac has selected. The environment is empty: `DEVELOPER_DIR` there would be printed back
+/// unchecked. Asked for each call, so a changed selection applies to the next one.
+fn selected_folder() -> Option<PathBuf> {
+    folder_from(&first_output(Command::new(SELECT).arg("-p"), SELECT_TIMEOUT)?)
+}
+
+/// What a program that exits 0 within `limit` printed, up to one byte past `MAX_FOLDER` and its newline.
+fn first_output(c: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    let c = c.env_clear().current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let deadline = Instant::now() + limit;
+    let mut child = c.spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    // Read on a thread with a deadline: a descendant that kept stdout open must not hold the call.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.by_ref().take(MAX_FOLDER as u64 + 2).read_to_end(&mut b);
+        let _ = tx.send(b);
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => {
+                return rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Ok(Some(_)) => return None,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// The folder in that output: one absolute path of at most `MAX_FOLDER` bytes, with no newline or NUL in it.
+fn folder_from(b: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    let ok = b.starts_with(b"/") && b.len() <= MAX_FOLDER && !b.iter().any(|c| matches!(c, b'\n' | b'\r' | 0));
+    ok.then(|| PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// An executable script at `p`, written by a child: on Linux a file this process holds open for writing cannot be
+    /// started, and another test's fork can hold a copy of that descriptor after it is closed here.
+    pub(crate) fn script(p: &Path, body: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let write = "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"";
+        let s = Command::new("/bin/sh").args(["-c", write, "sh"]).arg(p).arg(body).status().unwrap();
+        assert!(s.success(), "{p:?} was not written");
+    }
+
+    // --- which folder is selected ---
+
+    #[test]
+    fn a_folder_is_one_absolute_path_and_anything_else_is_none() {
+        assert_eq!(folder_from(b"/Library/Developer/X\n"), Some(PathBuf::from("/Library/Developer/X")));
+        assert_eq!(folder_from(b"/a b"), Some(PathBuf::from("/a b")));
+        let longest = [b"/".as_slice(), &[b'a'; MAX_FOLDER - 1]].concat();
+        assert!(folder_from(&longest).is_some());
+        let longer = [longest.as_slice(), b"a"].concat();
+        for bad in
+            [&b""[..], b"\n", b"relative/x\n", b"/a\n/b\n", b"/a\n\n", b"/a\0b\n", b"/a\r\n", b" /a\n", &longer[..]]
+        {
+            assert_eq!(folder_from(bad), None, "{:?}", String::from_utf8_lossy(&bad[..bad.len().min(20)]));
+        }
+    }
+
+    #[test]
+    fn a_lookup_that_fails_hangs_or_is_missing_answers_nothing_and_sees_no_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let limit = Duration::from_millis(600);
+        let p = d.path().join("select");
+        script(&p, "#!/bin/sh\necho \"/x${DEVELOPER_DIR}\"\n");
+        let mut c = Command::new(&p);
+        assert_eq!(first_output(c.env("DEVELOPER_DIR", "/planted"), SELECT_TIMEOUT).as_deref(), Some(&b"/x\n"[..]));
+        script(&p, "#!/bin/sh\necho /x\nexit 2\n");
+        assert_eq!(first_output(&mut Command::new(&p), SELECT_TIMEOUT), None);
+        script(&p, "#!/bin/sh\necho /x\nexec sleep 30\n");
+        let started = Instant::now();
+        assert_eq!(first_output(&mut Command::new(&p), limit), None);
+        // A child left behind that holds stdout open.
+        script(&p, "#!/bin/sh\nsleep 5 &\necho /x\n");
+        assert_eq!(first_output(&mut Command::new(&p), limit), None);
+        assert!(started.elapsed() < Duration::from_secs(5), "each is given up at its limit");
+        assert_eq!(first_output(&mut Command::new(d.path().join("missing")), limit), None);
+    }
+
+    // --- the git in it ---
+
+    #[test]
+    fn no_folder_or_one_with_no_runnable_git_is_the_plain_refusal() {
+        let d = tempfile::tempdir().unwrap();
+        let folder = || Some(d.path().to_path_buf());
+        let refused = Err(NO_GIT.to_string());
+        assert_eq!(git_in(None), refused);
+        assert_eq!(git_in(folder()), refused);
+        let git = d.path().join("usr/bin/git");
+        std::fs::create_dir_all(&git).unwrap();
+        assert_eq!(git_in(folder()), refused, "a directory");
+        std::fs::remove_dir(&git).unwrap();
+        std::fs::write(&git, "x").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(git_in(folder()), refused, "not executable");
+        std::fs::remove_file(&git).unwrap();
+        let real = d.path().join("real/git");
+        script(&real, "#!/bin/sh\n");
+        std::os::unix::fs::symlink(&real, &git).unwrap();
+        assert_eq!(git_in(folder()), Ok(real.canonicalize().unwrap()), "by its real path");
+        assert!(!NO_GIT.contains('/'), "the model reads it: no path");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_whose_git_is_the_launcher_itself_is_the_plain_refusal() {
+        assert!(is_launcher(Path::new(GIT)), "control: {GIT} is the launcher on this Mac");
+        assert_eq!(git_in(Some("/".into())), Err(NO_GIT.to_string()), "the folder `/`");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink(GIT, d.path().join("usr/bin/git")).unwrap();
+        assert_eq!(git_in(Some(d.path().to_path_buf())), Err(NO_GIT.to_string()), "a link to it");
+    }
+
+    #[test]
+    fn a_file_is_a_launcher_by_the_library_it_loads_and_its_size() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("git");
+        std::fs::write(&p, [b"\xca\xfe\xba\xbe", LIBRARY, b"\0"].concat()).unwrap();
+        assert!(loads_selector(&p));
+        assert!(!is_launcher(&p), "only at its own path");
+        std::fs::File::options().write(true).open(&p).unwrap().set_len(MAX_LAUNCHER + 1).unwrap();
+        assert!(!loads_selector(&p), "a real git is larger than a launcher");
+        std::fs::write(&p, "git").unwrap();
+        assert!(!loads_selector(&p));
+        assert!(!loads_selector(&d.path().join("missing")) && !loads_selector(d.path()));
+    }
+
+    #[test]
+    fn only_git_is_looked_behind() {
+        for p in ["/usr/bin/clang", "/usr/bin/git-upload-pack", "/usr/bin/xcrun", "/bin/ls", "/opt/homebrew/bin/git"] {
+            assert!(behind(Path::new(p)).is_none(), "{p}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_systems_git_resolves_to_a_git_that_is_not_the_launcher() {
+        let Some(found) = behind(Path::new(GIT)) else { panic!("{GIT} is not recognised as the launcher") };
+        let git = found.expect("this Mac has a developer folder selected");
+        assert_ne!(git, Path::new(GIT));
+        let o = Command::new(&git).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).starts_with("git version "), "{git:?}");
+    }
+}

@@ -743,6 +743,8 @@ impl Session {
         };
         let program =
             facts::resolve_program(&argv[0], &cwd, &config.path).map_err(|e| Fail("ProgramNotFound", e.to_string()))?;
+        // The file that runs, when the program is macOS's launcher for another one: the launcher itself is never started.
+        let runs = crate::launcher::behind(&program).transpose().map_err(|m| Fail("ProgramNotFound", m))?;
         // A credential the host injects: honoured only for its provider's program, a manifest this host pinned and a
         // sandbox that can hold the profile. Anything else is refused, never run under the ordinary profile.
         let credential = match a.get("credential") {
@@ -852,8 +854,7 @@ impl Session {
             "argv": argv,
             "tilde": tilde,
             "files": files,
-            "program": { "path": program, "inRoot": facts::in_roots(&program, &config.roots),
-                         "fingerprint": facts::fingerprint(&program) },
+            "program": program_fact(&program, runs.as_deref(), &config.roots),
             "cwd": cwd_fact,
             "env": { "set": env.plain.keys().chain(env.secrets.keys()).collect::<Vec<_>>(),
                      "secrets": env.secrets.values().collect::<Vec<_>>(),
@@ -885,7 +886,7 @@ impl Session {
             id,
             Pending {
                 created: Instant::now(),
-                program,
+                program: runs.unwrap_or(program),
                 argv,
                 cwd,
                 env,
@@ -2086,6 +2087,18 @@ impl Session {
     }
 }
 
+/// `facts.program`: the file the call names and, when that is a launcher, `runs`, the file it stands for. The fingerprint
+/// is the file's that runs, and a program either of whose files lies in a root is in one.
+fn program_fact(program: &Path, runs: Option<&Path>, roots: &[PathBuf]) -> Value {
+    let file = runs.unwrap_or(program);
+    let in_root = facts::in_roots(program, roots) || facts::in_roots(file, roots);
+    let mut v = json!({ "path": program, "inRoot": in_root, "fingerprint": facts::fingerprint(file) });
+    if let Some(r) = runs {
+        v["runs"] = json!(r);
+    }
+    v
+}
+
 /// The `done` event for an ended call. A sandboxed call whose wrapper refused to start its program reports
 /// `SandboxFailed`: the program never ran. `envelope` is the scope the host APPLIED (today's floor when the
 /// worker sent none). `protectedChanged` is what changed among the roots' protected names during the call, `[]` when
@@ -2596,6 +2609,24 @@ mod tests {
         let mut gone = done.clone();
         gone["listing"] = json!({ "error": { "code": "FolderGone", "message": pad } });
         assert_eq!(too_large(&gone)["error"]["code"], json!("TooLarge"));
+    }
+
+    // --- `facts.program`: the file named, and the file that runs when it is a launcher ---
+
+    #[test]
+    fn a_launchers_fact_names_both_files_and_fingerprints_the_one_that_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let (named, runs) = (d.path().join("named"), d.path().join("dev/runs"));
+        std::fs::create_dir(d.path().join("dev")).unwrap();
+        std::fs::write(&named, "a").unwrap();
+        std::fs::write(&runs, "bb").unwrap();
+        let v = program_fact(&named, None, &[]);
+        assert_eq!(v, json!({ "path": named, "inRoot": false, "fingerprint": facts::fingerprint(&named) }));
+        let v = program_fact(&named, Some(&runs), &[]);
+        let print = facts::fingerprint(&runs);
+        assert_eq!(v, json!({ "path": named, "runs": runs, "inRoot": false, "fingerprint": print }));
+        // A git in a root is the repository's, whatever starts it.
+        assert_eq!(program_fact(&named, Some(&runs), &[d.path().join("dev")])["inRoot"], true);
     }
 
     // --- what counts as the sandbox refusing to start the program ---

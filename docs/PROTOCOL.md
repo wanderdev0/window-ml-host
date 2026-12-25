@@ -385,11 +385,11 @@ reports `"envelope": { "write": …, "exec": "program-only", "profile": "credent
 its verdict. **The host spawns nothing without it.** A second `start` of the same id fails `UnknownId`.
 
 What the host enforces whatever the verdict was: argv executed directly with no shell, git's `core.fsmonitor` off and
-`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config) and its optional locks off, `program.path` executed (so a
-`PATH` change in between cannot swap it), stdin closed, no terminal, a new process group, the scrubbed environment, the
-time limit, the output cap, and the OS sandbox when `sandboxed` was true. If the sandbox then fails to start, the
-call's `done` carries `error: { code: "SandboxFailed" }` and the program never ran; the host never falls back to running
-it unsandboxed.
+`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config) and its optional locks off,
+`program.path` executed, or `program.runs` when it is present (so a `PATH` change in between cannot swap it), stdin
+closed, no terminal, a new process group, the scrubbed environment, the time limit, the output cap, and the OS sandbox
+when `sandboxed` was true. If the sandbox then fails to start, the call's `done` carries
+`error: { code: "SandboxFailed" }` and the program never ran; the host never falls back to running it unsandboxed.
 
 **The optional `envelope` narrows the sandbox further.** The worker sends the narrowest envelope the approved
 description allows; it can only ever NARROW what the host does today, never widen it.

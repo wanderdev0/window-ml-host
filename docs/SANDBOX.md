@@ -277,6 +277,9 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   - A script or a hook that starts `/usr/bin/git` itself starts the launcher, which reads `DEVELOPER_DIR`.
   - A credentialed `gh` finds git on PATH and starts the launcher itself, so the launcher stays in that call's exec set
     beside the git behind it. The host does not start it.
+  - The host's own git queries (ignored files, undoability, the work tree's snapshot) run the first `git` on the
+    session's PATH as it is, so there the launcher is started; what that does on a Mac with no developer tools is not
+    measured.
   - Measured with the CommandLineTools only; Xcode's own git is unmeasured.
 - **`write: "roots"` refuses the named casualties above.** That is the cost of asking for a name-immutable top level,
   not a defect: the worker sends it only when the claims permit no new top-level name.

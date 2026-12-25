@@ -174,6 +174,17 @@ pub(crate) mod tests {
         assert!(!NO_GIT.contains('/'), "the model reads it: no path");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_whose_git_is_the_launcher_itself_is_the_plain_refusal() {
+        assert!(is_launcher(Path::new(GIT)), "control: {GIT} is the launcher on this Mac");
+        assert_eq!(git_in(Some("/".into())), Err(NO_GIT.to_string()), "the folder `/`");
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink(GIT, d.path().join("usr/bin/git")).unwrap();
+        assert_eq!(git_in(Some(d.path().to_path_buf())), Err(NO_GIT.to_string()), "a link to it");
+    }
+
     #[test]
     fn a_file_is_a_launcher_by_the_library_it_loads_and_its_size() {
         let d = tempfile::tempdir().unwrap();

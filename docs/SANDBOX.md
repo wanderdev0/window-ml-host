@@ -244,6 +244,22 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   `PROTECTED_GIT`, never a copy: until 2026-10-19 the bind list was a copy missing `.bash_profile`, `.zprofile`,
   `.gitconfig` and `.ripgreprc`, which stayed writable in place while `done` reported `write: "roots"`. A test per layer
   enumerates both lists.
+- **On macOS, `/usr/bin/git` is a launcher, and the host runs the git behind it.** The launcher starts the git of the
+  selected developer folder, a second program that `exec: "program-only"` refuses. So for a program whose real path is
+  `/usr/bin/git` and which loads `/usr/lib/libxcselect.dylib`, the host asks `/usr/bin/xcode-select -p` for the folder,
+  with an empty environment, and runs `<folder>/usr/bin/git` by its own path, whatever the call's envelope. No variable
+  of the call chooses the file. `program.path` stays the launcher's and `program.runs` names the file that runs
+  (PROTOCOL.md). With no folder or no git in it the call is `ProgramNotFound`, and the launcher, which is expected to
+  ask the person to install the developer tools when none are present (not measured), is not started. What
+  `xcode-select` prints with nothing selected is unmeasured. The limits:
+  - Only git. A launcher that sets up its program's environment cannot be replaced by the program's path: the `clang`
+    behind `/usr/bin/clang`, run by its own path, does not find `stdio.h`. Of the other launchers, `git-upload-pack`,
+    `git-receive-pack`, `git-shell` and `git-upload-archive` are expected to fail under `program-only`, being the same
+    file (not measured).
+  - A script or a hook that starts `/usr/bin/git` itself starts the launcher, which reads `DEVELOPER_DIR`.
+  - A credentialed `gh` finds git on PATH and starts the launcher itself, so the launcher stays in that call's exec set
+    beside the git behind it. The host does not start it.
+  - Measured with the CommandLineTools only; Xcode's own git is unmeasured.
 - **`write: "roots"` refuses the named casualties above.** That is the cost of asking for a name-immutable top level,
   not a defect: the worker sends it only when the claims permit no new top-level name.
 - **A secret inside a root is not hidden from a directory walk**, except a dotenv file. `rg pattern .` reads

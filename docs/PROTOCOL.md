@@ -122,7 +122,7 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "argv": ["git", "diff", "--stat", "HEAD~1"],  // after tilde expansion
   "tilde": [],                                  // always present; one entry per `~` argument, see below
   "files": [],                                  // always present; one entry per `/files` argument mapped, see "`/files` in an argv"
-  "program": { "path": "/usr/bin/git", "inRoot": false,     // argv[0] after PATH lookup, realpath'd
+  "program": { "path": "/usr/bin/git", "inRoot": false,     // argv[0] after PATH lookup, realpath'd; + "runs", see below
                "fingerprint": "16777234:1152921500312187:134512:1760000000123456789" },
   "cwd": { "path": "/Users/me/src/proj", "inRoot": true },  // + "containsSecret" with walkCwd
   "env": { "set": ["LC_ALL"], "secrets": [], "free": true }, // names only; free: every name is on the FREE list
@@ -144,6 +144,9 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "expiresInMs": 1800000 }                      // after this the id is gone and start fails UnknownId
 ```
 
+- **`program.runs`** is the file that runs when `program.path` is macOS's git launcher: the git of the selected developer
+  folder (docs/SANDBOX.md). Absent for every other program. `fingerprint` is then that file's, and `inRoot` is true when
+  either file lies in a root. With no git behind the launcher, `spawn` is `ProgramNotFound`.
 - **`hiddenSecrets`** lists the `.env`, `.env.*`, `.netrc`, `.git-credentials` and `.pgpass` files at the top of each
   root that the sandbox will hold unreadable for this call, minus the ones it names, so a program that reads one without
   naming it (a dotenv loader) and fails with EPERM can be explained: naming the file in a marked path argument re-allows
@@ -1103,7 +1106,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `BadRequest` | malformed message, unknown call, a field of the wrong type; `mount`: an `uploads` that is not `window-ml-files/<name>`, or `create` without one |
 | `NotConfigured` | `spawn`, `glob` or `mount` before `configure` |
 | `BadRoot` | a root that is not an absolute existing directory, or is `/` |
-| `ProgramNotFound` | `argv[0]` not found on `PATH`, or not an executable file |
+| `ProgramNotFound` | `argv[0]` not found on `PATH`, or not an executable file; or macOS's git launcher with no git behind it |
 | `CwdOutsideRoots` | `cwd` (of `spawn`, `glob` or `put`) missing, not a directory, or resolving outside every root. The message tells them apart (`… does not exist`, `… is not a directory`) only for an absolute, `..`-free path whose nearest existing ancestor, with symlinks resolved, is a directory inside a root; any other path gets `… is not a directory inside a root`, so the message is no oracle for paths outside the roots |
 | `EnvRefused` | an `env` name on the denylist (`src/env.rs`), which includes every `GH_*`, `GITHUB_*`, `SSL_CERT_*` and `*_PROXY` (any case), `GITPERLLIB` (any case), and every `GIT_*` (any case) but `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `GIT_COMMITTER_DATE` and `GIT_TERMINAL_PROMPT` |
 | `CredentialRefused` | `spawn`: a `credential` the host does not honour: an unknown provider, a manifest hash it did not pin or whose manifest names no such credential, another program, or the hub transport |

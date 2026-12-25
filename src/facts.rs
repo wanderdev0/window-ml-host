@@ -147,7 +147,8 @@ pub fn fingerprint(p: &Path) -> Option<String> {
     Some(format!("{}:{}:{}:{ns}", md.dev(), md.ino(), md.size()))
 }
 
-fn executable(p: &Path) -> Option<PathBuf> {
+/// The realpath of `p` when it is a regular file with an executable bit: what every program the host runs must be.
+pub(crate) fn executable(p: &Path) -> Option<PathBuf> {
     let real = p.canonicalize().ok()?;
     let md = std::fs::metadata(&real).ok()?;
     (md.is_file() && md.permissions().mode() & 0o111 != 0).then_some(real)

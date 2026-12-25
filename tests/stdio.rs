@@ -3209,6 +3209,57 @@ fn a_tilde_ssh_config_operand_is_judged_at_its_real_path() {
     h.close();
 }
 
+// --- macOS's git launcher: the host runs the git behind it (src/launcher.rs) ---
+
+/// `/usr/bin/git` by its path, so the row is about the launcher whichever git is first on PATH. The facts name both
+/// files; a program-only call runs git, and no variable of the call chooses which file that is.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_call_to_the_systems_git_runs_the_selected_git_whatever_the_call_sets() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_d, base) = root();
+    let (r, planted, marker) = (base.join("ws"), base.join("planted"), base.join("ws/ran"));
+    std::fs::create_dir_all(planted.join("usr/bin")).unwrap();
+    std::fs::create_dir(&r).unwrap();
+    // The launcher asks for an `xcrun` in the folder before it starts anything there.
+    for name in ["git", "xcrun"] {
+        let p = planted.join("usr/bin").join(name);
+        std::fs::write(&p, format!("#!/bin/sh\necho {name} >> {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Control: started by itself, the launcher takes the folder from the variable.
+    let _ = Command::new("/usr/bin/git").arg("--version").env("DEVELOPER_DIR", &planted).output().unwrap();
+    assert!(marker.exists(), "the planted folder is one the launcher would use");
+    std::fs::remove_file(&marker).unwrap();
+
+    let mut h = Host::start_with_env(&[("DEVELOPER_DIR", planted.to_str().unwrap())]);
+    if !holds_envelopes(&mut h) {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    for env in [json!({}), json!({ "DEVELOPER_DIR": planted })] {
+        let call = json!({ "argv": ["/usr/bin/git", "--version"], "cwd": r, "env": env });
+        for envelope in [Some(("none", "program-only")), Some(("roots", "program-only")), Some(("none", "any")), None] {
+            let (f, d) = match envelope {
+                Some((write, exec)) => run_envelope(&mut h, call.clone(), json!({ "write": write, "exec": exec })),
+                None => h.run(call.clone()),
+            };
+            let at = format!("{env} {envelope:?}: {}", text(&h.read_all(&d["stderr"])));
+            assert_eq!(d["code"], 0, "{at}");
+            assert!(text(&h.read_all(&d["stdout"])).starts_with("git version "), "{at}");
+            assert_eq!(f["program"]["path"], "/usr/bin/git", "{at}");
+            let runs = f["program"]["runs"].as_str().expect("the file that runs");
+            assert!(runs.ends_with("/usr/bin/git") && runs != "/usr/bin/git", "{runs}");
+            assert!(!Path::new(runs).starts_with(&planted), "{runs}");
+            assert_eq!(f["program"]["inRoot"], false);
+            assert!(!marker.exists(), "a file of the call's folder ran, {at}");
+        }
+    }
+    // A program that is no launcher has no such fact.
+    assert_eq!(h.ok("spawn", json!({ "argv": ["ls"], "cwd": r }))["program"].get("runs"), None);
+    h.close();
+}
+
 // --- put / write / commit: bytes to a file in a root ---
 
 /// A host whose HOME is `home` and whose only root is `r`.

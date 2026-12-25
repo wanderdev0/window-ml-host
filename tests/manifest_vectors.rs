@@ -12,9 +12,9 @@ use window_ml_host::manifest::{
 
 // --- program manifest vectors ---
 
-const PROGRAMS: [&str; 17] = [
-    "awk", "cat", "cp", "find", "gh", "git", "head", "jq", "ls", "mv", "rg", "rm", "rmdir", "sed", "tail", "unlink",
-    "wc",
+const PROGRAMS: [&str; 18] = [
+    "awk", "cat", "cp", "find", "gh", "git", "head", "jq", "ls", "mv", "pwd", "rg", "rm", "rmdir", "sed", "tail",
+    "unlink", "wc",
 ];
 
 fn dir() -> std::path::PathBuf {
@@ -52,7 +52,7 @@ fn every_vector_call_describes_as_recorded() {
             assert_eq!(json!(harden_argv(&argv, &d)), c["hardened"], "hardened: {who}");
         }
     }
-    assert_eq!(total, 507);
+    assert_eq!(total, 530);
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn every_flavoured_call_describes_as_recorded_under_its_flavour() {
 }
 
 #[test]
-fn all_seventeen_programs_have_a_manifest_and_a_calls_file() {
+fn every_program_has_a_manifest_and_a_calls_file() {
     let mut names: Vec<String> = fs::read_dir(dir().join("manifests"))
         .unwrap()
         .map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().into_owned())
@@ -108,7 +108,7 @@ fn all_seventeen_programs_have_a_manifest_and_a_calls_file() {
 
 /// The copy's hash, held by window-ml's `tests/program-manifest.test.mjs` too: a change to a manifest or call fixture
 /// on either side fails both suites until the copy and both pins move together.
-const VECTOR_PIN: &str = "638c08748c5299f8b4a5b47bed8dd1d81a06826232a203fd4e7d47a7c90e712b";
+const VECTOR_PIN: &str = "abb0cf8bb4b576e54826a11273967f278eaf37e3f75d95effdfcbdd1d03555bf";
 
 /// The agreed input (lanes 10 and 11, 2026-10-21): every `calls/*.json`, `flavoured/*.json`, `manifests/*.json`,
 /// `resolved/*.json` and `scanners/*.json` by that name, sorted bytewise, one `<sha256 of the raw bytes>  <name>\n` line each (shasum's format), and the sha256 of
@@ -156,7 +156,7 @@ fn every_resolved_row_has_the_recorded_description_before_resolution() {
             assert_eq!(serde_json::to_value(&terms).unwrap(), c["pre"], "pre: {program}: {argv:?}");
         }
     }
-    assert_eq!(total, 324);
+    assert_eq!(total, 334);
 }
 
 /// The manifest shapes window-ml's validator accepts beyond the shipped ones: an entrypoint script tool (no version),
@@ -238,7 +238,7 @@ fn in_range_matches_the_reference_cases() {
 
 // --- the effect vocabulary, enumerated ---
 
-/// Every recorded call's effects across the fifteen programs: `None` for the top element (`"unknown"`).
+/// Every recorded call's effects across every program: `None` for the top element (`"unknown"`).
 fn recorded_effects() -> Vec<Option<Vec<String>>> {
     let mut out = Vec::new();
     for program in PROGRAMS {
@@ -530,7 +530,7 @@ fn a_manifest_without_flavours_describes_every_vector_identically_whatever_the_f
             }
         }
     }
-    assert_eq!(plain, 15);
+    assert_eq!(plain, 16);
 }
 
 /// One flavour row: argv, the flavour, whether it is described, and the path operands when it is.

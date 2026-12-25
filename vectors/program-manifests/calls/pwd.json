@@ -1,0 +1,497 @@
+{
+  "program": "pwd",
+  "version": "*",
+  "calls": [
+    {
+      "argv": [
+        "pwd"
+      ],
+      "note": "the current folder",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-L"
+      ],
+      "note": "the logical path",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-L"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-P"
+      ],
+      "note": "symlinks resolved",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-P"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-LP"
+      ],
+      "note": "the flags combine",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-LP"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--logical"
+      ],
+      "note": "GNU long name",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--logical"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--physical"
+      ],
+      "note": "GNU long name",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--physical"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--help"
+      ],
+      "note": "usage",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--help"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--version"
+      ],
+      "note": "version",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--version"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--"
+      ],
+      "note": "the end of options, nothing after",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "x"
+      ],
+      "note": "an operand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-"
+      ],
+      "note": "a lone - is an operand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--",
+        "x"
+      ],
+      "note": "an operand after the terminator",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "x",
+        "-L"
+      ],
+      "note": "a flag after an operand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "x",
+        "-L"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-Z"
+      ],
+      "note": "an unlisted flag",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-Z"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-LZ"
+      ],
+      "note": "an unlisted letter in a cluster",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-LZ"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-PL"
+      ],
+      "note": "the flags combine, the other order",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-PL"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-x"
+      ],
+      "note": "an unlisted flag in lower case",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-Lx"
+      ],
+      "note": "a listed letter, then an unlisted one",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-Lx"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--log"
+      ],
+      "note": "an abbreviated long flag",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--log"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--logical=x"
+      ],
+      "note": "a value on a flag that takes none",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--logical=x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "--logical",
+        "x"
+      ],
+      "note": "an operand after a long flag",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "--logical",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        "-L",
+        "--",
+        "x"
+      ],
+      "note": "a flag, the terminator, an operand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        "-L",
+        "--",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "pwd",
+        ""
+      ],
+      "note": "an empty operand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "pwd",
+        ""
+      ]
+    }
+  ]
+}

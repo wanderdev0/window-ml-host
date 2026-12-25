@@ -13,8 +13,9 @@ const BASE_PASS: &[&str] = &["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CT
 /// OPTIONAL locks, so `git status` does not refresh `.git/index` and a call its manifest calls a read stays one; and
 /// git's command-line config pins `core.fsmonitor` off and `core.pager` to `cat` over whatever the repository's own
 /// config says (a repository arrives with its config). `safe.bareRepository` is `explicit`, so git uses a repository it
-/// finds by `.git` or one its argv names, which is the one the repository facts describe. `diff.external` is NOT pinned: an empty value makes every
-/// `git diff` fail (measured with git 2.55); the manifest's `--no-ext-diff` and the `repoConfigRunsCode` fact cover it.
+/// finds by `.git` or one its argv names, which is the one the repository facts describe. `diff.external` is NOT pinned:
+/// an empty value makes every `git diff` fail (measured with git 2.55); the manifest's `--no-ext-diff` and the
+/// `repoConfigRunsCode` fact cover it.
 const BASE_SET: &[(&str, &str)] = &[
     ("TERM", "dumb"),
     ("GIT_TERMINAL_PROMPT", "0"),

@@ -1542,6 +1542,21 @@ mod tests {
     }
 
     #[test]
+    fn a_target_is_one_owner_and_repository_within_the_length_each_may_have() {
+        let target = |path: &str| canonical_remote(&format!("https://github.com/{path}")).map(|(_, t)| t);
+        let bad = Err("does not name one owner and repository");
+        // One `.git` and one trailing slash are dropped, never a second.
+        assert_eq!(target("o/r.git.git"), Ok("o/r.git".into()));
+        assert_eq!(target("o/r//"), bad);
+        let (o39, r100) = ("o".repeat(39), "r".repeat(100));
+        assert_eq!(target(&format!("{o39}/r")), Ok(format!("{o39}/r")));
+        assert_eq!(target(&format!("{o39}o/r")), bad);
+        assert_eq!(target(&format!("o/{r100}")), Ok(format!("o/{r100}")));
+        assert_eq!(target(&format!("o/{r100}r")), bad);
+        assert_eq!(target("o/."), bad);
+    }
+
+    #[test]
     fn the_remotes_of_a_repository_are_reported_by_name_host_and_target() {
         let (_d, root) = repo_with(
             "[remote \"origin\"]\n\turl = git@github.com:Me/Proj.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/them/proj\n",

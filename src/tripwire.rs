@@ -359,7 +359,7 @@ mod tests {
         fs::write(a.join("config"), "").unwrap();
         let s = snapshot(std::slice::from_ref(&r));
         assert_eq!(report(&s), Report::default());
-        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
         let can_read_all = fs::read_dir(a.join("shut")).is_ok();
         let rep = report(&s);
         fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o700)).unwrap();

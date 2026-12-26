@@ -2178,35 +2178,41 @@ mod tests {
         for to in [".", ".vscode", "store"] {
             let d = tempfile::tempdir().unwrap();
             let r = d.path().canonicalize().unwrap();
-            for n in [".vscode", "store/modules/a/info", "store/hooks"] {
+            for n in [".vscode", "store/modules/libs/a/info", "store/hooks"] {
                 std::fs::create_dir_all(r.join(n)).unwrap();
             }
-            for f in [".envrc", "store/config", "store/modules/a/config", "store/modules/a/info/x"] {
+            for f in [".envrc", "store/config", "store/modules/libs/a/config", "store/modules/libs/a/info/x"] {
                 std::fs::write(r.join(f), "").unwrap();
             }
             std::fs::write(r.join(".git"), format!("gitdir: {to}\n")).unwrap();
             let kept = crate::kept::find(std::slice::from_ref(&r)).unwrap();
             let pl = Plan { roots: vec![r.clone()], kept, ..plan() };
-            let x = r.join("store/modules/a/info/x");
+            let x = r.join("store/modules/libs/a/info/x");
             let hides = Hides { held: vec![x.clone()], masks: vec![x], ..Default::default() };
             let a = bwrap_args_with(&pl, &r, &hides);
             // The last bind at or above a path decides it.
             let how = |rel: &str| {
                 let p = r.join(rel);
                 let binds = a.windows(3).filter(|w| w[0].to_string_lossy().ends_with("bind") && w[1] == w[2]);
-                binds.filter(|w| p.starts_with(&w[2])).last().unwrap()[0].to_string_lossy().into_owned()
+                binds.filter(|w| p.starts_with(&w[2])).next_back().unwrap()[0].to_string_lossy().into_owned()
             };
             for held in [".envrc", ".vscode", ".git"] {
                 assert_eq!(how(held), "--ro-bind", "{held} with gitdir {to}");
             }
             if to == "store" {
-                for held in ["store/config", "store/hooks", "store/modules", "store/modules/a/config"] {
+                for held in [
+                    "store/config",
+                    "store/hooks",
+                    "store/modules",
+                    "store/modules/libs",
+                    "store/modules/libs/a/config",
+                ] {
                     assert_eq!(how(held), "--ro-bind", "{held}");
                 }
-                assert_eq!(how("store/modules/a"), "--bind");
+                assert_eq!(how("store/modules/libs/a"), "--bind");
                 // The way to the hidden file is bound after the repository that holds it.
                 let at = |rel: &str| a.windows(3).rposition(|w| w[0] == "--bind" && w[2] == r.join(rel)).unwrap();
-                assert!(at("store/modules/a/info") > at("store/modules/a"));
+                assert!(at("store/modules/libs/a/info") > at("store/modules/libs/a"));
             }
         }
     }

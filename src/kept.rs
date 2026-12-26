@@ -1,12 +1,12 @@
-//! kept.rs — the repositories a root's own repository keeps: its submodules under `.git/modules`, its worktrees under
-//! `.git/worktrees`, theirs in turn, and the directory a root's `.git` file points at. Found by a bounded walk before a
-//! sandboxed call starts, so the sandbox holds the protected names of each. Past a bound, or at a directory that
-//! cannot be read, the call is refused with the reason.
+//! kept.rs — the repositories git reads for a call's roots, wherever they lie in the roots: the one a root's `.git`
+//! file or symlink points at, a worktree's main one, and what each keeps, its submodules under `modules`, its worktrees
+//! under `worktrees`, theirs in turn. Found by a bounded walk before a sandboxed call starts, so the sandbox holds the
+//! protected names of each. Past a bound, or at a directory that cannot be read, the call is refused with the reason.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::gitconfig::gitfile_path;
+use crate::gitconfig::{common_dir, gitfile_path};
 use crate::sandbox::PROTECTED_GIT;
 
 /// The most repositories held for one call, over all its roots.
@@ -30,7 +30,8 @@ pub struct Kept {
     /// Each directory that holds a protected name, or in a `refs` or `logs` has git's own shape: git may use it as a
     /// repository.
     pub repositories: Vec<PathBuf>,
-    /// Those of the repositories that a root's `.git` file names, wherever in a root they are.
+    /// Those of the repositories that git reads for a root and that are not a `.git` directory at a root's top: a root's
+    /// `.git` file or symlink names it, or a worktree's `commondir`.
     pub pointed: Vec<PathBuf>,
     /// Those of the repositories that lie in the `refs` or `logs` of another one.
     pub among_branches: Vec<PathBuf>,
@@ -46,6 +47,12 @@ impl Kept {
     /// Whether `p` is such a directory or lies in one.
     pub fn is_among_branches(&self, p: &Path) -> bool {
         self.branch_dirs().any(|d| p.starts_with(d))
+    }
+
+    /// Whether `p`, neither a keeper nor a repository, lies in a keeper outside every repository in it.
+    pub fn is_between(&self, p: &Path) -> bool {
+        let deepest = |of: &[PathBuf]| of.iter().filter(|d| p.starts_with(d)).map(|d| d.components().count()).max();
+        deepest(&self.keepers) > deepest(&self.repositories)
     }
 
     /// Every name held in the repositories and the keepers, the absent ones included.
@@ -71,12 +78,14 @@ fn find_within(roots: &[PathBuf], bounds: Bounds) -> Result<Kept, String> {
     let mut kept = Kept::default();
     let mut names = 0usize;
     let mut seen: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        let Some((dir, pointed)) = git_dir(root) else { continue };
+    // These are held as each root's own names are.
+    let own: Vec<PathBuf> = real.iter().map(|r| r.join(".git")).filter(|d| is_real_dir(d)).collect();
+    for (root, dir) in roots.iter().flat_map(|r| git_dirs(r).into_iter().map(move |d| (r, d))) {
         // Outside every root nothing is writable, so there is nothing to hold.
         if !real.iter().any(|r| dir.starts_with(r)) {
             continue;
         }
+        let pointed = !own.contains(&dir);
         if pointed {
             kept.pointed.push(dir.clone());
             if !kept.repositories.contains(&dir) {
@@ -103,11 +112,10 @@ fn find_within(roots: &[PathBuf], bounds: Bounds) -> Result<Kept, String> {
     Ok(kept)
 }
 
-/// Whether `full`, a resolved path, is a protected name of a directory that a root's `.git` file points at, or beneath
-/// one. Read from the disk at each question, and compared in any case, as `put::is_protected` does.
+/// Whether `full`, a resolved path, is a protected name of a repository that git reads for a root, or beneath one. Read from the disk at each question, and compared in any case, as `put::is_protected` does.
 pub fn is_pointed_name(full: &Path, roots: &[PathBuf]) -> bool {
     let full = full.to_string_lossy().to_lowercase();
-    roots.iter().filter_map(|r| git_dir(r)).filter(|(_, pointed)| *pointed).any(|(dir, _)| {
+    roots.iter().flat_map(|r| git_dirs(r)).any(|dir| {
         let dir = dir.to_string_lossy().to_lowercase();
         let Some(rel) = full.strip_prefix(&dir).and_then(|r| r.strip_prefix('/')) else { return false };
         let mut parts = rel.split('/');
@@ -116,16 +124,14 @@ pub fn is_pointed_name(full: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-/// The git directory of the repository at `root`'s top, resolved, and whether a `.git` file names it. `None` when there
-/// is none, or it points at nothing that exists.
-fn git_dir(root: &Path) -> Option<(PathBuf, bool)> {
+/// The directories git reads for the repository at `root`'s top, resolved: what `.git` is or names, and for a linked
+/// worktree its main repository's too. None when there is none, or it points at nothing that exists.
+fn git_dirs(root: &Path) -> Vec<PathBuf> {
     let dot = root.join(".git");
-    let md = std::fs::metadata(&dot).ok()?;
-    if md.is_dir() {
-        return Some((dot.canonicalize().ok()?, false));
-    }
-    let dir = root.join(gitfile_path(&dot)?).canonicalize().ok()?;
-    dir.is_dir().then_some((dir, true))
+    let named = if dot.is_dir() { Some(dot) } else { gitfile_path(&dot).map(|p| root.join(p)) };
+    let Some(dir) = named.and_then(|d| d.canonicalize().ok()).filter(|d| d.is_dir()) else { return Vec::new() };
+    let common = common_dir(&dir);
+    std::iter::once(dir).chain(common).collect()
 }
 
 /// Whether git would take `dir` for a repository by what is in it: `HEAD`, `objects` and `refs`. (With a `commondir` git

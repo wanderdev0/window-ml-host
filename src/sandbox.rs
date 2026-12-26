@@ -1029,9 +1029,9 @@ fn deny_write_regexes() -> Vec<String> {
     protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect()
 }
 
-/// SBPL filters for the protected names of what the roots' repositories keep, which [`deny_write_regexes`] does not
-/// reach: at any depth under a `.git`'s `modules` and `worktrees`, but not among a found repository's branches, where a
-/// name is held only in a repository the walk found there.
+/// SBPL filters for the protected names of the repositories git reads for the roots, which [`deny_write_regexes`] does
+/// not reach: at any depth under a `.git`'s `modules` and `worktrees`, but not among a found repository's branches, where
+/// a name is held only in a repository the walk found there; and in each repository found under no such directory.
 fn kept_names(kept: &Kept) -> Vec<String> {
     let names = format!("({})", PROTECTED_GIT.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
     let keepers = format!("({})", KEEPERS.map(ci).join("|"));
@@ -1042,32 +1042,41 @@ fn kept_names(kept: &Kept) -> Vec<String> {
     } else {
         format!("(require-all {any} (require-not (require-any {})))", branches.join(" "))
     }];
-    let found = kept.pointed.iter().chain(kept.repositories.iter().filter(|r| kept.is_among_branches(r)));
+    let found = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r) || kept.is_among_branches(r));
     out.extend(found.map(|d| re(&format!("^{}/{names}(/|$)", ci(&d.to_string_lossy())))));
     out
 }
 
+/// Whether a path lies in the `modules` or `worktrees` of a directory called `.git`, in any case: a rule by name reaches
+/// it. One rule for all of them costs a call less than one each.
+fn is_under_a_git_keeper(p: &Path) -> bool {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.windows(3).any(|w| w[0] == ".git" && KEEPERS.contains(&w[1].as_str()))
+}
+
 /// SBPL filters for the names inside a keeper (`.git/modules`, `.git/worktrees`, and those of a kept repository) that lie
-/// in no repository the walk found: a call neither makes nor removes one, so it cannot put a repository there.
+/// in no repository the walk found: a call neither makes nor removes one, so it cannot put a repository there. Nor a
+/// keeper of a repository that [`containing_names`] does not reach.
 fn between_repositories(kept: &Kept) -> Vec<String> {
-    kept.keepers
-        .iter()
-        .map(|k| {
-            let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
-            // Strictly inside: the repository's own name is not the call's to make or remove either. One regex each: a
-            // `subpath` less its `literal` says the same, and took 4 s to load for 256 of them (measured).
-            let inside: Vec<String> = kept
-                .repositories
-                .iter()
-                .filter(|r| r.starts_with(k))
-                .map(|r| re(&format!("^{}/", ci(&r.to_string_lossy()))))
-                .collect();
-            if inside.is_empty() {
-                return under;
-            }
-            format!("(require-all {under} (require-not (require-any {})))", inside.join(" "))
-        })
-        .collect()
+    let keeper = format!("({})", KEEPERS.map(ci).join("|"));
+    let unreached = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r));
+    let mut out: Vec<String> = unreached.map(|r| re(&format!("^{}/{keeper}$", ci(&r.to_string_lossy())))).collect();
+    out.extend(kept.keepers.iter().map(|k| {
+        let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
+        // Strictly inside: the repository's own name is not the call's to make or remove either. One regex each: a
+        // `subpath` less its `literal` says the same, and took 4 s to load for 256 of them (measured).
+        let inside: Vec<String> = kept
+            .repositories
+            .iter()
+            .filter(|r| r.starts_with(k))
+            .map(|r| re(&format!("^{}/", ci(&r.to_string_lossy()))))
+            .collect();
+        if inside.is_empty() {
+            return under;
+        }
+        format!("(require-all {under} (require-not (require-any {})))", inside.join(" "))
+    }));
+    out
 }
 
 /// SBPL filters for the names of the directories that hold protected names, which a call neither makes nor removes on
@@ -1333,12 +1342,22 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     }
     // A held path stays unreadable under any name a call can give it. A mask is found by path when the sandbox is
     // built, so each directory above a held path inside a root or the temp dir is bound onto itself: a mount point,
-    // which no call can rename or remove. Parents come first (the list is sorted), and everything bound later (the
-    // protected names, the masks) lands on top of these.
+    // which no call can rename or remove. With them, what git reads for the roots: `modules` and `worktrees` read-only,
+    // each repository in them writable on top. Parents come first, so the innermost bind decides, and every read-only
+    // bind of a protected name and every mask comes after all of these: a repository may be, or hold, such a name.
+    let mut ways: Vec<(PathBuf, &str)> = plan.kept.keepers.iter().map(|k| (k.clone(), "--ro-bind")).collect();
+    ways.extend(plan.kept.repositories.iter().map(|r| (r.clone(), "--bind")));
     for d in held_ancestors(plan, hides) {
         if std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
-            push(&[&s("--bind"), &d.clone().into(), &d.into()]);
+            let how = if plan.kept.is_between(&d) { "--ro-bind" } else { "--bind" };
+            ways.push((d, how));
         }
+    }
+    // Of two for one path the read-only one sorts last.
+    ways.sort();
+    ways.dedup();
+    for (p, how) in ways {
+        push(&[&s(how), &p.clone().into(), &p.into()]);
     }
     for r in &plan.roots {
         // Every protected name, from the lists the grants and the tripwire read, so a name added there is bound here.
@@ -1354,18 +1373,6 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
         }
-    }
-    // What the roots' repositories keep: `modules` and `worktrees` read-only, each repository in them writable on top,
-    // its protected names read-only again. A parent comes before what is in it, so the innermost bind decides.
-    let mut kept: Vec<(&PathBuf, &str)> = plan.kept.keepers.iter().map(|k| (k, "--ro-bind")).collect();
-    kept.extend(plan.kept.repositories.iter().map(|r| (r, "--bind")));
-    // The bind of a repository covers the ones made above, so the way to one among its branches is bound again.
-    let above: Vec<PathBuf> = held_ancestors(plan, &Hides::default());
-    kept.extend(above.iter().filter(|a| plan.kept.is_among_branches(a)).map(|a| (a, "--bind")));
-    kept.sort();
-    kept.dedup();
-    for (p, how) in kept {
-        push(&[&s(how), &p.into(), &p.into()]);
     }
     for p in plan.kept.held() {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
@@ -2164,6 +2171,44 @@ mod tests {
         assert!(!bound(&|p| std::fs::create_dir(p).unwrap()));
         assert!(!bound(&|p| std::os::unix::fs::symlink("x", p).unwrap()), "a symlink is never followed into a bind");
         assert!(!bound(&|_| ()));
+    }
+
+    #[test]
+    fn bwrap_binds_every_protected_name_after_the_repositories_it_binds_writable() {
+        for to in [".", ".vscode", "store"] {
+            let d = tempfile::tempdir().unwrap();
+            let r = d.path().canonicalize().unwrap();
+            for n in [".vscode", "store/modules/a/info", "store/hooks"] {
+                std::fs::create_dir_all(r.join(n)).unwrap();
+            }
+            for f in [".envrc", "store/config", "store/modules/a/config", "store/modules/a/info/x"] {
+                std::fs::write(r.join(f), "").unwrap();
+            }
+            std::fs::write(r.join(".git"), format!("gitdir: {to}\n")).unwrap();
+            let kept = crate::kept::find(std::slice::from_ref(&r)).unwrap();
+            let pl = Plan { roots: vec![r.clone()], kept, ..plan() };
+            let x = r.join("store/modules/a/info/x");
+            let hides = Hides { held: vec![x.clone()], masks: vec![x], ..Default::default() };
+            let a = bwrap_args_with(&pl, &r, &hides);
+            // The last bind at or above a path decides it.
+            let how = |rel: &str| {
+                let p = r.join(rel);
+                let binds = a.windows(3).filter(|w| w[0].to_string_lossy().ends_with("bind") && w[1] == w[2]);
+                binds.filter(|w| p.starts_with(&w[2])).last().unwrap()[0].to_string_lossy().into_owned()
+            };
+            for held in [".envrc", ".vscode", ".git"] {
+                assert_eq!(how(held), "--ro-bind", "{held} with gitdir {to}");
+            }
+            if to == "store" {
+                for held in ["store/config", "store/hooks", "store/modules", "store/modules/a/config"] {
+                    assert_eq!(how(held), "--ro-bind", "{held}");
+                }
+                assert_eq!(how("store/modules/a"), "--bind");
+                // The way to the hidden file is bound after the repository that holds it.
+                let at = |rel: &str| a.windows(3).rposition(|w| w[0] == "--bind" && w[2] == r.join(rel)).unwrap();
+                assert!(at("store/modules/a/info") > at("store/modules/a"));
+            }
+        }
     }
 
     #[test]

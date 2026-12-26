@@ -78,6 +78,13 @@ pub(crate) fn gitfile_path(dotgit: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(named_path(named.strip_prefix(' ').unwrap_or(named))))
 }
 
+/// The directory the `commondir` file of `gitdir` names, resolved: where git reads the config, the hooks and the branches
+/// of a linked worktree. `None` when there is no such file, or it names nothing that exists.
+pub(crate) fn common_dir(gitdir: &Path) -> Option<PathBuf> {
+    let text = read_path_file(&gitdir.join("commondir")).ok()?;
+    gitdir.join(named_path(&text)).canonicalize().ok().filter(|d| d.is_dir())
+}
+
 /// Why the nearest `.git` answers for nothing when [`is_seen_repository`] did not see a repository in it.
 const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
 

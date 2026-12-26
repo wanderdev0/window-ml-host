@@ -86,7 +86,9 @@ fn reads_as_head(head: &Path) -> bool {
         return false;
     }
     if let Some(name) = start.strip_prefix(b"ref:") {
-        return name.trim_ascii_start().starts_with(b"refs/");
+        // The blanks git skips here, a form feed not among them.
+        let blanks = name.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
+        return name[blanks..].starts_with(b"refs/");
     }
     let id = start.trim_ascii_end();
     matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
@@ -1334,12 +1336,24 @@ mod tests {
         };
         let (sha1, sha256) = ("a1".repeat(20), "B2".repeat(32));
         let long = format!("ref: refs/heads/{}\n", "n".repeat(400));
-        for ok in ["ref: refs/heads/main\n", "ref:refs/x", "ref: \t refs/heads/.invalid\n", &long, &sha1, &sha256] {
+        for ok in ["ref: refs/heads/main\n", "ref:refs/x", "ref: \t\r\n refs/heads/.invalid\n", &long, &sha1, &sha256] {
             assert!(reads(ok.as_bytes()), "{ok:?}");
         }
         assert!(reads(format!("{sha1}\n").as_bytes()));
         let far = format!("ref:{}refs/heads/main\n", " ".repeat(300));
-        for no in ["", "\n", "ref:", "ref: heads/main", "refs/heads/main", "REF: refs/x", &sha1[1..], &far, "junk"] {
+        for no in [
+            "",
+            "\n",
+            "ref:",
+            "ref: heads/main",
+            "refs/heads/main",
+            "REF: refs/x",
+            &sha1[1..],
+            &far,
+            "junk",
+            "ref:\x0crefs/heads/main",
+            "ref:\x0brefs/heads/main",
+        ] {
             assert!(!reads(no.as_bytes()), "{no:?}");
         }
         assert!(!reads(format!("{}g", &sha1[1..]).as_bytes()));

@@ -3,10 +3,10 @@
 //!
 //! The names are the ones that run code LATER, when an editor, git, direnv or an MCP client acts on them
 //! (`sandbox::protected_rels()`, each entry of `.git/hooks`, a `.git` that is a file, and git's own names in the
-//! repositories a root's repository keeps, `src/kept.rs`). The OS sandbox holds the existing ones read-only, but on
+//! repositories a root's repository keeps, `src/kept.rs`, and in those its index lists, `src/listed.rs`). The OS sandbox holds the existing ones read-only, but on
 //! Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this reports what the call's lifetime
 //! left behind, on both OSes. It reports and never attributes: two calls in one root see each other's change. A
-//! repository in a subfolder of a root is not walked.
+//! repository in a subfolder of a root that no index lists is not looked for.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::kept::{self, Kept};
-use crate::sandbox::{PROTECTED_AS_FILE, protected_rels};
+use crate::listed::{self, Listed};
+use crate::sandbox::{PROTECTED_AS_FILE, PROTECTED_GIT, protected_rels};
 
 /// What a name looked like: enough to tell a create, a remove, an edit, a `chmod` or a replacement apart. `ctime` is
 /// kept because a program can set `mtime` back (`touch -d`) but not `ctime`.
@@ -45,6 +46,13 @@ impl Stamp {
             mtime_ns: m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()),
             ctime_ns: m.ctime().saturating_mul(1_000_000_000).saturating_add(m.ctime_nsec()),
         })
+    }
+
+    /// The stamp of `name` in `root`. A name protected only where it is not a directory counts as absent when it is one,
+    /// so git's own writes in it move nothing.
+    fn of_name(root: &Path, name: &str) -> Option<Stamp> {
+        let as_file = name.rsplit('/').next().is_some_and(|n| PROTECTED_AS_FILE.contains(&n));
+        Stamp::of(&root.join(name)).filter(|s| !as_file || s.kind != S_IFDIR)
     }
 }
 
@@ -81,8 +89,9 @@ pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 
 /// The names one root is read for: every protected name (`sandbox::protected_rels()`), and each entry of
 /// `.git/hooks` that exists (at most [`MAX_HOOKS`]). An absent name is recorded too, so its creation shows.
-fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
-    let mut names: Vec<String> = protected_rels().collect();
+fn names_of(root: &Path, found: &Found) -> Vec<String> {
+    let kept = &found.kept;
+    let mut names: Vec<String> = protected_rels().chain(PROTECTED_AS_FILE.iter().map(|n| n.to_string())).collect();
     if let Ok(rd) = std::fs::read_dir(root.join(".git").join("hooks")) {
         let mut hooks: Vec<String> =
             rd.flatten().map(|e| format!(".git/hooks/{}", e.file_name().to_string_lossy())).collect();
@@ -91,7 +100,7 @@ fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
         names.extend(hooks);
     }
     let in_root = |p: PathBuf| Some(p.strip_prefix(root).ok()?.to_string_lossy().into_owned());
-    names.extend(kept.held().chain(kept.shapes()).filter_map(in_root));
+    names.extend(kept.held().chain(kept.shapes()).chain(found.names.iter().cloned()).filter_map(in_root));
     names.sort();
     names.dedup();
     names
@@ -103,12 +112,54 @@ fn is_of_a_shape(name: &str) -> bool {
     !name.starts_with(".git/hooks/") && name.rsplit('/').next().is_some_and(|n| kept::SHAPE.contains(&n))
 }
 
-/// Records the protected names of `roots` now. A root named twice is read once.
-pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
-    snapshot_with(roots, &kept::find(roots).unwrap_or_default())
+/// The repositories found for one snapshot.
+struct Found {
+    kept: Kept,
+    /// The names watched in the folders an index lists ([`names_listed`]).
+    names: Vec<PathBuf>,
+    /// Not all could be read.
+    unread: bool,
 }
 
-fn snapshot_with(roots: &[PathBuf], kept: &Kept) -> Snapshot {
+impl Found {
+    fn now(roots: &[PathBuf]) -> Found {
+        let kept = kept::find(roots);
+        let listed = listed::find(roots);
+        let mut unread = kept.is_err() || listed.unread.is_some();
+        let kept = kept.unwrap_or_default();
+        let (names, whole) = names_listed(&listed, &kept);
+        unread |= !whole;
+        Found { kept, names, unread }
+    }
+}
+
+/// The names watched in the folders an index lists, and whether they are all of them: each folder's `.git`, the names
+/// git reads code or settings from in what it leads to, and there each hook, at most [`MAX_HOOKS`] over all the folders.
+/// A sample git ships is no hook. A kept repository's names are watched already.
+fn names_listed(listed: &Listed, kept: &Kept) -> (Vec<PathBuf>, bool) {
+    let (mut names, mut hooks) = (Vec::new(), Vec::new());
+    for f in &listed.folders {
+        names.push(f.path.join(".git"));
+        for d in f.dirs.iter().filter(|d| !kept.repositories.contains(d)) {
+            names.extend(PROTECTED_GIT.iter().map(|n| d.join(n)));
+            let entries = std::fs::read_dir(d.join("hooks")).into_iter().flatten().flatten();
+            hooks.extend(entries.map(|e| e.path()).filter(|p| p.extension().is_none_or(|x| x != "sample")));
+        }
+    }
+    hooks.sort();
+    hooks.dedup();
+    let whole = hooks.len() <= MAX_HOOKS;
+    hooks.truncate(MAX_HOOKS);
+    names.extend(hooks);
+    (names, whole)
+}
+
+/// Records the protected names of `roots` now. A root named twice is read once.
+pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
+    snapshot_with(roots, &Found::now(roots))
+}
+
+fn snapshot_with(roots: &[PathBuf], found: &Found) -> Snapshot {
     let mut out = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
     for root in roots {
@@ -116,14 +167,9 @@ fn snapshot_with(roots: &[PathBuf], kept: &Kept) -> Snapshot {
             continue;
         }
         seen.push(root);
-        for name in names_of(root, kept) {
-            let stamp = Stamp::of(&root.join(&name));
+        for name in names_of(root, found) {
+            let stamp = Stamp::of_name(root, &name);
             out.push((root.clone(), name, stamp));
-        }
-        // Protected wherever it is not a directory: as one it counts as absent, so git's own writes in it move nothing.
-        for n in PROTECTED_AS_FILE {
-            let stamp = Stamp::of(&root.join(n)).filter(|s| s.kind != S_IFDIR);
-            out.push((root.clone(), n.to_string(), stamp));
         }
     }
     Snapshot(out)
@@ -158,12 +204,11 @@ impl Report {
 }
 
 /// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first. `truncated` too
-/// when the walk of the repositories cannot be finished now: what a call made there is then not named.
+/// when the repositories cannot all be read now: what a call made there is then not named.
 pub fn report(before: &Snapshot) -> Report {
     let roots = before.roots();
-    let kept = kept::find(&roots);
-    let unread = kept.is_err();
-    let all = changes_between(before, &snapshot_with(&roots, &kept.unwrap_or_default()));
+    let found = Found::now(&roots);
+    let all = changes_between(before, &snapshot_with(&roots, &found));
     let (mut changes, mut bytes) = (Vec::new(), 2usize);
     for c in &all {
         let size = serde_json::to_vec(&c.json()).map_or(usize::MAX, |b| b.len()) + 1;
@@ -173,13 +218,13 @@ pub fn report(before: &Snapshot) -> Report {
         bytes += size;
         changes.push(c.clone());
     }
-    let truncated = unread || changes.len() < all.len();
+    let truncated = found.unread || changes.len() < all.len();
     Report { changes, truncated }
 }
 
 /// What changed between `before` and now: a name present now and absent before is `created`, the reverse `removed`,
 /// and a different stamp `modified`. A hook that appeared since is read now, so a new `.git/hooks/<name>` is
-/// `created`. Of a repository among branches that lost git's shape, what is gone of it is `removed`. Sorted by root and
+/// `created`, and so is each name that exists of a folder an index lists only now. Of a repository among branches that lost git's shape, what is gone of it is `removed`. Sorted by root and
 /// name, so two hosts report one change the same way.
 pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
     changes_between(before, &snapshot(roots))
@@ -205,7 +250,7 @@ fn changes_between(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
             continue;
         }
         let at = root.join(name);
-        let is = Stamp::of(&at);
+        let is = Stamp::of_name(root, name);
         if is_of_a_shape(name) {
             // A file where the directory was is no directory either.
             let gone = stamp.as_ref().map(|s| s.kind) != is.as_ref().map(|s| s.kind);
@@ -426,6 +471,106 @@ mod tests {
         let rep = report(&s);
         fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(can_read_all || rep == Report { changes: vec![], truncated: true }, "{rep:?}");
+    }
+
+    /// A repository listing `x`, whose `.git` leads to `store`.
+    fn listing() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        for at in ["", "x"] {
+            git(&r, &["init", "-q", at]);
+        }
+        fs::rename(r.join("x/.git"), r.join("store")).unwrap();
+        fs::write(r.join("x/.git"), "gitdir: ../store\n").unwrap();
+        list(&r, "x");
+        (d, r)
+    }
+
+    fn git(r: &Path, args: &[&str]) {
+        let args: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
+        assert!(std::process::Command::new("git").args(&args).current_dir(r).status().unwrap().success(), "{args:?}");
+    }
+
+    fn list(r: &Path, folder: &str) {
+        let entry = format!("160000,{},{folder}", "1".repeat(40));
+        git(r, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    #[test]
+    fn a_change_to_what_git_reads_in_a_folder_the_index_lists_is_named() {
+        let (_d, r) = listing();
+        let roots = [r.clone()];
+        let step = |change: &dyn Fn()| {
+            let s = snapshot(&roots);
+            change();
+            let rep = report(&s);
+            assert!(!rep.truncated);
+            names(&rep.changes)
+        };
+        let one = |n: &str, c: &'static str| vec![(n.to_string(), c)];
+        let hook = r.join("store/hooks/pre-commit");
+        assert_eq!(step(&|| fs::write(r.join("store/description"), "x").unwrap()), vec![]);
+        assert_eq!(step(&|| fs::write(r.join("store/config"), "[core]\n").unwrap()), one("store/config", "modified"));
+        assert_eq!(
+            step(&|| fs::write(&hook, "a").unwrap()),
+            vec![("store/hooks".into(), "modified"), ("store/hooks/pre-commit".into(), "created")]
+        );
+        assert_eq!(step(&|| fs::write(&hook, "bc").unwrap()), one("store/hooks/pre-commit", "modified"));
+        assert_eq!(step(&|| fs::write(r.join("store/commondir"), ".").unwrap()), one("store/commondir", "created"));
+        assert_eq!(step(&|| fs::remove_file(r.join("store/commondir")).unwrap()), one("store/commondir", "removed"));
+        assert_eq!(step(&|| fs::write(r.join("x/.git"), "gitdir: ../store/\n").unwrap()), one("x/.git", "modified"));
+        // As a directory, `.git` itself is git's to write in.
+        let as_directory = || {
+            fs::remove_file(r.join("x/.git")).unwrap();
+            fs::create_dir(r.join("x/.git")).unwrap();
+        };
+        assert_eq!(step(&as_directory), one("x/.git", "removed"));
+        assert_eq!(step(&|| fs::write(r.join("x/.git/index"), "").unwrap()), vec![]);
+        // Listed no more, and still compared with what it was.
+        let unlist = || {
+            fs::write(r.join("x/.git/config"), "").unwrap();
+            git(&r, &["update-index", "--force-remove", "x"]);
+        };
+        assert_eq!(step(&unlist), one("x/.git/config", "created"));
+    }
+
+    #[test]
+    fn a_folder_the_index_lists_only_now_has_each_of_its_names_created() {
+        let (_d, r) = listing();
+        git(&r, &["init", "-q", "y"]);
+        fs::write(r.join("y/.git/hooks/pre-push"), "").unwrap();
+        let s = snapshot(std::slice::from_ref(&r));
+        list(&r, "y");
+        assert_eq!(
+            names(&report(&s).changes),
+            ["config", "hooks", "hooks/pre-push"].map(|n| (format!("y/.git/{n}"), "created"))
+        );
+    }
+
+    #[test]
+    fn a_report_whose_index_cannot_be_read_says_it_is_not_complete() {
+        let (_d, r) = listing();
+        let s = snapshot(std::slice::from_ref(&r));
+        fs::write(r.join(".git/index"), "x").unwrap();
+        fs::write(r.join("store/config"), "").unwrap();
+        let rep = report(&s);
+        assert_eq!((names(&rep.changes), rep.truncated), (vec![("store/config".into(), "modified")], true));
+    }
+
+    #[test]
+    fn past_the_bound_on_hooks_of_listed_folders_the_report_says_it_is_not_complete() {
+        let (_d, r) = listing();
+        let s = snapshot(std::slice::from_ref(&r));
+        for i in 0..MAX_HOOKS {
+            fs::write(r.join(format!("store/hooks/h{i:03}")), "").unwrap();
+        }
+        let hooks = |s: &Snapshot| s.0.iter().filter(|(_, n, _)| n.starts_with("store/hooks/h")).count();
+        assert_eq!((hooks(&s), hooks(&snapshot(std::slice::from_ref(&r)))), (0, MAX_HOOKS));
+        let whole = snapshot(std::slice::from_ref(&r));
+        assert!(!report(&whole).truncated);
+        fs::write(r.join("store/hooks/zz"), "").unwrap();
+        assert!(report(&whole).truncated);
+        assert_eq!(names(&report(&whole).changes), vec![("store/hooks".into(), "modified")]);
     }
 
     #[test]

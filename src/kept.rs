@@ -38,6 +38,9 @@ pub struct Kept {
     pub pointed: Vec<PathBuf>,
     /// Those of the repositories that lie in the `refs` or `logs` of another one.
     pub among_branches: Vec<PathBuf>,
+    /// Directories that do not exist and that the `.git` file of a folder an index lists leads to (src/listed.rs): on
+    /// macOS a call does not make one. The walk does not look for them.
+    pub missing: Vec<PathBuf>,
 }
 
 impl Kept {

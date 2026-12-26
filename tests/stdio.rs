@@ -3229,6 +3229,126 @@ fn exec_unders_failure_is_spoken_in_the_shape_sandbox_failed_listens_for() {
     );
 }
 
+// --- the repositories in folders a root's index lists ---
+
+/// The root's repository lists `d/x`, whose `.git` leads to `d/store`, a plain folder.
+fn repository_that_lists_a_folder(r: &Path) {
+    git_in(r, &["init", "-q"]);
+    git_in(r, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git_in(r, &["init", "-q", "--separate-git-dir", r.join("d/store").to_str().unwrap(), "d/x"]);
+    std::fs::write(r.join("d/x/.git"), "gitdir: ../store\n").unwrap();
+    git_in(&r.join("d/x"), &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git_in(r, &["add", "d/x"]);
+    git_in(r, &["commit", "-q", "-m", "x"]);
+}
+
+fn config_runs_code(h: &mut Host, cwd: &Path) -> (bool, Value) {
+    let f = h.ok("spawn", json!({ "argv": ["git", "status"], "cwd": cwd }));
+    (f["repoConfigRunsCode"].as_bool().unwrap(), f["repo"]["reasons"].clone())
+}
+
+/// A changed config or hook of a repository the index lists is reported, and a config that names a program is said to
+/// run code for a call in the repository that lists it.
+#[test]
+fn a_change_in_a_repository_the_index_lists_is_reported_and_its_config_counts() {
+    for roots in [false, true] {
+        let (_d, r) = root();
+        repository_that_lists_a_folder(&r);
+        let mut h = Host::start();
+        if !h.sandbox_available() {
+            return h.close();
+        }
+        h.ok("configure", json!({ "roots": [r] }));
+        if roots && !cfg!(target_os = "macos") && landlock_abi(&mut h).is_none() {
+            return h.close();
+        }
+        let named = |n: &str, c: &str| (format!("d/store/{n}"), c.to_string());
+        for (script, reported) in [
+            (format!("cd d/x && git {} commit -q --allow-empty -m next", ID.join(" ")), vec![]),
+            ("git status --short".into(), vec![]),
+            (
+                "echo 'exit 0' > d/store/hooks/pre-commit".into(),
+                vec![named("hooks", "modified"), named("hooks/pre-commit", "created")],
+            ),
+            ("echo 'exit 1' > d/store/hooks/pre-commit".into(), vec![named("hooks/pre-commit", "modified")]),
+        ] {
+            let d = sh_under(&mut h, &r, &script, roots);
+            assert_eq!(d["code"], 0, "{script} (roots: {roots}): {d}");
+            assert_eq!(changes(&d["protectedChanged"]), reported, "{script} (roots: {roots})");
+            assert_eq!(d.get("protectedChangedTruncated"), None, "{script} (roots: {roots})");
+        }
+        assert_eq!(config_runs_code(&mut h, &r), (false, json!([])));
+        let script = "printf '[core]\\n\\tfsmonitor = true-program\\n' >> d/store/config";
+        let d = sh_under(&mut h, &r, script, roots);
+        assert_eq!(
+            changes(&d["protectedChanged"]),
+            vec![named("config", "modified")],
+            "{script} (roots: {roots}): {d}"
+        );
+        let (runs, reasons) = config_runs_code(&mut h, &r.join("d"));
+        let reason = reasons[0].as_str().unwrap_or_default().to_string();
+        assert!(runs && reason.starts_with("in d/x, which git's index lists: "), "(roots: {roots}): {reasons}");
+        h.close();
+    }
+}
+
+/// A folder the index lists only since the call is reported by each name it has.
+#[test]
+fn a_repository_the_index_lists_since_the_call_is_reported() {
+    let (_d, r) = root();
+    repository_that_lists_a_folder(&r);
+    git_in(&r, &["rm", "-q", "--cached", "d/x"]);
+    std::fs::write(r.join("d/store/config"), "[core]\n\tfsmonitor = true-program\n").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    assert!(!config_runs_code(&mut h, &r).0, "not listed");
+    let d = sh_under(&mut h, &r, "git -c core.fsmonitor=false add d/x", false);
+    assert_eq!(d["code"], 0, "{d}");
+    let made = ["d/store/config", "d/store/hooks", "d/x/.git"].map(|n| (n.to_string(), "created".to_string()));
+    assert_eq!(changes(&d["protectedChanged"]), made);
+    assert!(config_runs_code(&mut h, &r).0, "listed");
+    h.close();
+}
+
+/// The directory a listed folder's `.git` file leads to, where there is none: macOS refuses making it, Linux reports it.
+#[test]
+fn the_missing_directory_a_listed_folders_git_file_names_is_refused_on_macos_and_reported_on_linux() {
+    for roots in [false, true] {
+        for script in
+            ["git init -q --bare d/store", "git init -q --bare d/s && perl -e 'rename(\"d/s\", \"d/store\") or die'"]
+        {
+            let (_d, r) = root();
+            repository_that_lists_a_folder(&r);
+            std::fs::remove_dir_all(r.join("d/store")).unwrap();
+            let mut h = Host::start();
+            if !h.sandbox_available() {
+                return h.close();
+            }
+            h.ok("configure", json!({ "roots": [r] }));
+            if roots && !cfg!(target_os = "macos") && landlock_abi(&mut h).is_none() {
+                return h.close();
+            }
+            assert_eq!(config_runs_code(&mut h, &r), (false, json!([])), "git finds no repository there");
+            let d = sh_under(&mut h, &r, script, roots);
+            if cfg!(target_os = "macos") {
+                assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                assert!(!r.join("d/store").exists(), "{script} (roots: {roots})");
+                assert_eq!(changes(&d["protectedChanged"]), vec![], "{script} (roots: {roots})");
+                let d = sh_under(&mut h, &r, "mkdir d/store2 && echo x > d/other", roots);
+                assert_eq!(d["code"], 0, "beside it (roots: {roots}): {d}");
+            } else {
+                assert_eq!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                let made = ["config", "hooks"].map(|n| (format!("d/store/{n}"), "created".to_string()));
+                assert_eq!(changes(&d["protectedChanged"]), made, "{script} (roots: {roots})");
+            }
+            h.close();
+        }
+    }
+}
+
 // --- the program's fingerprint ---
 
 #[test]

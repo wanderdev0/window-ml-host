@@ -58,12 +58,12 @@ fn in_kept_repositories(dir: &Path) -> bool {
 
 /// The path a gitfile or a `commondir` file holds, as git reads it: the line ends come off and nothing else, so a name
 /// with a space at either end is that name.
-fn named_path(s: &str) -> &str {
+pub(crate) fn named_path(s: &str) -> &str {
     s.trim_end_matches(['\n', '\r'])
 }
 
 /// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened.
-fn read_path_file(p: &Path) -> std::io::Result<String> {
+pub(crate) fn read_path_file(p: &Path) -> std::io::Result<String> {
     match std::fs::metadata(p)? {
         m if !m.is_file() => Err(std::io::Error::other("it is not a regular file")),
         m if m.len() > MAX_CONFIG_BYTES => Err(std::io::Error::other("it is larger than the host reads")),
@@ -90,7 +90,7 @@ const NOT_SEEN: &str = "the host could not see a repository in the nearest .git,
 
 /// Whether the host has seen what git asks of a repository: a `HEAD` in `gitdir` that is a ref or an object id, and in
 /// `common` the directories `objects` and `refs`, each open to a search. Anything it could not look at is not seen.
-fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
+pub(crate) fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
     // `x/.` resolves only where `x` is a directory this user may search, which is what git needs of the two.
     let dir = |n: &str| std::fs::metadata(common.join(n).join(".")).is_ok_and(|m| m.is_dir());
     reads_as_head(&gitdir.join("HEAD")) && dir("objects") && dir("refs")
@@ -115,6 +115,29 @@ fn reads_as_head(head: &Path) -> bool {
     }
     let id = start.trim_ascii_end();
     matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// What the repository's own config says of its index: the length of an object id in bytes, and the work tree the names
+/// in it are of when it is not the folder of the `.git`. The keys are git's (`extensions.objectFormat`, `core.worktree`),
+/// read where git reads them; an include is not followed. `None` when a config cannot be read.
+pub(crate) fn index_facts(gitdir: &Path, common: &Path) -> Option<(usize, Option<PathBuf>)> {
+    let read = |f: PathBuf| match f.try_exists() {
+        Ok(false) => Some(vec![]),
+        Ok(true) => read_config(&f, "").ok(),
+        Err(_) => None,
+    };
+    let shared = read(common.join("config"))?;
+    let last = |of: &[Entry], section: &str, key: &str| {
+        let is = |e: &&Entry| e.section == section && e.subsection.is_none() && e.key == key;
+        of.iter().rfind(is).map(|e| e.value.clone().unwrap_or_default())
+    };
+    let hash = if last(&shared, "extensions", "objectformat").as_deref() == Some("sha256") { 32 } else { 20 };
+    let per_worktree = last(&shared, "extensions", "worktreeconfig")
+        .is_some_and(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0"));
+    let own = if per_worktree { read(gitdir.join("config.worktree"))? } else { vec![] };
+    // Git leaves the shared `core.worktree` to the main work tree.
+    let shared = if gitdir == common { last(&shared, "core", "worktree") } else { None };
+    Some((hash, last(&own, "core", "worktree").or(shared).map(|w| gitdir.join(w))))
 }
 
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
@@ -450,7 +473,7 @@ fn shown_path(p: &Path) -> String {
 
 /// Whether a name from a config file is short and of plain characters, so a reason may show it. A URL is not: it has a
 /// `:` or an `@`.
-fn is_plain(n: &str) -> bool {
+pub(crate) fn is_plain(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
 }
 

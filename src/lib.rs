@@ -15,9 +15,11 @@ pub mod held;
 pub mod hide_list;
 #[cfg(feature = "hub")]
 pub mod hub;
+pub mod index;
 pub mod install;
 pub mod kept;
 pub mod launcher;
+pub mod listed;
 pub mod mounts;
 pub mod owners;
 pub mod procs;

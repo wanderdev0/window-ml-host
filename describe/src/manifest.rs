@@ -84,6 +84,7 @@ pub enum Direction {
 
 /// An effect term in the program-manifest vocabulary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub enum ProgramEffect {
     /// Reads the command's path targets.
     #[serde(rename = "read")]
@@ -105,13 +106,48 @@ pub enum ProgramEffect {
     /// Reaches the network, in a direction (both when absent).
     #[serde(rename = "network")]
     Network(Network),
+    /// Reads or changes a thing beyond the filesystem that the manifest declares under `resources` (a repository on an
+    /// API's server). Which one a call names is the extension's describer's to resolve; here it stays unresolved.
+    #[serde(skip_deserializing)]
+    Resource(ResourceTerm),
+}
+
+impl Serialize for ProgramEffect {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            // The term is the object itself, not an object under the variant's name.
+            ProgramEffect::Resource(r) => r.serialize(s),
+            other => ProgramEffect::serialize(other, s),
+        }
+    }
+}
+
+/// An object with a `resource` member is a [`ResourceTerm`], anything else one of the other terms: chosen before
+/// parsing, so an error names the member or the term that is wrong.
+impl<'de> Deserialize<'de> for ProgramEffect {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let term = if v.get("resource").is_some() {
+            ResourceTerm::deserialize(v).map(ProgramEffect::Resource)
+        } else {
+            ProgramEffect::deserialize(v)
+        };
+        term.map_err(serde::de::Error::custom)
+    }
 }
 
 impl ProgramEffect {
-    /// One value of each term and of each network direction, absent included: the inventory the vector test
+    /// How many values [`ProgramEffect::ALL`] holds.
+    const COUNT: usize = 11;
+
+    /// The slot numbers of `ALL`, which [`ProgramEffect::slot`] indexes in its place: a term that holds text cannot be
+    /// dropped in a `const fn`.
+    const SLOTS: [usize; Self::COUNT] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+    /// One value of each term, of each network direction (absent included) and of each resource operation: the inventory the vector test
     /// (`tests/manifest_vectors.rs`) holds to the recorded calls. Held to the enum by [`ProgramEffect::slot`]: a new
     /// variant does not build until it has a slot here.
-    pub const ALL: [ProgramEffect; 9] = [
+    pub const ALL: [ProgramEffect; Self::COUNT] = [
         ProgramEffect::Read,
         ProgramEffect::Write,
         ProgramEffect::WriteNames,
@@ -121,49 +157,27 @@ impl ProgramEffect {
         ProgramEffect::Network(Network { direction: Some(Direction::Both) }),
         ProgramEffect::Network(Network { direction: Some(Direction::Read) }),
         ProgramEffect::Network(Network { direction: Some(Direction::Write) }),
+        ProgramEffect::Resource(ResourceTerm { resource: String::new(), family: String::new(), op: Role::Read }),
+        ProgramEffect::Resource(ResourceTerm { resource: String::new(), family: String::new(), op: Role::Write }),
     ];
 
     /// Where this term sits in [`ProgramEffect::ALL`]. The `match` is exhaustive, so a new variant (or direction) does
-    /// not build until it has an arm; each arm indexes `ALL` at its own slot, and a slot `ALL` does not have is an
-    /// out-of-bounds index into a constant, which does not build either (`unconditional_panic`, deny by default).
+    /// not build until it has an arm; each arm indexes `SLOTS` (as long as `ALL`) at its own slot, and a slot `ALL` does
+    /// not have is an out-of-bounds index into a constant, which does not build either (`unconditional_panic`, deny by
+    /// default).
     pub const fn slot(&self) -> usize {
         match self {
-            ProgramEffect::Read => {
-                let _ = &Self::ALL[0];
-                0
-            }
-            ProgramEffect::Write => {
-                let _ = &Self::ALL[1];
-                1
-            }
-            ProgramEffect::WriteNames => {
-                let _ = &Self::ALL[2];
-                2
-            }
-            ProgramEffect::RunsCode => {
-                let _ = &Self::ALL[3];
-                3
-            }
-            ProgramEffect::Unknown => {
-                let _ = &Self::ALL[4];
-                4
-            }
-            ProgramEffect::Network(Network { direction: None }) => {
-                let _ = &Self::ALL[5];
-                5
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Both) }) => {
-                let _ = &Self::ALL[6];
-                6
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Read) }) => {
-                let _ = &Self::ALL[7];
-                7
-            }
-            ProgramEffect::Network(Network { direction: Some(Direction::Write) }) => {
-                let _ = &Self::ALL[8];
-                8
-            }
+            ProgramEffect::Read => Self::SLOTS[0],
+            ProgramEffect::Write => Self::SLOTS[1],
+            ProgramEffect::WriteNames => Self::SLOTS[2],
+            ProgramEffect::RunsCode => Self::SLOTS[3],
+            ProgramEffect::Unknown => Self::SLOTS[4],
+            ProgramEffect::Network(Network { direction: None }) => Self::SLOTS[5],
+            ProgramEffect::Network(Network { direction: Some(Direction::Both) }) => Self::SLOTS[6],
+            ProgramEffect::Network(Network { direction: Some(Direction::Read) }) => Self::SLOTS[7],
+            ProgramEffect::Network(Network { direction: Some(Direction::Write) }) => Self::SLOTS[8],
+            ProgramEffect::Resource(ResourceTerm { op: Role::Read, .. }) => Self::SLOTS[9],
+            ProgramEffect::Resource(ResourceTerm { op: Role::Write, .. }) => Self::SLOTS[10],
         }
     }
 }
@@ -177,7 +191,66 @@ pub struct Network {
     pub direction: Option<Direction>,
 }
 
-/// Whether a flag's or primary's path is read or written.
+/// A `{ "resource": "repo", "family": "pr.merge", "op": "write" }` term: one operation family on a declared resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceTerm {
+    /// The resource's name in the manifest's `resources`.
+    pub resource: String,
+    /// The operation family (`pr.merge`), which a policy names.
+    pub family: String,
+    /// Whether the family reads the resource or changes it.
+    pub op: Role,
+}
+
+/// A kind of thing a program acts on beyond the filesystem: the form of its canonical name, and where a call says which
+/// one it is (window-ml PROGRAM_MANIFEST.md, "Resources").
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSpec {
+    /// The regex a canonical name matches.
+    pub pattern: String,
+    /// Every place a call can name one.
+    pub from: Vec<ResourceSource>,
+}
+
+/// One place a call names a resource.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum ResourceSource {
+    /// The value of one of these flags.
+    Flag(Vec<String>),
+    /// An operand matching a pattern, whose group 1 is the name.
+    Operand(OperandSource),
+    /// The repository the call runs in, used only when the arguments name none.
+    Cwd(CwdSource),
+}
+
+/// The body of an `operand` source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperandSource {
+    /// A regex whose group 1 is the name.
+    pub pattern: String,
+}
+
+/// The body of a `cwd` source.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CwdSource {
+    /// The repository's git remotes (the host's `repo.remotes` fact).
+    pub git_remote: GitRemoteSource,
+}
+
+/// Which git remotes count: those on one of these hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitRemoteSource {
+    /// Host names, compared exactly.
+    pub hosts: Vec<String>,
+}
+
+/// Whether a flag's or primary's path, or a resource, is read or written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -518,7 +591,25 @@ struct RawManifest {
     credential: Option<ManifestCredential>,
     network: Option<ManifestNetwork>,
     flavours: Option<Flavours>,
+    resources: Option<OrderedMap<ResourceSpec>>,
     command: CommandSpec,
+}
+
+/// The first resource term in a command tree's effects that `bad` picks.
+fn find_resource_term<'a>(c: &'a CommandSpec, bad: &dyn Fn(&ResourceTerm) -> bool) -> Option<&'a ResourceTerm> {
+    let pick = |effects: &'a [ProgramEffect]| {
+        effects.iter().find_map(|e| match e {
+            ProgramEffect::Resource(t) if bad(t) => Some(t),
+            _ => None,
+        })
+    };
+    let overlays = c.flavour.iter().flat_map(|f| [&f.gnu, &f.bsd]).flatten().filter_map(|o| o.flags.as_ref());
+    pick(&c.effects)
+        .or_else(|| {
+            std::iter::once(&c.flags).chain(overlays).flat_map(|t| t.iter()).find_map(|(_, f)| pick(&f.effects))
+        })
+        .or_else(|| c.primaries.iter().flat_map(|t| t.iter()).find_map(|(_, p)| pick(&p.effects)))
+        .or_else(|| c.subcommands.iter().flat_map(|t| t.iter()).find_map(|(_, s)| find_resource_term(s, bad)))
 }
 
 impl TryFrom<RawManifest> for Manifest {
@@ -538,6 +629,18 @@ impl TryFrom<RawManifest> for Manifest {
             }
             _ => {}
         }
+        let declared = |name: &str| r.resources.as_ref().is_some_and(|m| m.get(name).is_some());
+        if let Some(t) = find_resource_term(&r.command, &|t| !declared(&t.resource)) {
+            return Err(format!("an effect names the resource {:?}, which the manifest does not declare", t.resource));
+        }
+        // An effect key joins the two with `:` (`write:api:repo:pr.merge:?`), so neither may hold one.
+        let named = r.resources.iter().flat_map(|m| m.iter()).map(|(name, _)| name);
+        if let Some(name) = named.into_iter().find(|n| n.contains(':')) {
+            return Err(format!("the resource name {name:?} holds a `:`"));
+        }
+        if let Some(t) = find_resource_term(&r.command, &|t| t.family.contains(':')) {
+            return Err(format!("the family {:?} holds a `:`", t.family));
+        }
         Ok(Manifest {
             program: r.program,
             version: r.version,
@@ -549,13 +652,15 @@ impl TryFrom<RawManifest> for Manifest {
             credential: r.credential,
             network: r.network,
             flavours: r.flavours,
+            resources: r.resources,
             command: r.command,
         })
     }
 }
 
 /// A program manifest: the program, its versions (or, for an interpreted script, its entrypoint) and its command tree.
-/// Every deserialisation checks that exactly one of `version` and `entrypoint` is present.
+/// Every deserialisation checks that exactly one of `version` and `entrypoint` is present, that every resource an
+/// effect names is declared, and that no resource name or family holds a `:`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "RawManifest")]
 pub struct Manifest {
@@ -579,6 +684,8 @@ pub struct Manifest {
     pub network: Option<ManifestNetwork>,
     /// The implementations the manifest tells apart; absent, one description for every implementation.
     pub flavours: Option<Flavours>,
+    /// The things beyond the filesystem its effects name, by name.
+    pub resources: Option<OrderedMap<ResourceSpec>>,
     /// The command tree.
     pub command: CommandSpec,
 }
@@ -1017,6 +1124,11 @@ fn unresolved_effects(pre: &[PreTerm]) -> Effects {
                 Direction::Read => keys.push("read:net:*".into()),
                 Direction::Write => keys.push("write:net:*".into()),
             },
+            // The `?` is a target nobody resolved, as `:?:?` ends a path's key.
+            ProgramEffect::Resource(t) => {
+                let op = if t.op == Role::Read { "read" } else { "write" };
+                keys.push(format!("{op}:api:{}:{}:?", t.resource, t.family));
+            }
         }
     }
     // JS `Array.sort` compares UTF-16 code units, which is not Rust's byte order for characters above U+FFFF.

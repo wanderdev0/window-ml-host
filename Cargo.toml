@@ -1,6 +1,6 @@
 [package]
 name = "window-ml-host"
-version = "0.13.2"
+version = "0.14.0"
 description = "window.ml's process host: runs argv for the extension over native messaging, under the OS sandbox"
 edition = "2024"
 rust-version = "1.85"
@@ -17,6 +17,16 @@ default-members = [".", "describe"]
 name = "wmlhost"
 path = "src/main.rs"
 
+# The program the `test-provider` credential belongs to, and the rows that drive it.
+[[bin]]
+name = "wmltarget"
+path = "tests/bin/wmltarget.rs"
+required-features = ["test-provider"]
+
+[[test]]
+name = "test_provider"
+required-features = ["test-provider"]
+
 [features]
 default = ["native"]
 # Native messaging over stdio: the whole product on its own.
@@ -24,6 +34,15 @@ native = []
 # The hub transport (later): pulls the hub's client crates in. OFF by default, and the default build must not compile
 # any of them (tools/check-no-hub.sh, in CI).
 hub = ["dep:wmlhub-client", "dep:wmlhub-seal", "dep:wmlhub-keys", "dep:wmlhub-proto", "dep:wmlhub-connector"]
+# TESTS ONLY, never in a release: a second credential provider, `wmltarget`, whose program and server the tests control.
+# It gates the provider and its pinned manifest (src/credential.rs), the proxy's route for `target.test` (src/proxy.rs)
+# and the `wmltarget` program. An optimized build with it does not compile. That guard reads debug assertions, so a
+# profile that turns them on in an optimized build passes it: there tools/check-release-binary.mjs is the guard, which
+# holds the built binary to having none of the feature. No workflow, script or documented command builds with
+# `--all-features`, which would turn it on. tools/check-test-provider-refused.sh checks all three. Build the feature in
+# its own target directory, so the binary is not mistaken for the host:
+# `cargo test --locked --features test-provider --target-dir target/test-provider --lib --test test_provider`.
+test-provider = []
 
 [dependencies]
 wmlhost-describe = { path = "describe" }

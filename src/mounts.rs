@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use base64::Engine;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -22,6 +23,7 @@ use crate::facts;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::install::Browser;
+use crate::kept;
 use crate::put::{self, Staged};
 use crate::session::Fail;
 use crate::walk;
@@ -527,6 +529,8 @@ pub struct Mount {
     pub path: PathBuf,
     pub root: PathBuf,
     pub writable: bool,
+    /// Every root as last configured: a `.git` file at the top of one may point into this mount.
+    roots: RwLock<Vec<PathBuf>>,
     fd: OwnedFd,
     dev_ino: DevIno,
     uploads: Option<Uploads>,
@@ -591,7 +595,8 @@ impl Mount {
         let fd = put::open_parent(&real).map_err(|e| Fail("MountRefused", e.to_string()))?;
         let held = dev_ino(&rustix::fs::fstat(&fd).map_err(io_fail)?);
         let tilde = json!({ "path": tilde_form(&real, limits.home), "root": tilde_form(&root, limits.home) });
-        let mut m = Mount { id, session, path: real, root, writable, fd, dev_ino: held, uploads: None, tilde };
+        let roots = RwLock::new(limits.roots.to_vec());
+        let mut m = Mount { id, session, path: real, root, writable, roots, fd, dev_ino: held, uploads: None, tilde };
         let mut made = Made::default();
         if let (Some(u), Some(name)) = (uploads, folder) {
             match m.session_dir(u, name, create, &mut made) {
@@ -879,11 +884,19 @@ impl Mount {
         base.join(rel).to_string_lossy().into_owned()
     }
 
-    /// A name no write may touch: a protected name of the root (as `put` refuses) or anything with a `.git`
-    /// component, compared case-insensitively (a write under `.git/hooks` would run as code).
+    /// The roots of a new configuration, for a mount that stays through it.
+    pub fn set_roots(&self, roots: &[PathBuf]) {
+        *self.roots.write().unwrap() = roots.to_vec();
+    }
+
+    /// A name no write may touch: a protected name of the root or of a directory a root's `.git` file points at (as
+    /// `put` refuses) or anything with a `.git` component, compared case-insensitively (a write under `.git/hooks`
+    /// would run as code).
     pub fn protected(&self, rel: &str) -> bool {
         let r = self.root_rel(rel);
-        put::is_protected(&r) || r.split('/').any(|c| c.eq_ignore_ascii_case(".git"))
+        put::is_protected(&r)
+            || r.split('/').any(|c| c.eq_ignore_ascii_case(".git"))
+            || kept::is_pointed_name(&self.path.join(rel), &self.roots.read().unwrap())
     }
 
     fn require_writable(&self) -> Result<(), Fail> {
@@ -985,7 +998,7 @@ impl Mount {
                 });
                 let mut e = json!({ "name": n.to_string_lossy(), "kind": kind,
                                     "size": st.as_ref().map(|s| s.st_size as u64),
-                                    "mtimeNs": st.as_ref().map(mtime_ns) });
+                                    "mtimeNs": st.as_ref().map(|s| mtime_ns(s).to_string()) });
                 if n.to_str().is_none() {
                     e["lossy"] = json!(true);
                 }
@@ -1070,8 +1083,8 @@ impl Mount {
             };
             let path = format!("{}{}", f.prefix, n.to_string_lossy());
             let (dev, ino) = dev_ino(&st);
-            let mut e = json!({ "path": path, "kind": kind, "size": st.st_size as u64, "mtimeNs": mtime_ns(&st),
-                                "dev": dev, "ino": ino });
+            let mut e = json!({ "path": path, "kind": kind, "size": st.st_size as u64,
+                                "mtimeNs": mtime_ns(&st).to_string(), "dev": dev.to_string(), "ino": ino.to_string() });
             let lossy = n.to_str().is_none();
             if lossy {
                 e["lossy"] = json!(true);
@@ -1514,31 +1527,53 @@ impl Basis {
         Ok(Basis { dev, ino, size, mtime_ns: mtime_ns(st), sha256 })
     }
 
+    /// The basis as `stat` answers it. Its three 64-bit fields are decimal strings: a JavaScript number keeps an
+    /// integer exactly only to 2^53, and the basis has to come back as it was sent.
     pub fn json(&self) -> Value {
-        let mut v = json!({ "dev": self.dev, "ino": self.ino, "size": self.size, "mtimeNs": self.mtime_ns });
+        let mut v = json!({ "dev": self.dev.to_string(), "ino": self.ino.to_string(), "size": self.size,
+                            "mtimeNs": self.mtime_ns.to_string() });
         if let Some(h) = &self.sha256 {
             v["sha256"] = json!(h);
         }
         v
     }
 
-    /// Reads a basis the worker sends back; absent or null is `None`.
+    /// Reads a basis the worker sends back; absent or null is `None`. A number is taken for a 64-bit field too and
+    /// compared as it is, so one that was rounded on the way is another file's basis.
     pub fn parse(v: Option<&Value>) -> Result<Option<Basis>, Fail> {
-        let bad = || Fail("BadRequest", "basis is { dev, ino, size, mtimeNs, sha256? } as stat gave it".into());
+        let bad = || {
+            let shape = "basis is { dev, ino, size, mtimeNs, sha256? } as stat gave it";
+            Fail("BadRequest", format!("{shape}: dev, ino and mtimeNs are whole decimal numbers in strings"))
+        };
         let o = match v {
             None | Some(Value::Null) => return Ok(None),
             Some(Value::Object(o)) => o,
             Some(_) => return Err(bad()),
         };
-        let u = |k: &str| o.get(k).and_then(Value::as_u64).ok_or_else(bad);
+        let id = |k: &str| match o.get(k) {
+            Some(Value::String(s)) if is_digits(s) => s.parse::<u64>().map_err(|_| bad()),
+            v => v.and_then(Value::as_u64).ok_or_else(bad),
+        };
+        let size = o.get("size").and_then(Value::as_u64).ok_or_else(bad)?;
         let sha256 = match o.get("sha256") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
             Some(_) => return Err(bad()),
         };
-        let mtime_ns = o.get("mtimeNs").and_then(Value::as_i64).ok_or_else(bad)?;
-        Ok(Some(Basis { dev: u("dev")?, ino: u("ino")?, size: u("size")?, mtime_ns, sha256 }))
+        let mtime_ns = match o.get("mtimeNs") {
+            Some(Value::String(s)) if s != "-0" && is_digits(s.strip_prefix('-').unwrap_or(s)) => {
+                s.parse::<i64>().map_err(|_| bad())?
+            }
+            v => v.and_then(Value::as_i64).ok_or_else(bad)?,
+        };
+        Ok(Some(Basis { dev: id("dev")?, ino: id("ino")?, size, mtime_ns, sha256 }))
     }
+}
+
+/// Whether `s` is a whole number in the one spelling the host gives it: decimal digits and nothing else, no more of
+/// them than a 64-bit number has, and no zero before another digit.
+fn is_digits(s: &str) -> bool {
+    (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
 }
 
 /// Opens regular file `name` in `dir` for reading, never through a symlink and never blocking on a FIFO: `None` when
@@ -2000,8 +2035,8 @@ mod tests {
         let mtime = md.mtime() * 1_000_000_000 + md.mtime_nsec();
         assert_eq!(
             e,
-            &json!({ "path": "agent/r.txt", "kind": "file", "size": 12, "mtimeNs": mtime,
-                               "dev": md.dev(), "ino": md.ino() })
+            &json!({ "path": "agent/r.txt", "kind": "file", "size": 12, "mtimeNs": mtime.to_string(),
+                    "dev": md.dev().to_string(), "ino": md.ino().to_string() })
         );
     }
 

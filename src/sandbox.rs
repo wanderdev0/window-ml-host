@@ -1,13 +1,14 @@
 //! sandbox.rs — the OS sandbox each call runs under: a Seatbelt profile generated per call on macOS (`sandbox-exec`),
 //! bubblewrap on Linux. Writes are confined to the workspace roots and the call's own temp directory, the network is
 //! denied, credential stores are unreadable, and the files in a root that would run code later (`.git/hooks`,
-//! `.git/config`, shell rc files, editor and agent config) are not writable.
+//! `.git/config` and the other names `PROTECTED_GIT` lists, shell rc files, editor and agent config) are not writable.
 //!
 //! On by default and FAILS CLOSED: when the sandbox is not available a call reports `sandboxed: false` and the worker
 //! asks; when a sandboxed call's sandbox fails to start, the call fails. Nothing here ever falls back to running a
 //! program unsandboxed. The base Seatbelt profile follows Anthropic's `sandbox-runtime` (Apache-2.0), which SHELL.md
 //! names as the reference.
 
+use crate::kept::{KEEPERS, Kept};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -257,6 +258,9 @@ pub struct Plan {
     /// Linux: the unix socket the proxy listens on. Its directory is bound into the sandbox, and `exec-under`'s
     /// forwarder carries `127.0.0.1:<proxy>` to it.
     pub proxy_socket: Option<PathBuf>,
+    /// The repositories the roots' own keep (src/kept.rs), whose protected names are held too. Empty when the call
+    /// writes no root.
+    pub kept: Kept,
 }
 
 /// The command that runs `program` with `args` under the sandbox in `cwd`. `program` is a realpath.
@@ -331,13 +335,31 @@ pub(crate) const PROTECTED_TOP: &[&str] = &[
     ".ripgreprc",
 ];
 
-/// Names under `.git` that are never writable.
-pub(crate) const PROTECTED_GIT: &[&str] = &["hooks", "config"];
+/// Names under `.git` that are never writable: the hooks, and the files that say which configuration git reads.
+pub(crate) const PROTECTED_GIT: &[&str] = &["hooks", "config", "commondir", "config.worktree"];
 
-/// Every protected name of a root, relative to it: `PROTECTED_GIT` under `.git`, then `PROTECTED_TOP`. Public so the
-/// integration tests enumerate the same list the sandbox binds.
+/// Names under `.config` that are never writable: git's own configuration directory.
+pub(crate) const PROTECTED_CONFIG: &[&str] = &["git"];
+
+/// The top-level directories that are writable except for the names listed with each.
+const PROTECTED_WITHIN: &[(&str, &[&str])] = &[(".git", PROTECTED_GIT), (".config", PROTECTED_CONFIG)];
+
+/// Names protected wherever they are not a directory. `.git` as a file says where a linked worktree's or a submodule's
+/// repository is; as a directory it is git's own to write, but for the names in `PROTECTED_GIT`.
+pub(crate) const PROTECTED_AS_FILE: &[&str] = &[".git"];
+
+/// Whether `path` exists and is not a directory: when a name in [`PROTECTED_AS_FILE`] is held.
+pub(crate) fn is_no_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+}
+
+/// Every protected name of a root, relative to it: those inside a directory (`PROTECTED_WITHIN`), then `PROTECTED_TOP`.
+/// Public so the integration tests enumerate the same list the sandbox binds.
 pub fn protected_rels() -> impl Iterator<Item = String> {
-    PROTECTED_GIT.iter().map(|n| format!(".git/{n}")).chain(PROTECTED_TOP.iter().map(|n| n.to_string()))
+    PROTECTED_WITHIN
+        .iter()
+        .flat_map(|(dir, names)| names.iter().map(move |n| format!("{dir}/{n}")))
+        .chain(PROTECTED_TOP.iter().map(|n| n.to_string()))
 }
 
 /// What `wmlhost exec-under` enforces. The host computes this; the shim only applies it.
@@ -408,15 +430,21 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
                         if ent.file_type().is_ok_and(|t| t.is_symlink()) {
                             continue;
                         }
-                        if name == ".git" {
+                        if let Some((_, held)) = PROTECTED_WITHIN.iter().find(|(dir, _)| *dir == name) {
+                            // A project may keep a regular file named `.config` (the Linux kernel does), and a linked
+                            // worktree's `.git` is one. It gets a file's rights, the root's edit grant: file-level ops
+                            // on a file are a hard Landlock error. The read-only bind holds `.git`.
+                            if !ent.file_type().is_ok_and(|t| t.is_dir()) {
+                                continue;
+                            }
                             write_files.push(ent.path());
-                            // one level down: full write on each existing DIRECTORY except
-                            // hooks/config, so `git add` works and absent `.git/hooks` cannot be
-                            // created. Files need no extra grant: `.git`'s file-level ops cover them.
+                            // one level down: full write on each existing DIRECTORY except the
+                            // protected ones, so `git add` works and an absent `.git/hooks` or `.config/git`
+                            // cannot be created. Files need no extra grant: the directory's file-level ops cover them.
                             if let Ok(gd) = std::fs::read_dir(ent.path()) {
                                 for g in gd.flatten() {
                                     let gn = g.file_name().to_string_lossy().into_owned();
-                                    if PROTECTED_GIT.contains(&gn.as_str()) {
+                                    if held.contains(&gn.as_str()) {
                                         continue;
                                     }
                                     if g.file_type().is_ok_and(|t| t.is_dir()) {
@@ -979,6 +1007,11 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
     for p in hides.held.iter().chain(&hides.targets).chain(&plan.hidden) {
         add(p, false);
     }
+    // The directory a `.git` file names, and a repository among branches, keep their place, so that their held names are
+    // the ones git reads.
+    for p in plan.kept.pointed.iter().chain(&plan.kept.among_branches) {
+        add(p, true);
+    }
     for e in hides.list.iter().filter(|e| e.effect == Effect::Hide) {
         let prefix = e.pattern.literal_prefix();
         add(&prefix, !e.pattern.matches(&prefix.to_string_lossy()));
@@ -994,6 +1027,77 @@ pub fn held_ancestors(plan: &Plan, hides: &Hides) -> Vec<PathBuf> {
 /// rule and a directory's contents are held with it (`.claude/` whole, as Linux binds it).
 fn deny_write_regexes() -> Vec<String> {
     protected_rels().map(|r| format!("/{}(/|$)", ci(&r))).collect()
+}
+
+/// SBPL filters for the protected names of the repositories git reads for the roots, which [`deny_write_regexes`] does
+/// not reach: at any depth under a `.git`'s `modules` and `worktrees`, but not among a found repository's branches, where
+/// a name is held only in a repository the walk found there; and in each repository found under no such directory.
+fn kept_names(kept: &Kept) -> Vec<String> {
+    let names = format!("({})", PROTECTED_GIT.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
+    let keepers = format!("({})", KEEPERS.map(ci).join("|"));
+    let any = re(&format!("/{}/{keepers}/(.+/)?{names}(/|$)", ci(".git")));
+    let branches: Vec<String> = kept.branch_dirs().map(|d| re(&format!("^{}/", ci(&d.to_string_lossy())))).collect();
+    let mut out = vec![if branches.is_empty() {
+        any
+    } else {
+        format!("(require-all {any} (require-not (require-any {})))", branches.join(" "))
+    }];
+    let found = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r) || kept.is_among_branches(r));
+    out.extend(found.map(|d| re(&format!("^{}/{names}(/|$)", ci(&d.to_string_lossy())))));
+    out
+}
+
+/// Whether a path lies in the `modules` or `worktrees` of a directory called `.git`, in any case: a rule by name reaches
+/// it. One rule for all of them costs a call less than one each.
+fn is_under_a_git_keeper(p: &Path) -> bool {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.windows(3).any(|w| w[0] == ".git" && KEEPERS.contains(&w[1].as_str()))
+}
+
+/// SBPL filters for the names inside a keeper (`.git/modules`, `.git/worktrees`, and those of a kept repository) that lie
+/// in no repository the walk found: a call neither makes nor removes one, so it cannot put a repository there. Nor a
+/// keeper of a repository that [`containing_names`] does not reach.
+fn between_repositories(kept: &Kept) -> Vec<String> {
+    let keeper = format!("({})", KEEPERS.map(ci).join("|"));
+    let unreached = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r));
+    let mut out: Vec<String> = unreached.map(|r| re(&format!("^{}/{keeper}$", ci(&r.to_string_lossy())))).collect();
+    out.extend(kept.keepers.iter().map(|k| {
+        let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
+        // Strictly inside: the repository's own name is not the call's to make or remove either. One regex each: a
+        // `subpath` less its `literal` says the same, and took 4 s to load for 256 of them (measured).
+        let inside: Vec<String> = kept
+            .repositories
+            .iter()
+            .filter(|r| r.starts_with(k))
+            .map(|r| re(&format!("^{}/", ci(&r.to_string_lossy()))))
+            .collect();
+        if inside.is_empty() {
+            return under;
+        }
+        format!("(require-all {under} (require-not (require-any {})))", inside.join(" "))
+    }));
+    out
+}
+
+/// SBPL filters for the names of the directories that hold protected names, which a call neither makes nor removes on
+/// macOS: `.git` at any depth, `modules`, `worktrees` and each entry of theirs inside a `.git`, nested ones included, and
+/// `.config` at a root's top and in the home directory (deeper, `.config` is a name packages use and git does not read).
+fn containing_names(plan: &Plan) -> Vec<String> {
+    let kept = format!("({}|{})", ci("modules"), ci("worktrees"));
+    let entry = re(&format!("/{}/({kept}/(.+/)?)?{kept}(/[^/]+)?$", ci(".git")));
+    // A submodule's branch may be named `modules/x`: its ref and log are regular files, and stay git's to write.
+    let refs = re(&format!("/{}/.+/({}|{})/", ci(".git"), ci("refs"), ci("logs")));
+    let not_a_ref = format!("(require-any (require-not (vnode-type REGULAR-FILE)) (require-not {refs}))");
+    let mut out = vec![re(&format!("/{}$", ci(".git"))), format!("(require-all {entry} {not_a_ref})")];
+    let mut tops = plan.roots.clone();
+    if let Some(home) = &plan.home {
+        tops.push(home.clone());
+        tops.extend(std::fs::canonicalize(home));
+    }
+    tops.sort();
+    tops.dedup();
+    out.extend(tops.iter().map(|t| re(&format!("^{}/{}$", ci(&t.to_string_lossy()), ci(".config")))));
+    out
 }
 
 /// A regex fragment matching `s` literally and case-insensitively (macOS filesystems are case-insensitive, and
@@ -1123,6 +1227,13 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         root_top_secrets_with(&plan.roots, &[], &hides.earlier).iter().map(|h| format!("(literal {})", lit(h))),
     );
     p.push(format!("(deny file-write* {})", held_write.join(" ")));
+    let as_file: Vec<String> = PROTECTED_AS_FILE
+        .iter()
+        .map(|n| format!("(require-all (require-not (vnode-type DIRECTORY)) {})", re(&format!("/{}$", ci(n)))))
+        .collect();
+    p.push(format!("(deny file-write* {})", as_file.join(" ")));
+    let kept = kept_names(&plan.kept);
+    p.push(format!("(deny file-write* {})", kept.join(" ")));
     if !hides.list.is_empty() {
         let roots: Vec<String> = plan.roots.iter().map(|r| format!("(subpath {})", lit(r))).collect();
         for e in &hides.list {
@@ -1140,7 +1251,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write* {})", t.join(" ")));
         }
         // A `show` releases a default hold, never a name that runs code later.
-        p.push(format!("(deny file-write* {})", deny_write.join(" ")));
+        p.push(format!("(deny file-write* {} {} {})", deny_write.join(" "), as_file.join(" "), kept.join(" ")));
         // A `show` whose group stays held releases no write either: a rename needs no read, so moving a linked
         // template to a plain name would let the next command read it.
         let unshown: Vec<String> = root_top_secrets_with(&plan.roots, &hides.shown, &hides.earlier)
@@ -1151,8 +1262,15 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write* {})", unshown.join(" ")));
         }
     }
-    // Renaming `.git` itself is an unlink of that path; with this, a hook cannot be planted by moving the directory.
-    p.push(format!("(deny file-write-unlink {})", re(&format!("/{}$", ci(".git")))));
+    // Renaming `.git` or `.config` itself is an unlink of that path; with this, neither can be moved away and back.
+    let within: Vec<String> = PROTECTED_WITHIN.iter().map(|(dir, _)| re(&format!("/{}$", ci(dir)))).collect();
+    p.push(format!("(deny file-write-unlink {})", within.join(" ")));
+    // A rename is checked on the name it makes and not on what the directory holds, so the names that hold protected
+    // ones are not made either, nor removed.
+    let mut containing = containing_names(plan);
+    containing.extend(between_repositories(&plan.kept));
+    containing.extend(plan.kept.missing.iter().map(|m| re(&format!("^{}$", ci(&m.to_string_lossy())))));
+    p.push(format!("(deny file-write-create file-write-unlink {})", containing.join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is
     // checked on the name being made and `file-write-unlink` on the name going away (or the rename's
@@ -1225,12 +1343,22 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     }
     // A held path stays unreadable under any name a call can give it. A mask is found by path when the sandbox is
     // built, so each directory above a held path inside a root or the temp dir is bound onto itself: a mount point,
-    // which no call can rename or remove. Parents come first (the list is sorted), and everything bound later (the
-    // protected names, the masks) lands on top of these.
+    // which no call can rename or remove. With them, what git reads for the roots: `modules` and `worktrees` read-only,
+    // each repository in them writable on top. Parents come first, so the innermost bind decides, and every read-only
+    // bind of a protected name and every mask comes after all of these: a repository may be, or hold, such a name.
+    let mut ways: Vec<(PathBuf, &str)> = plan.kept.keepers.iter().map(|k| (k.clone(), "--ro-bind")).collect();
+    ways.extend(plan.kept.repositories.iter().map(|r| (r.clone(), "--bind")));
     for d in held_ancestors(plan, hides) {
         if std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
-            push(&[&s("--bind"), &d.clone().into(), &d.into()]);
+            let how = if plan.kept.is_between(&d) { "--ro-bind" } else { "--bind" };
+            ways.push((d, how));
         }
+    }
+    // Of two for one path the read-only one sorts last.
+    ways.sort();
+    ways.dedup();
+    for (p, how) in ways {
+        push(&[&s(how), &p.clone().into(), &p.into()]);
     }
     for r in &plan.roots {
         // Every protected name, from the lists the grants and the tripwire read, so a name added there is bound here.
@@ -1239,6 +1367,17 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
             if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
+        }
+        for n in PROTECTED_AS_FILE {
+            let p = r.join(n);
+            if is_no_directory(&p) && !p.is_symlink() {
+                push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
+            }
+        }
+    }
+    for p in plan.kept.held() {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
+            push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
         }
     }
     let mut masks: Vec<PathBuf> = plan.hidden.clone();
@@ -1315,6 +1454,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         }
     }
 
@@ -1663,6 +1803,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
 
         // write: none drops every root write, keeps tmp
@@ -1693,10 +1834,8 @@ mod tests {
         assert!(rules.write_trees.contains(&root.path().to_path_buf()), "today writes the root itself");
         assert!(rules.write_trees.contains(&tmp.path().to_path_buf()));
         let p = seatbelt_profile(&today);
-        assert!(
-            !p.contains("file-write-create"),
-            "today's Seatbelt profile does not withhold create at the top level: {p}"
-        );
+        let top = re(&format!("^{}/[^/]+$", ci(&root.path().to_string_lossy())));
+        assert!(!p.contains(&top), "today's Seatbelt profile does not withhold create at the top level: {p}");
 
         // write: roots is a SUBSET of today: name-immutable top level, directories only below it
         let roots = Plan { write: WriteScope::Roots, ..today.clone() };
@@ -1718,7 +1857,6 @@ mod tests {
         assert!(!rules.write_trees.iter().any(|p| p.ends_with("stale")), "a dangling symlink is never granted");
         // the same universal on Seatbelt: create and unlink of a name directly under a root are denied
         let p = seatbelt_profile(&roots);
-        let top = re(&format!("^{}/[^/]+$", ci(&root.path().to_string_lossy())));
         assert!(p.contains(&format!("(deny file-write-create {top})")), "missing create deny: {p}");
         assert!(p.contains(&format!("(deny file-write-unlink {top})")), "missing unlink deny: {p}");
     }
@@ -1960,6 +2098,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
         let a: Vec<String> = bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         let joined = a.join(" ");
@@ -1978,8 +2117,9 @@ mod tests {
     fn bwrap_re_binds_every_protected_name_that_exists() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir(root.path().join(".config")).unwrap();
         let rels: Vec<String> = protected_rels().collect();
-        assert_eq!(rels.len(), PROTECTED_TOP.len() + PROTECTED_GIT.len());
+        assert_eq!(rels.len(), PROTECTED_TOP.len() + PROTECTED_GIT.len() + PROTECTED_CONFIG.len());
         for rel in &rels {
             let p = root.path().join(rel);
             if !p.exists() {
@@ -1997,6 +2137,7 @@ mod tests {
             exec: ExecScope::Any,
             proxy: None,
             proxy_socket: None,
+            kept: Kept::default(),
         };
         let a: Vec<String> = bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
         for rel in &rels {
@@ -2016,6 +2157,68 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_binds_a_git_that_is_a_file_read_only_and_leaves_a_directory_to_git() {
+        let bound = |make: &dyn Fn(&Path)| {
+            let root = tempfile::tempdir().unwrap();
+            let git = root.path().join(".git");
+            make(&git);
+            let pl = Plan { roots: vec![root.path().to_path_buf()], ..plan() };
+            let a: Vec<String> =
+                bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            let p = git.display().to_string();
+            a.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == p && w[2] == p)
+        };
+        assert!(bound(&|p| std::fs::write(p, "gitdir: x\n").unwrap()));
+        assert!(!bound(&|p| std::fs::create_dir(p).unwrap()));
+        assert!(!bound(&|p| std::os::unix::fs::symlink("x", p).unwrap()), "a symlink is never followed into a bind");
+        assert!(!bound(&|_| ()));
+    }
+
+    #[test]
+    fn bwrap_binds_every_protected_name_after_the_repositories_it_binds_writable() {
+        for to in [".", ".vscode", "store"] {
+            let d = tempfile::tempdir().unwrap();
+            let r = d.path().canonicalize().unwrap();
+            for n in [".vscode", "store/modules/libs/a/info", "store/hooks"] {
+                std::fs::create_dir_all(r.join(n)).unwrap();
+            }
+            for f in [".envrc", "store/config", "store/modules/libs/a/config", "store/modules/libs/a/info/x"] {
+                std::fs::write(r.join(f), "").unwrap();
+            }
+            std::fs::write(r.join(".git"), format!("gitdir: {to}\n")).unwrap();
+            let kept = crate::kept::find(std::slice::from_ref(&r)).unwrap();
+            let pl = Plan { roots: vec![r.clone()], kept, ..plan() };
+            let x = r.join("store/modules/libs/a/info/x");
+            let hides = Hides { held: vec![x.clone()], masks: vec![x], ..Default::default() };
+            let a = bwrap_args_with(&pl, &r, &hides);
+            // The last bind at or above a path decides it.
+            let how = |rel: &str| {
+                let p = r.join(rel);
+                let mut binds = a.windows(3).filter(|w| w[0].to_string_lossy().ends_with("bind") && w[1] == w[2]);
+                binds.rfind(|w| p.starts_with(&w[2])).unwrap()[0].to_string_lossy().into_owned()
+            };
+            for held in [".envrc", ".vscode", ".git"] {
+                assert_eq!(how(held), "--ro-bind", "{held} with gitdir {to}");
+            }
+            if to == "store" {
+                for held in [
+                    "store/config",
+                    "store/hooks",
+                    "store/modules",
+                    "store/modules/libs",
+                    "store/modules/libs/a/config",
+                ] {
+                    assert_eq!(how(held), "--ro-bind", "{held}");
+                }
+                assert_eq!(how("store/modules/libs/a"), "--bind");
+                // The way to the hidden file is bound after the repository that holds it.
+                let at = |rel: &str| a.windows(3).rposition(|w| w[0] == "--bind" && w[2] == r.join(rel)).unwrap();
+                assert!(at("store/modules/libs/a/info") > at("store/modules/libs/a"));
+            }
+        }
+    }
+
+    #[test]
     fn landlock_grants_no_protected_name_and_leaves_the_files_to_the_re_bind() {
         // Each name as a DIRECTORY, the shape that would earn a full-write grant if the enumeration missed it.
         let root = tempfile::tempdir().unwrap();
@@ -2032,6 +2235,72 @@ mod tests {
         // The root's WriteFile|Truncate still reaches an existing protected FILE: the read-only re-bind is what holds
         // it (`bwrap_re_binds_every_protected_name_that_exists`), the second layer docs/SANDBOX.md names.
         assert_eq!(rules.write_edit, vec![root.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn landlock_grants_a_sibling_of_a_protected_config_directory_and_not_the_directory_itself() {
+        let root = tempfile::tempdir().unwrap();
+        for d in [".config/git", ".config/other"] {
+            std::fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+        let rules = landlock_rules(&pl, 4);
+        assert!(rules.write_trees.contains(&root.path().join(".config/other")), "{rules:?}");
+        assert!(!rules.write_trees.contains(&root.path().join(".config/git")), "{rules:?}");
+        // File-level only: a grant of the whole tree would let a call make an absent `git` directory.
+        assert!(!rules.write_trees.contains(&root.path().join(".config")), "{rules:?}");
+        assert!(rules.write_files.contains(&root.path().join(".config")), "{rules:?}");
+    }
+
+    #[test]
+    fn landlock_gives_a_regular_file_named_config_or_git_the_roots_edit_grant_alone() {
+        for name in [".config", ".git"] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join(name);
+            std::fs::write(&file, "x").unwrap();
+            let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+            let rules = landlock_rules(&pl, 4);
+            assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
+            assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn seatbelt_makes_no_directory_that_holds_protected_names_whatever_a_show_allows() {
+        let home = PathBuf::from("/home/u");
+        for write in [WriteScope::Today, WriteScope::Roots] {
+            let pl = Plan { write, home: Some(home.clone()), ..plan() };
+            let show = hides(vec![entry("s", Effect::Show, "/w/proj/.claude/x")]);
+            for p in [seatbelt_profile(&pl), seatbelt_profile_with(&pl, &show)] {
+                let line = line_of(&p, "(deny file-write-create file-write-unlink ");
+                let text = p.lines().nth(line).unwrap();
+                for (dir, _) in PROTECTED_WITHIN {
+                    assert!(text.contains(&ci(dir).replace('\\', "\\\\")), "{dir}: {text}");
+                }
+                for top in pl.roots.iter().chain([&home]) {
+                    let want = re(&format!("^{}/{}$", ci(&top.to_string_lossy()), ci(".config")));
+                    assert!(text.contains(&want), "{want}: {text}");
+                }
+                let after = p.lines().skip(line).any(|l| l.starts_with("(allow file-write"));
+                assert!(!after, "a later rule allows a write: {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_names_that_hold_protected_ones_are_matched_in_any_case_and_in_both_spellings_of_the_home() {
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        std::fs::create_dir(d.join("real")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("home")).unwrap();
+        let text = containing_names(&Plan { home: Some(d.join("home")), ..plan() }).join(" ");
+        for keeper in KEEPERS {
+            assert!(text.contains(&ci(keeper)), "{keeper}: {text}");
+        }
+        for home in ["home", "real"] {
+            let want = re(&format!("^{}/{}$", ci(&d.join(home).to_string_lossy()), ci(".config")));
+            assert!(text.contains(&want), "{want}: {text}");
+        }
     }
 
     #[test]

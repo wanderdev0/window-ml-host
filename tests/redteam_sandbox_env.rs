@@ -198,6 +198,7 @@ fn plan(roots: Vec<PathBuf>) -> Plan {
         exec: ExecScope::Any,
         proxy: None,
         proxy_socket: None,
+        kept: Default::default(),
     }
 }
 

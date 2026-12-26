@@ -29,7 +29,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | | macOS (Seatbelt, `sandbox-exec -p`) | Linux (bubblewrap + Landlock) |
 | --- | --- | --- |
 | Read | everything, except credential stores | the same |
-| Write, absent envelope (today's floor) | the workspace roots, its own `$TMPDIR`, `/dev/null`, `/dev/std{out,err}`, `/dev/fd/*` | the same via bwrap binds; the documented gap stays (a protected name created during the call is writable) |
+| Write, absent envelope (today's floor) | the workspace roots, its own `$TMPDIR`, `/dev/null`, `/dev/std{out,err}`, `/dev/fd/*` | the same via bwrap binds, and each call gets its own `/dev`: what a call may create there is gone with the call and never visible to the host or another call; the documented gap stays (a protected name created during the call is writable) |
 | Write (`write: "roots"`) | the same roots and tmp, with a NAME-IMMUTABLE top level (below) | the same via Landlock: name-immutable top level, protected names never granted (below) |
 | Write (`write: "none"`) | its own `$TMPDIR` and the `/dev/*` exceptions only | the same |
 | Network | nothing, loopback included | nothing (`--unshare-net`) |
@@ -38,7 +38,7 @@ malformed is `BadRequest`, never a silent fallback. `done` always reports the sc
 | Processes (`exec: "program-only"`) | only the resolved set, by `literal`; `sh -c 'ls'` cannot exec `ls` | the same, by Landlock EXECUTE grants |
 | Credential stores (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.password-store`, `~/Library/Keychains`, `.config/gh`, `.config/gcloud`, `.netrc`, `.git-credentials`, `.pgpass`, `.env`, `.env.*`) | unreadable at ANY depth, matched by regex, case-insensitively | masked under `$HOME` only (an empty tmpfs or `/dev/null` bound over each that exists), and `.env` / `.env.*` / `.netrc` / `.git-credentials` / `.pgpass` also at the TOP of each root, with a hardlink there to one, and a symlink there with one of those names together with the regular file it resolves to, inside the roots or not (a dangling one, or one to a directory, a device or `/proc`, is not held); a deeper one is readable (the gap below); the `.env.example`, `.env.sample` and `.env.template` templates are readable on both |
 | …unless the call NAMES one | a marked path argument flagged `secret` is re-allowed by a `literal` rule: the person approved this exact path; a named directory reopens its own listing, not its entries | a named FILE is bound back read-only over its mask, after every writable bind, with the other links to its inode at a root's top; a named credential DIRECTORY is not masked, so its contents are open; a path named INSIDE a masked directory releases nothing, so the call reaches none of it (macOS lists it) |
-| Files that run code later (`.git/hooks/`, `.git/config`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and `.git` cannot be renamed away | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet |
+| Files that run code later (`.git/hooks/`, `.git/config`, `.git/commondir`, `.git/config.worktree`, `.git` itself where it is not a directory, `.config/git/`, `.gitmodules`, `.vscode/`, `.idea/`, `.claude/`, `.gitconfig`, `.mcp.json`, `.envrc`, shell rc files) | unwritable at any depth (regex), and neither `.git` nor `.config` can be renamed away. The directories that hold them are not made either, by `mkdir` or by moving one there: `.git` at any depth, an entry of `modules` or `worktrees` in a `.git`, and `.config` at a root's top or in the home directory | absent envelope: re-bound read-only where they exist at the TOP of each root when the call starts (the gap stays); `write: "roots"`: never writable, the name-immutable top level covers the ones that do not exist yet, except a protected FILE in `.git` that does not exist yet, whose creation is reported in `done.protectedChanged` |
 | The session's held output | neither readable nor writable | masked (empty tmpfs) |
 
 Why each part exists: writes confined, or a process rewrites its way out of the network limit; network denied, or a
@@ -128,7 +128,9 @@ One universal, no list: the root inode is edit-only (`WriteFile`/`Truncate` — 
 - Existing protected names stay read-only (bwrap re-binds them; Seatbelt denies them by regex at any depth).
 - Below a non-protected top-level DIRECTORY, nothing changes: `src/` may grow, shrink and take new names. `.git`
   keeps file-level ops (`git add` writes `.git/index`) and its existing directory children stay writable, so
-  `git add` works and an absent `.git/hooks` cannot be created.
+  `git add` works and an absent `.git/hooks` cannot be created. `.config` is held the same way: file-level ops in it and
+  its existing directory children stay writable, `.config/git` does not, and on Linux an absent `.config/git` cannot be
+  created because no new directory directly under `.config` can.
 - The Linux protected-name gap closes as a consequence: `.vscode` and `.mcp.json` cannot appear at the top level,
   because no new top-level name can.
 
@@ -138,6 +140,23 @@ claims permit):
 - `cargo build` — creates `target/` at the top level.
 - `npm install` — creates `node_modules/` at the top level.
 - `git rebase` / `git worktree add` — new directories under `.git`.
+- `git submodule update --init` for a submodule that is not checked out yet, sandboxed at all on macOS: it makes a `.git`
+  file, a protected name. `git worktree add` and `git submodule add` make one too.
+- `git config --worktree` and `git sparse-checkout`, sandboxed at all: `.git/config` and `.git/config.worktree` are
+  protected names. On Linux, where `extensions.worktreeConfig` is already set and `.git/config.worktree` does not exist
+  yet, its creation is not refused; `done.protectedChanged` reports it.
+- On Linux, a program's first write of its own settings directory: a new directory directly under a root's `.config`.
+- On macOS, sandboxed at all: making a `.config` at a root's top or in the home directory, and, in a submodule, a branch
+  whose name starts with `modules/` or `worktrees/` while `refs/heads` has no folder of that name (a later one, and a
+  commit on an existing one, work). `git worktree add` makes an entry of `.git/worktrees` and is refused; `git worktree
+  prune` and `git worktree remove` leave the entry in place. `git init`, `git clone` and `git submodule add` into a root
+  are refused as well: each writes a `.git/config`.
+- On Linux, sandboxed at all, where the root's repository already keeps a submodule or a worktree: another one is not
+  made beside it, and `git worktree prune` and `git worktree remove` leave the entry in place.
+- In a submodule, sandboxed at all: `git config`, `git remote add`, and what else writes its `config`, as in the root's
+  own repository.
+- `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
+  `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so
   the claim is on a name the envelope does not grant. Edit in place, or claim a bound that allows it.
 
@@ -161,11 +180,13 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
 - **Landlock rules only GRANT;** access is allowed if any ancestor grants it. "The roots minus the protected names"
   cannot subtract, so under `write: "roots"` the Linux grants follow the NAME-IMMUTABLE universal: `WriteFile|Truncate`
   only on each root inode (so an existing top-level file stays editable and `touch inside` / `mkdir .vscode` / `rm x`
-  / `ln -s` / `mv` at the top level do not), file-level ops on each `.git` (so `git add` can create `.git/index`),
-  full write on each existing non-protected top-level DIRECTORY and each existing non-protected child of `.git`, and
-  full write on `tmp`. Symlinks are never granted (a dangling one would break the ruleset, a live one would grant a
-  path the enumeration never judged). A missing path is "no grant": dropping a grant only narrows. Under an ABSENT
-  envelope the Linux write is the bwrap binds alone, gap included — the enumeration does not run.
+  / `ln -s` / `mv` at the top level do not), file-level ops on each `.git` (so `git add` can create `.git/index`)
+  and each `.config`, full write on each other existing non-protected top-level DIRECTORY and each existing
+  non-protected child directory of `.git` and `.config`, and full write on `tmp`. A regular file named `.config` has a
+  file's rights: it is edited in place, by the root's grant. Symlinks are never granted (a dangling
+  one would break the ruleset, a live one would grant a path the enumeration never judged). A missing path is "no
+  grant": dropping a grant only narrows. Under an ABSENT envelope the Linux write is the bwrap binds alone, gap included
+  — the enumeration does not run.
 - **Seatbelt expresses the same universal** with two denies on names directly under each root (`file-write-create`
   and `file-write-unlink` on `^<root>/[^/]+$`). `file-write-create` is checked on the name being made and
   `file-write-unlink` on the name going away (or the rename's dest), so together they withhold
@@ -187,10 +208,12 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   noted, not closed.
 - **A client that ignores the proxy env fails closed.** The profile allows `localhost:<proxy port>` and nothing else,
   so such a client does not work; that is by design, not a gap. The env only routes.
-- **git started by gh inherits the profile**: the proxy, `GH_TOKEN` in its env, no credential helper (the person's
-  global config is not given one here), so git over https is anonymous and over ssh fails (`~/.ssh` stays unreadable,
-  `ssh` is not in the exec set). `gh repo clone` into a root fails at `.git/hooks`, the protected names rule (measured
-  with gh 2.103.0 and git 2.56.0). git's exec path is trusted as `git --exec-path` reports it; an in-root git is skipped.
+- **git started by gh inherits the profile**: the proxy, `GH_TOKEN` in its env, and the repository's own config as its
+  only config file (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), so the person's global identity,
+  `safe.directory`, URL rewrites and credential helper do not apply. git over https is anonymous and over ssh fails
+  (`~/.ssh` stays unreadable, `ssh` is not in the exec set). `gh repo clone` into a root fails at `.git/hooks`, the
+  protected names rule (measured with gh 2.103.0 and git 2.56.0). git's exec path is trusted as `git --exec-path`
+  reports it; an in-root git is skipped.
 - **The keychain is held by the credentialed profile's EXEC rule** (program-only: `/usr/bin/security` is not in the
   set). The `~/Library/Keychains` read deny is the backup against a plain file read; securityd ignores the path deny.
 - **The token fetch can block the session for up to 30 s** (`credential::TOKEN_TIMEOUT`) if a Keychain dialog fires.
@@ -217,31 +240,113 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   bwrap gets a user namespace only through `/etc/apparmor.d/bwrap-userns-restrict`, which attaches to `/usr/bin/bwrap`
   by path, so a bwrap elsewhere would be denied (measured on mlbox, bubblewrap 0.11.1).
 - **Linux protects less than macOS when Landlock is unavailable** (no Landlock, or one that cannot fully enforce our
-  ruleset — reported as `hello.sandbox.landlockAbi: null`). bubblewrap binds paths, it cannot match patterns, so a
-  hook in a NESTED repository inside a root (`root/vendor/x/.git/hooks`), or a protected path created during the
-  call, is writable there. A call asking for an envelope narrower than today's floor (including any `write: "roots"`)
-  then fails `SandboxFailed` rather than running unrestricted. With Landlock and `write: "roots"` the top-level gap
-  closes (the name-immutable universal above); nested repositories and credential stores outside `$HOME` remain
-  weaker than macOS. An ABSENT envelope keeps the gap on Linux in every case — that is what "today" means, and the
-  report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md) names a protected
-  top-level name, `.git/config` or hook that changed during the call, on both OSes, and the host never reverts it.
-  `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk.
-  The report is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks` entries are read
-  per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
-  `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count alone would
-  not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to six bytes
-  each. Measured at that worst case (`the_report_fits_its_byte_budget_at_the_worst_case_and_says_so`): 92 changes,
-  522,575 bytes. A full report at the count bound with a 28-byte root and 37-byte hook names is 27,137 bytes.
-  The rest of a `done` is fixed in shape and well under 1 KB, so the event-shaped `TooLarge` fallback never has to
-  save one.
+  ruleset — reported as `hello.sandbox.landlockAbi: null`). bubblewrap binds paths, it cannot match patterns, so a hook
+  in a NESTED repository inside a root (`root/vendor/x/.git/hooks`), or a protected path created during the call, is
+  writable there. A call asking for an envelope narrower than today's floor (including any `write: "roots"`) then fails
+  `SandboxFailed` rather than running unrestricted. With Landlock and `write: "roots"` the top-level gap closes (the
+  name-immutable universal above); nested repositories and credential stores outside `$HOME` remain weaker than macOS.
+  The same limits hold when a root is or contains the home directory: its `.gitconfig`, `.config/git` and shell rc files
+  are held read-only on Linux only when they lie at the root's top and exist when the call starts. `write: "roots"`
+  closes the second condition, not the first. An ABSENT envelope keeps the gap on Linux in every case — that is what
+  "today" means, and the report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md)
+  names a protected top-level name, a protected name in `.git` or `.config`, a hook, or one of those names in a folder
+  the index lists, that changed during the call, on both OSes, and the host never reverts it.
+  `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk. The report
+  is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks` entries are read per root and
+  as many in all the folders the index lists, and the list stops at 256 changes or 512 KiB of JSON, whichever comes
+  first, with `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count
+  alone would not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to
+  six bytes each. Measured at that worst case (`the_report_fits_its_byte_budget_at_the_worst_case_and_says_so`): 92
+  changes, 522,575 bytes. A full report at the count bound with a 28-byte root and 37-byte hook names is 27,137 bytes.
+  The rest of a `done` is fixed in shape and well under 1 KB, so the event-shaped `TooLarge` fallback never has to save
+  one.
 - **Two layers hold an existing protected name under `write: "roots"` on Linux, and one of them is not Landlock.**
   Landlock rights are inherited below the inode they are granted on: the root's `WriteFile` reaches every existing
   file beneath it, `.git`'s `MakeReg`/`RemoveFile` reach an existing `.git/hooks/`. What keeps `.envrc`, `.vscode/`,
   `.git/config` and the existing hooks read-only is bubblewrap's read-only re-binds of those names. Do not drop a bind
-  as redundant with Landlock. The binds, the Landlock enumeration and the tripwire all read `PROTECTED_TOP` and
-  `PROTECTED_GIT`, never a copy: until 2026-10-19 the bind list was a copy missing `.bash_profile`, `.zprofile`,
-  `.gitconfig` and `.ripgreprc`, which stayed writable in place while `done` reported `write: "roots"`. A test per layer
-  enumerates both lists.
+  as redundant with Landlock. The binds, the Landlock enumeration and the tripwire all read one set of lists
+  (`sandbox::protected_rels()`), never a copy: until 2026-10-19 the bind list was a copy missing `.bash_profile`,
+  `.zprofile`, `.gitconfig` and `.ripgreprc`, which stayed writable in place while `done` reported `write: "roots"`. A
+  test per layer enumerates the lists.
+- **A protected name is held by its place in a root, and each layer has its limits.** They are the same for `.git`,
+  `.config/git` and the top-level names:
+  - Linux with an absent envelope: a name absent when the call starts can be created, and the directory around it
+    (`.git`, `.config`) can be moved away. A name that is a symlink is not bound in either envelope.
+  - macOS: a directory prepared under another name can be renamed to a `.git` or `.config` that does not exist (read
+    from the rules, not run).
+  - Linux and the file writers (`put`, a mount's `store`, `remove` and `rename`) read the names from the top of each
+    root, so a root that itself lies inside `.config` is not covered there, nor is a name deeper down. macOS matches at
+    any depth. A mount's writers refuse a `.git` component at any depth.
+- **The names git reads code or settings from are held in every repository a call's roots use, whatever its directory is
+  called** (`src/kept.rs`): `config`, `hooks`, `commondir` and `config.worktree` of the repository a root's `.git`
+  directory, file or symlink leads to, of a linked worktree's main repository, and of what each keeps: its submodules
+  under `modules`, its worktrees under `worktrees`, theirs in turn. A walk finds them before each sandboxed call that may
+  write; below a repository it does not follow a symlink.
+  - A repository that lies outside every root of the call is not held: a call cannot write there.
+  - A directory counts as a repository when it holds one of the four names.
+  - One call holds at most 256 repositories and the walk reads at most 100,000 names, over all roots. Past either, or at
+    a directory that cannot be read, the call is refused with `SandboxFailed` and the reason.
+  - Each held name is one more mount on Linux, so a call starts later the more of these repositories a root has. A whole
+    call of `true` took 10 to 13 ms (median) with none, 33 to 58 ms with 16 and 1.9 to 3.8 s with 256, each with all
+    four names (two runs of a debug build on GitHub's Linux runner, other tests running beside it).
+  - An existing name is read-only on both systems. An absent one cannot be created on macOS; on Linux its creation is
+    reported in `done.protectedChanged`.
+  - Between the repositories a call makes, moves and removes no name: an existing submodule or worktree works, a new one
+    is not made there.
+  - Among a repository's branches (its `refs` and `logs`) a name is held only in a directory with git's own shape, a
+    `HEAD` beside `objects` and `refs`, so a branch may be called `fix/hooks`. A repository a call makes there is named
+    in `done.protectedChanged` and held from the next call on.
+  - `put` and a mount's writers refuse the same names.
+  - A repository may be a protected name of its root, or hold one (`gitdir: .vscode`): that name stays read-only.
+- **The repositories in folders the index lists are reported, not held** (`src/listed.rs`). Git goes into each folder
+  its index lists as a repository (a submodule, or any folder with a `.git` that was added), and into those that
+  folder's index lists. At `start` and at `done` the host reads the index of the repository around each root itself,
+  with no git started, and `done.protectedChanged` names a new or changed `.git` file, config or hook of each such
+  folder in a root, and every such name of a folder listed only since. `repoConfigRunsCode` is true when the config of a
+  listed folder names a program.
+  - Where a rule above holds one of these names, it stays held: at any depth under a `.git` on macOS, and in the
+    repositories a root's own keeps on both systems.
+  - Where a listed folder's `.git` file leads to a directory that does not exist, macOS refuses making that directory;
+    Linux reports it. A directory above it that does not exist either can be made, and what is then made in it is
+    refused or reported the same way; one moved into place with it already inside is reported.
+  - One question reads at most 128 MiB of index files and 256 folders with a `.git`, and of the names the indexes list
+    as folders at most 1 MiB and 20,000 parts (`a/b` is two; the folders a sparse index keeps closed count too). Past
+    any of these, or with an index the host cannot read, the call is not refused: `protectedChangedTruncated` is true,
+    and so is `repoConfigRunsCode`, with the reason.
+  - The host reads an index only where every way git has of reading it says the same: the length written for a name is
+    the name's, and the offsets an index holds for a git with threads are where its entries and extensions follow each
+    other. Any other index is one it cannot read.
+  - One question took, as the median of 21 on macOS (release build, files cached): 0.1 ms with 500 files and no listed
+    folder, 0.3 ms with three folders, 5 ms with 50, 3 ms with 100,000 files and three folders, and 25 ms with 1,000,000
+    files and three folders (an index of 104 MB). At the bounds on names: 20 ms with 20,000 names, 92 ms with 45 names in
+    a folder 440 deep. The slowest single one was 182 ms. A git call asks up to four times. Not measured on Linux.
+- **Three kinds of repository in a root are not held:**
+  - A folder with git's own files in it under any name, in which a person runs git themselves. Set
+    `git config --global safe.bareRepository explicit`: git then uses a repository it finds by `.git`, or one it is
+    given, and no other. The host sets it for a call's git and never writes the person's own configuration.
+  - On Linux, a repository in a plain subfolder of a root: its names are not held, and a change is reported only where
+    an index lists the folder. Git started at the root by the person goes into a listed one.
+  - A `.git` file that leads to a directory that does not exist, in a folder no index lists: a call can make that
+    directory, and it is reported once an index lists the folder. The host does not search a root for such files.
+- **On macOS, `/usr/bin/git` is a launcher, and the host runs the git behind it.** The launcher starts the git of the
+  selected developer folder, a second program that `exec: "program-only"` refuses. So for a program whose real path is
+  `/usr/bin/git` and which loads `/usr/lib/libxcselect.dylib`, the host asks `/usr/bin/xcode-select -p` for the folder,
+  with an empty environment, and runs `<folder>/usr/bin/git` by its own path, whatever the call's envelope. No variable
+  of the call chooses the file. `program.path` stays the launcher's and `program.runs` names the file that runs
+  (PROTOCOL.md). With no folder or no git in it the call is `ProgramNotFound`, and the launcher, which is expected to
+  ask the person to install the developer tools when none are present (not measured), is not started. What
+  `xcode-select` prints with nothing selected is unmeasured. The limits:
+  - Only git. A launcher that sets up its program's environment cannot be replaced by the program's path: the `clang`
+    behind `/usr/bin/clang`, run by its own path, does not find `stdio.h`. Of the other launchers, `git-upload-pack`,
+    `git-receive-pack`, `git-shell` and `git-upload-archive` are expected to fail under `program-only`, being the same
+    file (not measured).
+  - A script or a hook that starts `/usr/bin/git` itself starts the launcher, which reads `DEVELOPER_DIR`.
+  - A credentialed `gh` finds git on PATH and starts the launcher itself, so the launcher stays in that call's exec set
+    beside the git behind it. The host does not start it.
+  - The host's own git queries (ignored files, undoability, the work tree's snapshot) run the first `git` on the
+    session's PATH as it is, so there the launcher is started; what that does on a Mac with no developer tools is not
+    measured.
+  - Measured with the CommandLineTools only; Xcode's own git is unmeasured.
 - **`write: "roots"` refuses the named casualties above.** That is the cost of asking for a name-immutable top level,
   not a defect: the worker sends it only when the claims permit no new top-level name.
 - **A secret inside a root is not hidden from a directory walk**, except a dotenv file. `rg pattern .` reads

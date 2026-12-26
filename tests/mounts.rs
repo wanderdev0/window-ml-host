@@ -482,6 +482,159 @@ fn a_large_file_is_read_in_two_chunks_that_reassemble() {
     e.h.close();
 }
 
+// --- the basis on the wire: its 64-bit fields are decimal strings ---
+
+/// Writes `f` and gives it the modification time `ns`, in nanoseconds since 1970.
+fn write_at(f: &Path, text: &str, ns: u64) {
+    std::fs::write(f, text).unwrap();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns);
+    std::fs::File::options().write(true).open(f).unwrap().set_modified(at).unwrap();
+}
+
+/// The number a JavaScript client writes for `n` after reading it as one: the nearest double, in its shortest digits.
+fn js_number(n: u64) -> Value {
+    serde_json::from_str(&format!("{}", n as f64)).unwrap()
+}
+
+#[test]
+fn hello_says_a_basis_carries_strings() {
+    let mut h = Host::start(&tmp_home().1);
+    assert_eq!(h.ok("hello", json!({}))["basisStrings"], json!(true));
+    h.close();
+}
+
+#[test]
+fn a_basis_with_a_part_of_a_second_comes_back_as_it_was_sent() {
+    let mut e = Env::new();
+    let (f, ns) = (e.proj.join("a.txt"), 1_798_238_739_200_389_893);
+    write_at(&f, "hello", ns);
+    let m = e.mount("s1");
+    let b = e.basis(&m, "a.txt");
+    let md = std::fs::metadata(&f).unwrap();
+    assert_eq!(b["mtimeNs"], json!(ns.to_string()));
+    assert_eq!((&b["dev"], &b["ino"]), (&json!(md.dev().to_string()), &json!(md.ino().to_string())));
+    assert_eq!(b["size"], json!(5), "the size stays a number");
+    assert_eq!(unb64(&e.fetch(&m, "a.txt", &b, json!({})).unwrap()["data"]), b"hello");
+    e.put(&m, "a.txt", &b, b"newer").unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"newer");
+    e.h.close();
+}
+
+#[test]
+fn a_basis_sent_as_numbers_is_compared_exactly() {
+    let mut e = Env::new();
+    let (whole, part) = (1_798_238_739_000_000_000, 1_798_238_739_200_389_893);
+    write_at(&e.proj.join("whole.txt"), "hello", whole);
+    write_at(&e.proj.join("part.txt"), "hello", part);
+    let m = e.mount("s1");
+    let numbers = |b: &Value, mtime: Value| {
+        let n = |k: &str| json!(b[k].as_str().unwrap().parse::<u64>().unwrap());
+        json!({ "dev": n("dev"), "ino": n("ino"), "size": b["size"], "mtimeNs": mtime, "sha256": b["sha256"] })
+    };
+    // A whole second survives a double, so an extension that reads numbers keeps such a file.
+    let b = e.basis(&m, "whole.txt");
+    assert_eq!(js_number(whole), json!(whole));
+    e.fetch(&m, "whole.txt", &numbers(&b, js_number(whole)), json!({})).unwrap();
+    let b = e.basis(&m, "part.txt");
+    assert_eq!(js_number(part), json!(1_798_238_739_200_390_000u64));
+    let r = e.fetch(&m, "part.txt", &numbers(&b, js_number(part)), json!({})).unwrap_err();
+    assert_eq!(code_of(&r), "ChangedSinceJudged", "a rounded number is another time");
+    e.fetch(&m, "part.txt", &numbers(&b, json!(part)), json!({})).unwrap();
+    e.h.close();
+}
+
+/// Past the cap a basis has no hash, so its time alone tells a change that keeps the size.
+#[test]
+fn a_change_within_the_width_a_double_rounds_to_is_seen_in_a_file_past_the_hash_cap() {
+    let mut e = Env::new();
+    let (f, ns) = (e.proj.join("big"), 1_798_238_739_200_389_800);
+    let big = "x".repeat((1 << 20) + 1);
+    write_at(&f, &big, ns);
+    let m = e.mount("s1");
+    let b = e.basis(&m, "big");
+    assert!(b.get("sha256").is_none(), "{b}");
+    assert_eq!(js_number(ns), js_number(ns + 1), "one double for both");
+    write_at(&f, &big, ns + 1);
+    if e.basis(&m, "big")["mtimeNs"] == b["mtimeNs"] {
+        eprintln!("skipped: this file system keeps no single nanosecond");
+        return e.h.close();
+    }
+    let r = e.fetch(&m, "big", &b, json!({})).unwrap_err();
+    assert_eq!(code_of(&r), "ChangedSinceJudged");
+    e.h.close();
+}
+
+#[test]
+fn a_malformed_integer_string_in_a_basis_is_a_bad_request() {
+    let mut e = Env::new();
+    write_at(&e.proj.join("a.txt"), "hello", 1_798_238_739_200_389_893);
+    let m = e.mount("s1");
+    let b = e.basis(&m, "a.txt");
+    let both = [
+        ("empty", json!("")),
+        ("a blank before", json!(" 1")),
+        ("a blank after", json!("1 ")),
+        ("a line end", json!("1\n")),
+        ("a plus", json!("+1")),
+        ("a minus alone", json!("-")),
+        ("two minuses", json!("--1")),
+        ("a minus after", json!("1-")),
+        ("an exponent", json!("1e3")),
+        ("a fraction", json!("1.0")),
+        ("hexadecimal", json!("0x10")),
+        ("a separator", json!("1_000")),
+        ("a word", json!("NaN")),
+        ("digits of another script", json!("\u{0661}")),
+        ("past 64 bits", json!("18446744073709551616")),
+        ("21 digits", json!("100000000000000000000")),
+        ("a zero before a digit", json!("01")),
+        ("two zeros", json!("00")),
+        ("a minus and zero", json!("-0")),
+        ("a number with an exponent", serde_json::from_str("1.8e18").unwrap()),
+        ("a number with a zero fraction", serde_json::from_str("1798238739200389893.0").unwrap()),
+        ("a fractional number", json!(1.5)),
+        ("a boolean", json!(true)),
+        ("a list", json!(["1"])),
+        ("null", Value::Null),
+    ];
+    let of = |k: &'static str| both.iter().map(move |(what, v)| (k, *what, v.clone()));
+    let mut cases: Vec<_> = ["dev", "ino", "mtimeNs"].into_iter().flat_map(of).collect();
+    cases.extend([
+        ("dev", "negative", json!("-1")),
+        ("ino", "negative", json!("-1")),
+        ("mtimeNs", "past a signed 64 bits", json!("9223372036854775808")),
+        ("mtimeNs", "a zero after the minus", json!("-01")),
+        ("size", "a string", json!("5")),
+    ]);
+    for (k, what, v) in cases {
+        let mut bad = b.clone();
+        bad[k] = v;
+        let r = e.fetch(&m, "a.txt", &bad, json!({})).unwrap_err();
+        assert_eq!(code_of(&r), "BadRequest", "{k}, {what}: {r}");
+        let text = "dev, ino and mtimeNs are whole decimal numbers in strings";
+        assert!(r["message"].as_str().unwrap().contains(text), "{k}, {what}: {r}");
+    }
+    // Well formed, and another file's: the time before 1970 is one a file can have.
+    for (k, v) in [("mtimeNs", "-1"), ("mtimeNs", "0"), ("dev", "0"), ("ino", "18446744073709551615")] {
+        let mut other = b.clone();
+        other[k] = json!(v);
+        assert_eq!(code_of(&e.fetch(&m, "a.txt", &other, json!({})).unwrap_err()), "ChangedSinceJudged", "{k} {v}");
+    }
+    e.h.close();
+}
+
+#[test]
+fn a_page_of_entries_carries_the_time_as_the_basis_does() {
+    let mut e = Env::new();
+    write_at(&e.proj.join("a.txt"), "hello", 1_798_238_739_200_389_893);
+    let m = e.mount("s1");
+    let v = e.h.ok("list", json!({ "mount": m, "session": "s1", "path": "" }));
+    let a = v["entries"].as_array().unwrap().iter().find(|x| x["name"] == "a.txt").unwrap();
+    assert_eq!(a["mtimeNs"], json!("1798238739200389893"), "{v}");
+    assert_eq!(a["size"], json!(5));
+    e.h.close();
+}
+
 // --- writing ---
 
 #[test]
@@ -605,6 +758,70 @@ fn a_git_directory_and_a_roots_protected_name_are_protected() {
     }
     assert!(!e.proj.join(".git/hooks/pre-commit").exists());
     assert_eq!(e.stat(&m, "sub")["protected"], json!(false));
+    e.h.close();
+}
+
+#[test]
+fn a_directory_that_a_roots_git_file_points_at_has_its_names_protected_from_the_next_configure_on() {
+    let mut e = Env::new();
+    for d in ["store/hooks", "tree"] {
+        std::fs::create_dir_all(e.proj.join(d)).unwrap();
+    }
+    std::fs::write(e.proj.join("store/config"), "kept").unwrap();
+    std::fs::write(e.proj.join("tree/.git"), "gitdir: ../store\n").unwrap();
+    e.h.ok("configure", json!({ "roots": [e.proj], "sandbox": false }));
+    let m = e.mount("s1");
+    assert_eq!(e.stat(&m, "store/config")["protected"], json!(false), "no root has the .git file at its top");
+    e.h.ok("configure", json!({ "roots": [e.proj, e.proj.join("tree")], "sandbox": false }));
+    assert_eq!(e.stat(&m, "store/config")["protected"], json!(true));
+    let b = e.basis(&m, "store/config");
+    let rm = json!({ "mount": m, "session": "s1", "path": "store/config", "basis": b });
+    let mv = json!({ "mount": m, "session": "s1", "from": "store/config", "to": "moved", "basis": b });
+    let new = json!({ "mount": m, "session": "s1", "path": "store/hooks/pre-commit", "size": 1 });
+    for (member, args) in [("remove", rm), ("rename", mv), ("store", new)] {
+        assert_eq!(e.code(member, args), "Protected", "{member}");
+    }
+    assert_eq!(std::fs::read_to_string(e.proj.join("store/config")).unwrap(), "kept");
+    e.h.ok("store", json!({ "mount": m, "session": "s1", "path": "store/HEAD", "size": 1 }));
+    e.h.close();
+}
+
+#[test]
+fn no_write_member_reaches_the_git_directory_of_config_and_each_reaches_its_sibling() {
+    let mut e = Env::new();
+    for d in [".config/git", ".config/other"] {
+        std::fs::create_dir_all(e.proj.join(d)).unwrap();
+        std::fs::write(e.proj.join(d).join("config"), "kept").unwrap();
+        std::fs::write(e.proj.join(d).join("spare"), "kept").unwrap();
+    }
+    // The names are held at the top of a root, so the project is one here.
+    e.h.ok("configure", json!({ "roots": [e.proj], "sandbox": false }));
+    let m = e.mount("s1");
+    let sum = |e: &Env| {
+        let mut v: Vec<_> = std::fs::read_dir(e.proj.join(".config/git")).unwrap().map(|x| x.unwrap().path()).collect();
+        v.sort();
+        v.into_iter().map(|p| (p.clone(), std::fs::read_to_string(p).unwrap())).collect::<Vec<_>>()
+    };
+    let before = sum(&e);
+    assert_eq!(before.len(), 2);
+    for (dir, held) in [(".config/git", true), (".config/other", false)] {
+        let (cfg, spare) = (format!("{dir}/config"), format!("{dir}/spare"));
+        assert_eq!(e.stat(&m, &cfg)["protected"], json!(held), "{cfg}");
+        let new = json!({ "mount": m, "session": "s1", "path": format!("{dir}/new"), "size": 1 });
+        let (b, bs) = (e.basis(&m, &cfg), e.basis(&m, &spare));
+        let over = json!({ "mount": m, "session": "s1", "path": cfg, "size": 1, "basis": b });
+        let to = format!("moved-{held}");
+        let mv = json!({ "mount": m, "session": "s1", "from": cfg, "to": to, "basis": b });
+        let rm = json!({ "mount": m, "session": "s1", "path": spare, "basis": bs });
+        for (member, args) in [("store", new), ("store", over), ("rename", mv), ("remove", rm)] {
+            if held {
+                assert_eq!(e.code(member, args.clone()), "Protected", "{member} {args}");
+            } else {
+                e.h.ok(member, args);
+            }
+        }
+    }
+    assert_eq!(sum(&e), before, "a refused member changed something");
     e.h.close();
 }
 
@@ -1537,6 +1754,7 @@ fn a_mount_with_uploads_answers_the_listing_and_one_without_does_not() {
     let out = &v["listing"]["entries"][3];
     for k in ["dev", "ino", "size", "mtimeNs"] {
         assert_eq!(out[k], basis[k], "{k}: the listing's fields are a fetch basis's");
+        assert_eq!(out[k].is_string(), k != "size", "{k}: {out}");
     }
     let v = e.h.ok("mount", json!({ "session": "s2", "path": p, "mode": "ro" }));
     assert!(v.get("listing").is_none(), "{v}");

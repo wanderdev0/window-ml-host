@@ -22,6 +22,8 @@ use crate::gitfacts::Git;
 use crate::glob;
 use crate::held;
 use crate::hide_list::{self, Effect};
+use crate::kept::{self, Kept};
+use crate::listed;
 use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
 use crate::procs;
@@ -546,6 +548,8 @@ impl Session {
             "sessionFolders": matches!(self.host.transport, Transport::Native),
             // H14: `done` and `mount`'s answer carry the session folder's `listing`.
             "listing": matches!(self.host.transport, Transport::Native),
+            // `dev`, `ino` and `mtimeNs` are decimal strings in a basis, a `list` entry and the listing: a mount's.
+            "basisStrings": matches!(self.host.transport, Transport::Native),
             // A store's commit may restore bytes of the file it replaces, at or under `max` (SECRET_HANDLES.md, ruling
             // 100): a mount's, so native-only.
             "splice": if matches!(self.host.transport, Transport::Native) { json!({ "max": mounts::DIFF_CAP }) } else { Value::Null },
@@ -654,6 +658,7 @@ impl Session {
         // A mount whose root is no longer the deepest root holding it goes: its protected names were read against that
         // root, and the roots are the ceiling it was checked against. The rest stay.
         st.mounts.retain(|_, m| put::root_of(&m.path, &roots) == Some(&m.root));
+        st.mounts.values().for_each(|m| m.set_roots(&roots));
         st.config = Some(Config { roots, sandbox, path, timeout_ms, output_cap, memory_bound, memory_max, owner_loss });
         Ok(json!({ "roots": shown, "sandboxed": sandboxed, "memoryBound": memory_bound, "memoryMax": memory_max,
                    "onOwnerLoss": owner_loss.json() }))
@@ -743,6 +748,8 @@ impl Session {
         };
         let program =
             facts::resolve_program(&argv[0], &cwd, &config.path).map_err(|e| Fail("ProgramNotFound", e.to_string()))?;
+        // The file that runs, when the program is macOS's launcher for another one: the launcher itself is never started.
+        let runs = crate::launcher::behind(&program).transpose().map_err(|m| Fail("ProgramNotFound", m))?;
         // A credential the host injects: honoured only for its provider's program, a manifest this host pinned and a
         // sandbox that can hold the profile. Anything else is refused, never run under the ordinary profile.
         let credential = match a.get("credential") {
@@ -784,7 +791,12 @@ impl Session {
             Some(i) if (1..argv.len()).contains(&(i as usize)) => facts::resolve_path(&argv[i as usize], &cwd).path,
             Some(_) => return fail("BadRequest", "repoArg is the index of an argument after argv[0]"),
         };
-        let repo = gitconfig::inspect(&repo_dir);
+        let mut repo = gitconfig::inspect(&repo_dir);
+        // Git goes into the folders the repository's index lists too (`git status` does).
+        if let Some(r) = repo.as_mut().filter(|r| !r.runs_code) {
+            r.reasons = listed::find(std::slice::from_ref(&r.root)).reasons(&r.root);
+            r.runs_code = !r.reasons.is_empty();
+        }
         let timeout_ms = opt_u64(a, "timeoutMs")?.unwrap_or(config.timeout_ms).clamp(1, MAX_TIMEOUT_MS);
         let memory_bound =
             opt_u64(a, "memoryBound")?.unwrap_or(config.memory_bound).clamp(MIN_MEMORY_BOUND, config.memory_max);
@@ -852,19 +864,19 @@ impl Session {
             "argv": argv,
             "tilde": tilde,
             "files": files,
-            "program": { "path": program, "inRoot": facts::in_roots(&program, &config.roots),
-                         "fingerprint": facts::fingerprint(&program) },
+            "program": program_fact(&program, runs.as_deref(), &config.roots),
             "cwd": cwd_fact,
             "env": { "set": env.plain.keys().chain(env.secrets.keys()).collect::<Vec<_>>(),
                      "secrets": env.secrets.values().collect::<Vec<_>>(),
                      "free": env::is_free(&env) },
-            "repo": repo.as_ref().map(|r| json!({ "root": r.root, "reasons": r.reasons })),
+            "repo": repo.as_ref().map(repo_fact),
             // No repository encloses the call, so no repository config runs code: false. null is kept for a fact
             // the host could compute nothing of (PROTOCOL.md).
             "repoConfigRunsCode": repo.as_ref().is_some_and(|r| r.runs_code),
             "paths": paths,
             "credential": credential.as_ref().map(|g| json!({ "provider": g.provider.name, "ports": g.ports,
-                                                              "hosts": g.hosts, "profile": g.provider.profile })),
+                                                              "hosts": g.hosts, "profile": g.provider.profile,
+                                                              "scopeEnforced": g.provider.scope_enforced })),
             "effects": "unknown",
             "mode": "host",
             "sandboxed": sandboxed,
@@ -884,7 +896,7 @@ impl Session {
             id,
             Pending {
                 created: Instant::now(),
-                program,
+                program: runs.unwrap_or(program),
                 argv,
                 cwd,
                 env,
@@ -1277,6 +1289,7 @@ impl Session {
             envmap.insert(g.provider.token_env.into(), token);
             envmap.insert(g.provider.config_env.into(), config_dir.to_string_lossy().into_owned());
             envmap.extend(g.provider.fixed_env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            envmap.extend(credential::GIT_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             // The call's one way out (src/proxy.rs): the profile allows only this port, and the env routes to it. On
             // Linux the proxy is a unix socket bound into the sandbox, which the call's forwarder serves on this port.
             let started = if cfg!(target_os = "linux") {
@@ -1320,6 +1333,15 @@ impl Session {
             } else {
                 ExecScope::Any
             };
+            // Found now, and not at the spawn: what a call since made is held too. A call that writes no root needs none.
+            let kept = if env.write == sandbox::WriteScope::None {
+                Kept::default()
+            } else {
+                match kept::find(&p.config.roots) {
+                    Ok(k) => Kept { missing: listed::find(&p.config.roots).missing(), ..k },
+                    Err(m) => return failed(Fail("SandboxFailed", m)),
+                }
+            };
             let plan = Plan {
                 roots: p.config.roots.clone(),
                 tmp: tmp.clone(),
@@ -1342,6 +1364,7 @@ impl Session {
                 exec,
                 proxy: call_proxy.as_ref().map(|x| x.port),
                 proxy_socket: call_proxy.as_ref().and_then(|x| x.socket.clone()),
+                kept,
             };
             if !self.host.sandbox.can_hold(&plan) {
                 return failed(Fail(
@@ -1754,7 +1777,7 @@ impl Session {
         };
         let rel = put::rel_of(&root, &parent.path, name);
         let full = parent.path.join(name);
-        if put::refused_target(&full, &rel) {
+        if put::refused_target(&full, &rel, &config.roots) {
             return fail("Protected", format!("{rel} is a protected or credential name, which no write may touch"));
         }
         let fd = put::open_parent(&parent.path).map_err(|e| Fail("Failed", e.to_string()))?;
@@ -2084,6 +2107,18 @@ impl Session {
     }
 }
 
+/// `facts.program`: the file the call names and, when that is a launcher, `runs`, the file it stands for. The fingerprint
+/// is the file's that runs, and a program either of whose files lies in a root is in one.
+fn program_fact(program: &Path, runs: Option<&Path>, roots: &[PathBuf]) -> Value {
+    let file = runs.unwrap_or(program);
+    let in_root = facts::in_roots(program, roots) || facts::in_roots(file, roots);
+    let mut v = json!({ "path": program, "inRoot": in_root, "fingerprint": facts::fingerprint(file) });
+    if let Some(r) = runs {
+        v["runs"] = json!(r);
+    }
+    v
+}
+
 /// The `done` event for an ended call. A sandboxed call whose wrapper refused to start its program reports
 /// `SandboxFailed`: the program never ran. `envelope` is the scope the host APPLIED (today's floor when the
 /// worker sent none). `protectedChanged` is what changed among the roots' protected names during the call, `[]` when
@@ -2353,6 +2388,16 @@ fn opt_bool(a: &Map<String, Value>, k: &str) -> Result<Option<bool>, Fail> {
     }
 }
 
+/// The `repo` fact: the work tree, the reasons its config runs code, and its remotes by name, host and canonical
+/// target, or `null` with `remotesWhy` (PROTOCOL.md, "spawn"). No remote URL is ever in it.
+fn repo_fact(r: &gitconfig::RepoConfig) -> Value {
+    match &r.remotes {
+        Ok(list) => json!({ "root": r.root, "reasons": r.reasons,
+            "remotes": list.iter().map(|m| json!({ "name": m.name, "host": m.host, "target": m.target })).collect::<Vec<_>>() }),
+        Err(why) => json!({ "root": r.root, "reasons": r.reasons, "remotes": null, "remotesWhy": why }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2471,8 +2516,10 @@ mod tests {
         let hello = one_call(hub, json!({ "seq": 3, "call": "hello" })).await;
         assert!(hello["value"]["splice"].is_null(), "the splice is a mount's, and a mount is native-only: {hello}");
         assert_eq!(hello["value"]["listing"], json!(false), "the listing is a mount's, so native-only: {hello}");
+        assert_eq!(hello["value"]["basisStrings"], json!(false), "no basis travels over the hub: {hello}");
         let hello = one_call(Transport::Native, json!({ "seq": 4, "call": "hello" })).await;
         assert_eq!(hello["value"]["listing"], json!(true), "{hello}");
+        assert_eq!(hello["value"]["basisStrings"], json!(true), "{hello}");
     }
 
     // --- `/files` in a spawn: the flag that tells the worker it maps, and the one transport it is false for ---
@@ -2584,6 +2631,24 @@ mod tests {
         let mut gone = done.clone();
         gone["listing"] = json!({ "error": { "code": "FolderGone", "message": pad } });
         assert_eq!(too_large(&gone)["error"]["code"], json!("TooLarge"));
+    }
+
+    // --- `facts.program`: the file named, and the file that runs when it is a launcher ---
+
+    #[test]
+    fn a_launchers_fact_names_both_files_and_fingerprints_the_one_that_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let (named, runs) = (d.path().join("named"), d.path().join("dev/runs"));
+        std::fs::create_dir(d.path().join("dev")).unwrap();
+        std::fs::write(&named, "a").unwrap();
+        std::fs::write(&runs, "bb").unwrap();
+        let v = program_fact(&named, None, &[]);
+        assert_eq!(v, json!({ "path": named, "inRoot": false, "fingerprint": facts::fingerprint(&named) }));
+        let v = program_fact(&named, Some(&runs), &[]);
+        let print = facts::fingerprint(&runs);
+        assert_eq!(v, json!({ "path": named, "runs": runs, "inRoot": false, "fingerprint": print }));
+        // A git in a root is the repository's, whatever starts it.
+        assert_eq!(program_fact(&named, Some(&runs), &[d.path().join("dev")])["inRoot"], true);
     }
 
     // --- what counts as the sandbox refusing to start the program ---

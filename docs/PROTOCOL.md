@@ -48,6 +48,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
   "listing": true,                                                  // `done` and `mount`'s answer carry the session folder's `listing` (see "The session folder's listing"); false over the hub; an older host has no such field, and the worker lists with `list`
+  "basisStrings": true,                                             // `dev`, `ino` and `mtimeNs` are decimal strings in a `basis`, a `list` entry and the session folder's `listing` (see "Mounts"); false over the hub, where no basis travels: `mount`, `stat`, `list`, `fetch`, `store`, `remove` and `rename` are all refused there; an older host has no such field and sends numbers
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
   "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
@@ -122,15 +123,16 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "argv": ["git", "diff", "--stat", "HEAD~1"],  // after tilde expansion
   "tilde": [],                                  // always present; one entry per `~` argument, see below
   "files": [],                                  // always present; one entry per `/files` argument mapped, see "`/files` in an argv"
-  "program": { "path": "/usr/bin/git", "inRoot": false,     // argv[0] after PATH lookup, realpath'd
+  "program": { "path": "/usr/bin/git", "inRoot": false,     // argv[0] after PATH lookup, realpath'd; + "runs", see below
                "fingerprint": "16777234:1152921500312187:134512:1760000000123456789" },
   "cwd": { "path": "/Users/me/src/proj", "inRoot": true },  // + "containsSecret" with walkCwd
   "env": { "set": ["LC_ALL"], "secrets": [], "free": true }, // names only; free: every name is on the FREE list
-  "repo": { "root": "/Users/me/src/proj", "reasons": [] },  // null outside a git repository
+  "repo": { "root": "/Users/me/src/proj", "reasons": [],    // null outside a git repository
+            "remotes": [{ "name": "origin", "host": "github.com", "target": "me/proj" }] },  // or null + "remotesWhy"
   "repoConfigRunsCode": false,                  // the repository's own config makes git run a program; false with no repository
   "paths": [{ "arg": 3, "given": "HEAD~1", "path": "/Users/me/src/proj/HEAD~1",
               "inRoot": true, "secret": false, "exists": false }],
-  "credential": null,                           // { provider, ports, profile } when the spawn asked for one and it is honoured
+  "credential": null,                           // { provider, ports, hosts, profile, scopeEnforced } when the spawn asked for one and it is honoured
   "effects": "unknown",                         // from the program manifest once one exists (root F); "unknown" until then
   "mode": "host",
   "sandboxed": true,
@@ -143,6 +145,9 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   "expiresInMs": 1800000 }                      // after this the id is gone and start fails UnknownId
 ```
 
+- **`program.runs`** is the file that runs when `program.path` is macOS's git launcher: the git of the selected developer
+  folder (docs/SANDBOX.md). Absent for every other program. `fingerprint` is then that file's, and `inRoot` is true when
+  either file lies in a root. With no git behind the launcher, `spawn` is `ProgramNotFound`.
 - **`hiddenSecrets`** lists the `.env`, `.env.*`, `.netrc`, `.git-credentials` and `.pgpass` files at the top of each
   root that the sandbox will hold unreadable for this call, minus the ones it names, so a program that reads one without
   naming it (a dotenv loader) and fails with EPERM can be explained: naming the file in a marked path argument re-allows
@@ -201,7 +206,39 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   the host cannot stat, a worktree's `commondir` it cannot read or resolve, or a config or include it cannot read, is
   `true` with the reason. A path a gitfile or a `commondir` file names is shown to at most 256 characters, a cut one
   ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
-  `repo` is `null`: there is no repository config to run. The person's global config is not read.
+  `repo` is `null`: there is no repository config to run. The person's global config is not read. For a `cwd` (or
+  `repoArg`) at or below `modules` or `worktrees` in a `.git`, at any depth, it is `true` with a fixed reason: git may
+  use a repository kept there, and `repo` describes the nearest one with a `.git`. The nearest `.git` counts as the
+  repository only when the host has seen what git asks of one: a `HEAD` that is a ref or an object id, and the
+  directories `objects` and `refs`, those two through `commondir` where there is one. A `.git` that is not a directory,
+  a `HEAD` and a `commondir` are read only when each is a regular file, the first and the last of at most 1 MiB.
+  Anything else, and anything the host could not look at, is `true` with a fixed reason. Git also goes into the folders
+  the repository's index lists as repositories, and into the ones their indexes list, so the config of each is read the
+  same way: the reasons of the first that makes git run a program are given, each as `in <folder>, which git's index
+  lists: <reason>` (`a folder` when its path is not plain characters). An index the host cannot read, or one past the
+  bounds in docs/SANDBOX.md, is `true` with the reason. When the nearest `.git` was not seen, `repo` names the directory
+  that holds that `.git`, `remotes` is `null`, and the host runs no git query of its own there.
+- **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
+  in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
+  is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's
+  PROGRAM_MANIFEST.md, "Resources"). The host knows no manifest; which hosts count is the describer's rule. Read forms:
+  `https://host[:443]/o/r`, `ssh://git@host[:22]/o/r` and `git@host:o/r`, each with an optional `.git`. A repository
+  with no remote is `[]`.
+  - `remotes` is `null` when the host could not tell, and `remotesWhy` says why. Causes:
+    - any `include` or `includeIf`;
+    - a `url.*.insteadOf` or `pushInsteadOf`;
+    - a `remote.<n>.pushurl`;
+    - a `remote.<n>.gh-resolved` whose value is not exactly `base`, or more than one of them on a remote;
+    - a remote with more than one URL;
+    - a remote whose name is not plain characters;
+    - a config it cannot read;
+    - a nearest `.git` in which it saw no repository;
+    - a URL that is longer than 2048 characters, or outside printable ASCII;
+    - a percent-escape, another port, or a path that is not exactly two segments;
+    - a URL that carries any userinfo other than the plain ssh user `git`.
+  - **No remote URL ever leaves the host**, because a URL can hold a token. The URL is not in this fact, not in
+    `remotesWhy` (which names the remote and the cause: "remote origin's URL carries credentials"), and not in any
+    error. A remote whose name is not plain characters is named "a remote".
 - **`env.free`**: every variable the call sets is one of `LANG`, `LC_*`, `TZ`, `NO_COLOR`, `COLUMNS`, or `TERM=dumb`.
 - **`secret`** is the host's name check (`.env`, `*.pem`, `id_*`, `.ssh/`, …; the list is `SECRET_PATTERNS` in
   `src/facts.rs`) on the resolved path and on the path as given.
@@ -324,7 +361,10 @@ one that answers anonymously without saying so:
 - Not over the hub (`CredentialRefused`): only a connection on this machine may send the person's token.
 
 The facts then carry `"credential": { "provider": "github", "ports": [443], "hosts": [<names>], "profile":
-"credentialed:github" }`.
+"credentialed:github", "scopeEnforced": false }`. `scopeEnforced` says whether the credential itself is held to the
+resource a policy allowed. github's is `false`: `gh auth token` is the person's own token, which reaches every
+repository they can write to, so the repository a policy names is decided by the policy and the describer and not
+narrowed on the wire.
 At `start`, after the verdict and before the program runs, the host obtains the token by running the call's own
 resolved binary unconfined with the provider's arguments (`gh auth token --hostname github.com`), in an environment of
 the host's `HOME`, `USER`, `LOGNAME`, the call's `PATH` and the person's own `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`,
@@ -334,7 +374,9 @@ with `SecretUnavailable` and the program never runs. The child gets `GH_TOKEN`, 
 directory under its `$TMPDIR` (none of the person's gh config is read), `GH_PROMPT_DISABLED=1`,
 `GH_NO_UPDATE_NOTIFIER=1` and `GH_TELEMETRY=0`, and the call's proxy in `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`,
 `http_proxy`, `ALL_PROXY` and `all_proxy` (`http://127.0.0.1:<port>`), with `NO_PROXY` and `no_proxy` empty. The token
-never crosses the protocol.
+never crosses the protocol. The child also gets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, which a call
+cannot set: a git it runs reads the repository's own config and no other, so the person's global identity,
+`safe.directory` and URL rewrites do not apply inside a credentialed call.
 
 The host starts a CONNECT proxy for the call on `127.0.0.1:<ephemeral>` (`src/proxy.rs`) and closes it before `done`.
 On Linux the call has no network of its own (`--unshare-net`): the proxy listens on a unix socket bound into the
@@ -356,11 +398,13 @@ reports `"envelope": { "write": …, "exec": "program-only", "profile": "credent
 its verdict. **The host spawns nothing without it.** A second `start` of the same id fails `UnknownId`.
 
 What the host enforces whatever the verdict was: argv executed directly with no shell, git's `core.fsmonitor` off and
-`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config) and its optional locks off, `program.path` executed (so a
-`PATH` change in between cannot swap it), stdin closed, no terminal, a new process group, the scrubbed environment, the
-time limit, the output cap, and the OS sandbox when `sandboxed` was true. If the sandbox then fails to start, the
-call's `done` carries `error: { code: "SandboxFailed" }` and the program never ran; the host never falls back to running
-it unsandboxed.
+`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config), `safe.bareRepository` set to
+`explicit` the same way (from git 2.38: git in a call uses a repository it finds by `.git` or one the argv names, so a
+mirror clone needs `--git-dir`), its optional locks off,
+`program.path` executed, or `program.runs` when it is present (so a `PATH` change in between cannot swap it), stdin
+closed, no terminal, a new process group, the scrubbed environment, the time limit, the output cap, and the OS sandbox
+when `sandboxed` was true. If the sandbox then fails to start, the call's `done` carries
+`error: { code: "SandboxFailed" }` and the program never ran; the host never falls back to running it unsandboxed.
 
 **The optional `envelope` narrows the sandbox further.** The worker sends the narrowest envelope the approved
 description allows; it can only ever NARROW what the host does today, never widen it.
@@ -503,7 +547,7 @@ commit args:  { "id": "p3", "replace": false }                                  
        value: { "id": "p3", "path": "/Users/sb/work/inbox/report.pdf", "rel": "inbox/report.pdf", "size": 48213, "sha256": "<hex>" }
 ```
 
-`put` checks, in order: `size` is at most `hello.put.max` (`TooLarge`); the last component of `path` is a normal name, not empty, `.` or `..`, with no trailing `/` (`BadRequest`); the parent directory exists (`NoParent`; the host never creates a directory) and its realpath lies in a root (`OutsideRoots`, which a `..` or a symlinked directory leading out also gives); the target is not a protected name of its root (`sandbox::protected_rels()`, relative to the root the parent lies in, compared case-insensitively) and does not look like a credential (`Protected`, with no verdict that can allow it, the same names the sandbox keeps a child from writing); the target is not a symlink (`IsSymlink`, whatever it points at) or a directory (`IsDirectory`). `exists` and `existingSize` are the worker's input for "an existing file always asks". The host opens the parent once and holds it as a directory descriptor with the put; every later step goes through it, so a path component swapped for a symlink afterwards cannot redirect the write: the bytes land in the original directory, wherever it has been renamed to.
+`put` checks, in order: `size` is at most `hello.put.max` (`TooLarge`); the last component of `path` is a normal name, not empty, `.` or `..`, with no trailing `/` (`BadRequest`); the parent directory exists (`NoParent`; the host never creates a directory) and its realpath lies in a root (`OutsideRoots`, which a `..` or a symlinked directory leading out also gives); the target is not a protected name of its root (`sandbox::protected_rels()`, and `.git` itself whether or not it is a directory; relative to the root the parent lies in, compared case-insensitively) and does not look like a credential (`Protected`, with no verdict that can allow it, the same names the sandbox keeps a child from writing); the target is not a symlink (`IsSymlink`, whatever it points at) or a directory (`IsDirectory`). `exists` and `existingSize` are the worker's input for "an existing file always asks". The host opens the parent once and holds it as a directory descriptor with the put; every later step goes through it, so a path component swapped for a symlink afterwards cannot redirect the write: the bytes land in the original directory, wherever it has been renamed to.
 
 `write` appends one chunk of at most 512 KiB (the limit of `read`). `offset` must equal the bytes received so far, so a gap, a repeat, a chunk over the cap, bytes past the declared `size` and a malformed `bytes` are `BadRequest`, and the message of an offset error names the expected one. The first chunk creates a temp file `.wmlhost-put-<id>-<random>` in the parent through the held descriptor (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`, so no other user reads or writes it while it is staged). A put of `size: 0` needs no chunk.
 
@@ -534,10 +578,10 @@ stat    args:  { "session": "chat-7f", "mount": "m4", "path": "src/a.rs" }      
         value: { "mount": "m4", "path": "src/a.rs", "inMount": true, "mode": "rw", "secret": false, "protected": false,
                  "kind": "file", "exists": true, "inUploads": false, "inAttached": false,
                  "ignored": false, "gitUndoable": true, "hardLinked": false,
-                 "basis": { "dev": 16777234, "ino": 8812345, "size": 912, "mtimeNs": 1760000000123456789, "sha256": "<hex>" } }
+                 "basis": { "dev": "16777234", "ino": "8812345", "size": 912, "mtimeNs": "1760000000123456789", "sha256": "<hex>" } }
 list    args:  { "session": "…", "mount": "m4", "path": "src", "offset": 0, "limit": 2000 }       // offset, limit optional
         value: { "mount": "m4", "path": "src", "total": 2, "more": false,
-                 "entries": [{ "name": "a.rs", "kind": "file", "size": 912, "mtimeNs": 1760000000123456789 }] }
+                 "entries": [{ "name": "a.rs", "kind": "file", "size": 912, "mtimeNs": "1760000000123456789" }] }
 fetch   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "basis": { … },
                  "offset": 0, "length": 524288, "cap": 67108864 }                  // offset, length, cap optional
         value: { "mount": "m4", "path": "src/a.rs", "offset": 0, "size": 912, "eof": true, "data": { "$bytes": "<base64>" } }
@@ -635,9 +679,10 @@ remade one included.
   git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
   work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
   `/sub/window-ml-files/` for one at `sub`. It is best effort and never fails the mount. No line is written outside a
-  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when there is no
-  `info/` (never created, so a gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not
-  a writable regular file of at most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
+  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when the host saw no
+  repository in the nearest `.git` ("spawn", `repoConfigRunsCode`); when there is no `info/` (never created, so a
+  gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not a writable regular file of at
+  most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
   `info/exclude` in an existing `info/` is created (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0644). A remount never writes the
   line, even after the person removed it.
 
@@ -647,7 +692,7 @@ the program exited and before `done` is sent. No other call or event carries it.
 
 ```jsonc
 "listing": { "entries": [{ "path": "attached/h1/q3.csv", "kind": "file", "size": 912,
-                           "mtimeNs": 1760000000123456789, "dev": 16777234, "ino": 8812345 }],
+                           "mtimeNs": "1760000000123456789", "dev": "16777234", "ino": "8812345" }],
              "truncated": false }                    // or true, with "truncatedBy": "entries" | "bytes"
 "listing": { "error": { "code": "FolderGone", "message": "…" } }    // the folder could not be opened
 ```
@@ -718,11 +763,19 @@ would run as code. `hardLinked` is `st_nlink > 1` of a regular file. `ignored` i
 the worker judges on, and is `null` for anything but a regular file:
 
 ```jsonc
-{ "dev": 16777234, "ino": 8812345, "size": 912, "mtimeNs": 1760000000123456789, "sha256": "<hex>" }
+{ "dev": "16777234", "ino": "8812345", "size": 912, "mtimeNs": "1760000000123456789", "sha256": "<hex>" }
 ```
 
 `sha256` is present only for a file of at most 1 MiB (`DIFF_CAP`), hashed from the same descriptor the other fields
 came from; past it the basis is identity, size and time alone. The worker sends the basis back as it got it.
+
+`dev`, `ino` and `mtimeNs` are 64-bit integers written as decimal strings, here and wherever an entry carries them
+(`list`, the session folder's `listing`): a JavaScript number holds every integer only up to 2^53, and `mtimeNs` is
+past it for any file changed since 1970-04-15. `size` is a number. In a basis sent back, a string is 1 to 20 digits,
+with a `-` before them allowed for `mtimeNs` alone, and anything else is `BadRequest`: a blank, a `+`, an exponent, a
+fraction, a zero before another digit, `-0`, a value past 64 bits. A JSON integer is accepted for the three as well; a
+JSON number with a fraction or an exponent (`1.8e18`) is `BadRequest`. Either is compared exactly, so a number that was
+rounded on the way is `ChangedSinceJudged`.
 
 **`list`** is one page of the directory's entries, sorted bytewise by name, `.` and `..` left out. `limit` is clamped to
 1..=2000 and defaults to 2000, `offset` defaults to 0 and `more` says entries remain past the page. An entry is
@@ -989,14 +1042,27 @@ malformed. An ABSENT `envelope` on `done` means an older host; the extension tre
 `protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each
 `{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
 host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
-(`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/hooks` and each entry of `.git/hooks`,
-by type, inode, size, mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created`
-(and `.git/hooks` `modified`). It is reported for every call, sandboxed or not, and never reverted. It says what changed
-DURING the call, not BY it: two calls in one root both see either's change. A nested repository's hooks are not read.
-ABSENT means an older host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name;
-past that a new hook is not named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256
-changes and at most 512 KiB of JSON, with `"protectedChangedTruncated": true` when it was cut (absent: complete). The
-bound, not the fallback below, is what keeps a `done` under the native limit (docs/SANDBOX.md).
+(`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
+`.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
+mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
+`modified`). `config`, `commondir`, `config.worktree` and `hooks` of every other repository git reads for a root,
+wherever it lies in the roots (docs/SANDBOX.md), are recorded and compared the same way, by those names alone: a new
+hook there shows as its `hooks` `modified`. Where a call leaves a repository among another one's branches without git's
+shape, each `HEAD`, `objects` or `refs` that it had at `start` and no longer has is listed as `removed`, though it is
+not a held name, and the repository's own names are not held until it has that shape again. Git's shape is all three
+names, the last two as directories, or beside a `commondir` a `HEAD` alone. A name that is of another kind at `done`, a
+file where a directory was, counts as no longer there. A `HEAD` put back outside a call is not reported. The list is
+there for every call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls
+in one root both see either's change. The folders that the index of the repository around a root lists as repositories,
+and the ones their own indexes list, are read the same way where they lie in the root: a folder's `.git` where it is not
+a directory, the four names in the directory it leads to, and each hook there that is not a `.sample` (at most 256 over
+all of them; past that the list is marked cut). A folder listed only at `done` has each of these names that exists as
+`created`, whenever it was made. A repository in a subfolder that no index lists is not read. ABSENT means an older
+host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not
+named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512 KiB of
+JSON, with `"protectedChangedTruncated": true` when it was cut, or when the repositories or an index could not all be
+read at `done` (absent: complete). The bound, not the fallback below, is what keeps a `done` under the native limit
+(docs/SANDBOX.md).
 
 `diff` is what changed in the call's repository during the call (window-ml's FILE_ATTACHMENTS.md, H13). The
 repository is the cwd's, or the one `repoArg` names. A `pipe` snapshots only its first stage's repository: a later
@@ -1077,9 +1143,9 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `BadRequest` | malformed message, unknown call, a field of the wrong type; `mount`: an `uploads` that is not `window-ml-files/<name>`, or `create` without one |
 | `NotConfigured` | `spawn`, `glob` or `mount` before `configure` |
 | `BadRoot` | a root that is not an absolute existing directory, or is `/` |
-| `ProgramNotFound` | `argv[0]` not found on `PATH`, or not an executable file |
+| `ProgramNotFound` | `argv[0]` not found on `PATH`, or not an executable file; or macOS's git launcher with no git behind it |
 | `CwdOutsideRoots` | `cwd` (of `spawn`, `glob` or `put`) missing, not a directory, or resolving outside every root. The message tells them apart (`… does not exist`, `… is not a directory`) only for an absolute, `..`-free path whose nearest existing ancestor, with symlinks resolved, is a directory inside a root; any other path gets `… is not a directory inside a root`, so the message is no oracle for paths outside the roots |
-| `EnvRefused` | an `env` name on the denylist (`src/env.rs`), which includes every `GH_*`, `GITHUB_*`, `SSL_CERT_*` and `*_PROXY` (any case) |
+| `EnvRefused` | an `env` name on the denylist (`src/env.rs`), which includes every `GH_*`, `GITHUB_*`, `SSL_CERT_*` and `*_PROXY` (any case), `GITPERLLIB` (any case), and every `GIT_*` (any case) but `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `GIT_COMMITTER_DATE` and `GIT_TERMINAL_PROMPT` |
 | `CredentialRefused` | `spawn`: a `credential` the host does not honour: an unknown provider, a manifest hash it did not pin or whose manifest names no such credential, another program, or the hub transport |
 | `SecretUnavailable` | an `env` handle the host's store does not hold; `start`/`pipe` of a credentialed call whose provider gave no token |
 | `Unsupported` | `mode: "container"` this version |
@@ -1096,7 +1162,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `OutsideRoots` | `put`: the parent directory's realpath is in no root |
 | `IsSymlink` | `put`/`commit`: the target is a symbolic link; a mount call: a symlink on the path or as the file operated on |
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
-| `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
+| `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.git/modules/<name>/config`, `.bashrc`, …) or of a repository git reads for a root, or looks like a credential; `store`/`remove`/`rename`: the same protected names, or any path with a `.git` component |
 | `Exists` | `commit` without `replace`: a file is at the target now; an attach `store`: something is at `attached/<handle>/<name>`; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
 | `NameRewritten` | `mount` with `uploads`: the read-back of `window-ml-files/` shows the session's folder, or after a create its marker, under other bytes than asked; a create removes what it made first, a remount writes nothing |
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |

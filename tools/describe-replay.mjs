@@ -29,7 +29,7 @@ const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "vecto
 // Every program with a manifest: a new one is replayed without editing this file (and moves EXPECT with the Rust test).
 const PROGRAMS = fs.readdirSync(path.join(DIR, "manifests")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort();
 // The counts tests/manifest_vectors.rs asserts: a vector change moves them there and here together.
-const EXPECT = { calls: 507, flavoured: 25, resolved: 324, shapes: 8 };
+const EXPECT = { calls: 530, flavoured: 25, resolved: 334, shapes: 8 };
 const load = (kind, name) => JSON.parse(fs.readFileSync(path.join(DIR, kind, `${name}.json`), "utf8"));
 
 const mod = await WebAssembly.compile(fs.readFileSync(wasmFile));

@@ -6,15 +6,15 @@ use std::path::Path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use window_ml_host::manifest::{
-    Direction, Flavour, Manifest, Network, ProgramEffect, describe_call, describe_call_as, describe_pre, harden_argv,
-    in_range,
+    Direction, Flavour, Manifest, Network, ProgramEffect, ResourceSource, Role, describe_call, describe_call_as,
+    describe_pre, harden_argv, in_range,
 };
 
 // --- program manifest vectors ---
 
-const PROGRAMS: [&str; 17] = [
-    "awk", "cat", "cp", "find", "gh", "git", "head", "jq", "ls", "mv", "rg", "rm", "rmdir", "sed", "tail", "unlink",
-    "wc",
+const PROGRAMS: [&str; 18] = [
+    "awk", "cat", "cp", "find", "gh", "git", "head", "jq", "ls", "mv", "pwd", "rg", "rm", "rmdir", "sed", "tail",
+    "unlink", "wc",
 ];
 
 fn dir() -> std::path::PathBuf {
@@ -52,7 +52,7 @@ fn every_vector_call_describes_as_recorded() {
             assert_eq!(json!(harden_argv(&argv, &d)), c["hardened"], "hardened: {who}");
         }
     }
-    assert_eq!(total, 507);
+    assert_eq!(total, 530);
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn every_flavoured_call_describes_as_recorded_under_its_flavour() {
 }
 
 #[test]
-fn all_seventeen_programs_have_a_manifest_and_a_calls_file() {
+fn every_program_has_a_manifest_and_a_calls_file() {
     let mut names: Vec<String> = fs::read_dir(dir().join("manifests"))
         .unwrap()
         .map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().into_owned())
@@ -108,7 +108,7 @@ fn all_seventeen_programs_have_a_manifest_and_a_calls_file() {
 
 /// The copy's hash, held by window-ml's `tests/program-manifest.test.mjs` too: a change to a manifest or call fixture
 /// on either side fails both suites until the copy and both pins move together.
-const VECTOR_PIN: &str = "638c08748c5299f8b4a5b47bed8dd1d81a06826232a203fd4e7d47a7c90e712b";
+const VECTOR_PIN: &str = "abb0cf8bb4b576e54826a11273967f278eaf37e3f75d95effdfcbdd1d03555bf";
 
 /// The agreed input (lanes 10 and 11, 2026-10-21): every `calls/*.json`, `flavoured/*.json`, `manifests/*.json`,
 /// `resolved/*.json` and `scanners/*.json` by that name, sorted bytewise, one `<sha256 of the raw bytes>  <name>\n` line each (shasum's format), and the sha256 of
@@ -156,7 +156,7 @@ fn every_resolved_row_has_the_recorded_description_before_resolution() {
             assert_eq!(serde_json::to_value(&terms).unwrap(), c["pre"], "pre: {program}: {argv:?}");
         }
     }
-    assert_eq!(total, 324);
+    assert_eq!(total, 334);
 }
 
 /// The manifest shapes window-ml's validator accepts beyond the shipped ones: an entrypoint script tool (no version),
@@ -238,7 +238,7 @@ fn in_range_matches_the_reference_cases() {
 
 // --- the effect vocabulary, enumerated ---
 
-/// Every recorded call's effects across the fifteen programs: `None` for the top element (`"unknown"`).
+/// Every recorded call's effects across every program: `None` for the top element (`"unknown"`).
 fn recorded_effects() -> Vec<Option<Vec<String>>> {
     let mut out = Vec::new();
     for program in PROGRAMS {
@@ -266,6 +266,7 @@ fn shows(term: &ProgramEffect, effects: &Option<Vec<String>>) -> bool {
             Direction::Read => has("read:net:") && !has("write:net:"),
             Direction::Write => has("write:net:") && !has("read:net:"),
         },
+        ProgramEffect::Resource(t) => has(if t.op == Role::Read { "read:api:" } else { "write:api:" }),
     }
 }
 
@@ -281,11 +282,14 @@ fn every_effect_term_the_host_reads_is_exercised_by_a_vector() {
     let recorded = recorded_effects();
     // No vector manifest says `{"network": {"direction": "write"}}`: none of the fifteen programs only sends. It is held
     // by `a_change_only_network_term_describes_as_a_write` below until window-ml's vectors gain one.
-    let without_vector = [ProgramEffect::Network(Network { direction: Some(Direction::Write) })];
+    // No vector manifest declares `resources` yet either; the resource rows below hold those two terms.
+    let no_vector = |t: &ProgramEffect| {
+        matches!(t, ProgramEffect::Network(Network { direction: Some(Direction::Write) }) | ProgramEffect::Resource(_))
+    };
     for term in ProgramEffect::ALL {
         let seen = recorded.iter().any(|e| shows(&term, e));
-        if without_vector.contains(&term) {
-            assert!(!seen, "{term:?} now has a vector: drop it from without_vector");
+        if no_vector(&term) {
+            assert!(!seen, "{term:?} now has a vector: drop it from no_vector");
         } else {
             assert!(seen, "no vector call exercises {term:?}");
         }
@@ -350,6 +354,135 @@ fn an_unknown_effect_word_fails_to_parse() {
     assert!(serde_json::from_value::<Manifest>(ok).is_ok());
 }
 
+// --- resources: what a call acts on beyond the filesystem (window-ml PROGRAM_MANIFEST.md "Resources") ---
+
+/// The spec's own example, on `cat`'s manifest: a `repo` resource named by a flag, an operand and the cwd's remotes.
+fn with_resources() -> serde_json::Value {
+    let mut m = load("manifests", "cat");
+    m["resources"] = json!({ "repo": {
+        "pattern": "^[a-z0-9-]{1,39}/[a-z0-9._-]{1,100}$",
+        "from": [
+            { "flag": ["-R", "--repo"] },
+            { "operand": { "pattern": "^https://github\\.com/([^/]+/[^/]+)/(?:pull|issues)/\\d+$" } },
+            { "cwd": { "gitRemote": { "hosts": ["github.com"] } } }
+        ]
+    } });
+    m["command"]["effects"] = json!([{ "resource": "repo", "family": "pr.merge", "op": "write" }]);
+    m["command"]["flags"]["--view"] = json!({ "effects": [{ "resource": "repo", "family": "pr.view", "op": "read" }] });
+    m
+}
+
+#[test]
+fn a_manifest_reads_its_resources_and_a_call_names_them_unresolved() {
+    let m: Manifest = serde_json::from_value(with_resources()).unwrap();
+    let repo = m.resources.as_ref().unwrap().get("repo").unwrap();
+    assert_eq!(repo.from.len(), 3);
+    assert_eq!(repo.from[0], ResourceSource::Flag(vec!["-R".into(), "--repo".into()]));
+    let d = describe_call(&argv(&["cat"]), &m, None, &[]);
+    assert_eq!(d.effects.to_json(), json!(["write:api:repo:pr.merge:?"]));
+    // Two families on one resource stay two effects.
+    let d = describe_call(&argv(&["cat", "--view"]), &m, None, &[]);
+    assert_eq!(d.effects.to_json(), json!(["read:api:repo:pr.view:?", "write:api:repo:pr.merge:?"]));
+}
+
+/// The error names what is wrong in an effect, whichever form it was written in.
+#[test]
+fn a_term_that_does_not_parse_is_named_in_the_error() {
+    let words = "expected one of `read`, `write`, `write-names`, `runs-code`, `unknown`, `network`";
+    for (term, want) in [
+        (json!("write-everything"), format!("unknown variant `write-everything`, {words}")),
+        (json!({ "disk": {} }), format!("unknown variant `disk`, {words}")),
+        (json!({ "network": { "to": "x" } }), "unknown field `to`, expected `direction`".to_string()),
+        (json!({ "resource": "repo", "family": "a" }), "missing field `op`".to_string()),
+        (
+            json!({ "resource": "repo", "family": "a", "op": "read", "target": "o/r" }),
+            "unknown field `target`, expected one of `resource`, `family`, `op`".to_string(),
+        ),
+    ] {
+        let mut m = with_resources();
+        m["command"]["effects"] = json!([term]);
+        let e = serde_json::from_value::<Manifest>(m).expect_err(&want).to_string();
+        assert!(e.contains(&want), "{term}: {e}");
+    }
+}
+
+#[test]
+fn a_resource_with_an_unknown_missing_or_doubled_member_fails_to_parse() {
+    type Edit = fn(&mut serde_json::Value);
+    let rows: [(&str, Edit); 12] = [
+        ("kind: extra", |m| m["resources"]["repo"]["enforced"] = json!(true)),
+        ("kind: no pattern", |m| drop(m["resources"]["repo"].as_object_mut().unwrap().remove("pattern"))),
+        ("kind: no from", |m| drop(m["resources"]["repo"].as_object_mut().unwrap().remove("from"))),
+        ("source: unknown", |m| m["resources"]["repo"]["from"][0] = json!({ "env": ["GH_REPO"] })),
+        ("source: two in one", |m| m["resources"]["repo"]["from"][0]["operand"] = json!({ "pattern": "x" })),
+        ("operand: extra", |m| m["resources"]["repo"]["from"][1]["operand"]["group"] = json!(2)),
+        ("cwd: extra", |m| m["resources"]["repo"]["from"][2]["cwd"]["file"] = json!("x")),
+        ("gitRemote: extra", |m| m["resources"]["repo"]["from"][2]["cwd"]["gitRemote"]["name"] = json!("origin")),
+        ("term: extra", |m| m["command"]["effects"][0]["target"] = json!("o/r")),
+        ("term: beside network", |m| m["command"]["effects"][0]["network"] = json!({})),
+        ("term: no family", |m| drop(m["command"]["effects"][0].as_object_mut().unwrap().remove("family"))),
+        ("term: another op", |m| m["command"]["effects"][0]["op"] = json!("both")),
+    ];
+    for (name, edit) in rows {
+        let mut m = with_resources();
+        edit(&mut m);
+        assert!(serde_json::from_value::<Manifest>(m).is_err(), "{name}");
+    }
+}
+
+/// An effect key joins them with `:`, so `a` with family `b:c` and `a:b` with family `c` would share one.
+#[test]
+fn a_resource_name_or_family_with_a_colon_is_refused() {
+    let refused = |m: serde_json::Value, why: &str| {
+        let e = serde_json::from_value::<Manifest>(m).expect_err(why).to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    let mut m = with_resources();
+    m["command"]["effects"][0]["family"] = json!("pr:merge");
+    refused(m, "the family \"pr:merge\" holds a `:`");
+    let mut m = with_resources();
+    m["command"]["flags"]["--view"]["effects"][0]["family"] = json!("pr:view");
+    refused(m, "the family \"pr:view\" holds a `:`");
+    // Declared, and named by an effect or not.
+    let mut m = with_resources();
+    m["resources"]["a:b"] = m["resources"]["repo"].clone();
+    refused(m.clone(), "the resource name \"a:b\" holds a `:`");
+    m["command"]["effects"][0]["resource"] = json!("a:b");
+    refused(m, "the resource name \"a:b\" holds a `:`");
+}
+
+#[test]
+fn an_effect_naming_an_undeclared_resource_is_refused_wherever_it_sits() {
+    let term = json!([{ "resource": "gist", "family": "edit", "op": "write" }]);
+    let refused = |m: serde_json::Value, at: &str| {
+        let e = serde_json::from_value::<Manifest>(m).expect_err(at).to_string();
+        assert!(e.contains("\"gist\", which the manifest does not declare"), "{at}: {e}");
+    };
+    let mut m = with_resources();
+    m["command"]["effects"] = term.clone();
+    refused(m, "command");
+    let mut m = with_resources();
+    m["command"]["flags"]["--view"]["effects"] = term.clone();
+    refused(m, "flag");
+    let mut m = with_resources();
+    m["command"]["subcommands"] = json!({ "a": { "effects": [], "paths": "none", "flags": {},
+        "subcommands": { "b": { "effects": term.clone(), "paths": "none", "flags": {} } } } });
+    refused(m, "nested subcommand");
+    let mut m = load("manifests", "find");
+    m["resources"] = with_resources()["resources"].clone();
+    m["command"]["primaries"]["-newer"]["effects"] = term.clone();
+    refused(m, "primary");
+    for flavour in ["gnu", "bsd"] {
+        let mut m = flavoured_json();
+        m["command"]["flavour"][flavour]["flags"]["--gist"] = json!({ "effects": term.clone() });
+        refused(m, flavour);
+    }
+    // With no `resources` at all, every name is undeclared.
+    let mut m = with_resources();
+    m.as_object_mut().unwrap().remove("resources");
+    assert!(serde_json::from_value::<Manifest>(m).is_err());
+}
+
 // --- flavours: what each implementation adds (window-ml PROGRAM_MANIFEST.md "Flavours", ruled 2026-11-17) ---
 
 fn args(a: &[&str]) -> Vec<String> {
@@ -397,7 +530,7 @@ fn a_manifest_without_flavours_describes_every_vector_identically_whatever_the_f
             }
         }
     }
-    assert_eq!(plain, 15);
+    assert_eq!(plain, 16);
 }
 
 /// One flavour row: argv, the flavour, whether it is described, and the path operands when it is.

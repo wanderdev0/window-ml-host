@@ -22,8 +22,16 @@ fn write_files(root: &Path, files: &[(&str, &[u8])]) {
     }
 }
 
+/// What git asks of a repository's directory, and no config: `objects`, `refs` and a `HEAD` that reads as one.
+fn make_git_dir(git_dir: &Path) {
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(git_dir.join(d)).unwrap();
+    }
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
 fn repo_at(root: &Path, cfg: &[u8], files: &[(&str, &[u8])]) {
-    std::fs::create_dir_all(root.join(".git")).unwrap();
+    make_git_dir(&root.join(".git"));
     std::fs::write(root.join(".git/config"), cfg).unwrap();
     write_files(root, files);
 }
@@ -510,7 +518,7 @@ fn a_fifo_config_or_include_never_blocks_the_call() {
 
     let d2 = tempfile::tempdir().unwrap();
     let root2 = d2.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root2.join(".git")).unwrap();
+    make_git_dir(&root2.join(".git"));
     assert!(Command::new("mkfifo").arg(root2.join(".git/config")).status().unwrap().success());
     let got2 = inspect_within(&root2);
 
@@ -882,4 +890,232 @@ fn every_alias_in_a_repository_config_asks() {
     asks_any(&runs_of("[alias.sub]\n\tcommand = status\n"));
     asks_any(&runs_of("[ALIAS]\n\tst = status\n"));
     asks_any(&runs_of("[Alias \"sub\"]\n\tCOMMAND = status\n"));
+}
+
+// --- the nearest `.git` counts as the repository only when the host has seen one in it ---
+
+/// The fixed reason for a nearest `.git` in which the host saw no repository (docs/PROTOCOL.md, "spawn").
+const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
+
+/// A clean config naming a remote: a `.git` the host did not see as a repository still asks, names no git directory
+/// and reports no remote.
+const REMOTE_CFG: &[u8] = b"[remote \"origin\"]\n\turl = https://github.com/o/r\n";
+
+/// A root holding `.git` with `cfg` (when given) and whatever `shape` puts in the git directory.
+fn dotgit_shaped(cfg: Option<&[u8]>, shape: impl FnOnce(&Path)) -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let g = root.join(".git");
+    std::fs::create_dir_all(&g).unwrap();
+    if let Some(c) = cfg {
+        std::fs::write(g.join("config"), c).unwrap();
+    }
+    shape(&g);
+    (d, root)
+}
+
+/// Asserts the `.git` nearest `r` was not seen as a repository: the call asks, the fixed reason is last, the remotes
+/// are null with it as their why, and no git directory is named.
+fn not_seen(r: &RepoConfig, label: &str) {
+    assert!(r.runs_code, "{label}: expected the repository to ask; reasons: {:?}", r.reasons);
+    assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN), "{label}: {:?}", r.reasons);
+    assert_eq!(r.remotes, Err(NOT_SEEN.to_string()), "{label}: {:?}", r.remotes);
+    assert_eq!(r.git_dir, None, "{label}: a git directory was named: {:?}", r.git_dir);
+    assert_eq!(r.common_dir, None, "{label}: a common directory was named: {:?}", r.common_dir);
+}
+
+/// A named `.git` shape: a boxed function that writes its layout into the git directory.
+type BoxedShape = (&'static str, Box<dyn Fn(&Path)>);
+
+/// A named `.git` shape: a function that writes its layout into the git directory.
+type ShapeFn = (&'static str, fn(&Path));
+
+#[test]
+fn a_nearest_dot_git_without_objects_or_refs_or_a_head_that_reads_as_one_is_not_seen_as_a_repository() {
+    // Control: the same config with what git asks for is a clean repository that reports its remote.
+    let (d, root) = dotgit_shaped(Some(REMOTE_CFG), make_git_dir);
+    let r = inspect_root(&root);
+    assert!(!r.runs_code, "the control asks: {:?}", r.reasons);
+    assert!(r.remotes.as_ref().is_ok_and(|v| v.len() == 1), "the control reports its remote: {:?}", r.remotes);
+    let canonical = root.join(".git").canonicalize().unwrap();
+    assert_eq!((r.git_dir.as_ref(), r.common_dir.as_ref()), (Some(&canonical), Some(&canonical)));
+    drop(d);
+
+    // An empty `.git` directory, with no config at all.
+    let (d, root) = dotgit_shaped(None, |_| {});
+    not_seen(&inspect_root(&root), "empty .git directory");
+    drop(d);
+
+    // Config only, then each of HEAD, objects and refs missing, then HEAD shapes git does not read as a HEAD.
+    let objects_refs = |g: &Path| {
+        for n in ["objects", "refs"] {
+            std::fs::create_dir_all(g.join(n)).unwrap();
+        }
+    };
+    let with_head = |head: Vec<u8>| {
+        move |g: &Path| {
+            make_git_dir(g);
+            std::fs::write(g.join("HEAD"), &head).unwrap();
+        }
+    };
+    let short_id = [b'a'; 39];
+    let long_id = [b'a'; 41];
+    let mut non_hex = [b'a'; 40];
+    non_hex[39] = b'g';
+    let shapes: Vec<BoxedShape> = vec![
+        ("config only", Box::new(|_| {})),
+        ("HEAD missing", Box::new(objects_refs)),
+        (
+            "objects missing",
+            Box::new(|g: &Path| {
+                std::fs::create_dir_all(g.join("refs")).unwrap();
+                std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }),
+        ),
+        (
+            "refs missing",
+            Box::new(|g: &Path| {
+                std::fs::create_dir_all(g.join("objects")).unwrap();
+                std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }),
+        ),
+        ("HEAD empty", Box::new(with_head(b"".to_vec()))),
+        ("HEAD not a ref", Box::new(with_head(b"refs/heads/main\n".to_vec()))),
+        ("HEAD ref outside refs/", Box::new(with_head(b"ref: heads/main\n".to_vec()))),
+        ("HEAD ref: alone", Box::new(with_head(b"ref:\n".to_vec()))),
+        ("HEAD junk", Box::new(with_head(b"junk\n".to_vec()))),
+        ("HEAD short object id", Box::new(with_head(short_id.to_vec()))),
+        ("HEAD long object id", Box::new(with_head(long_id.to_vec()))),
+        ("HEAD object id with a non-hex digit", Box::new(with_head(non_hex.to_vec()))),
+    ];
+    for (label, shape) in shapes {
+        let (d, root) = dotgit_shaped(Some(REMOTE_CFG), &*shape);
+        not_seen(&inspect_root(&root), label);
+        drop(d);
+    }
+    // A HEAD git does accept: a whole object id (sha1) or `ref: refs/...`.
+    for head in ["0123456789abcdef0123456789abcdef01234567\n".to_string(), "ref: refs/heads/main\n".to_string()] {
+        let shape = with_head(head.into_bytes());
+        let (d, root) = dotgit_shaped(Some(REMOTE_CFG), &shape);
+        let r = inspect_root(&root);
+        assert!(!r.runs_code, "a HEAD git reads as one asks: {:?}", r.reasons);
+        assert!(r.remotes.is_ok(), "{:?}", r.remotes);
+        drop(d);
+    }
+
+    // A dangerous key is still named, and the not-seen reason is added last.
+    let (d, root) =
+        dotgit_shaped(Some(b"[core]\nfsmonitor = /x\n[remote \"origin\"]\n\turl = https://github.com/o/r\n"), |_| {});
+    let r = inspect_root(&root);
+    assert_eq!(r.reasons.len(), 2, "{:?}", r.reasons);
+    assert!(r.reasons[0].starts_with("core.fsmonitor runs a program"), "{:?}", r.reasons);
+    assert_eq!(r.reasons[1], NOT_SEEN);
+    assert_eq!(r.remotes, Err(NOT_SEEN.to_string()));
+    drop(d);
+
+    // A gitfile that points nowhere stops git there: its own reason, not the not-seen one.
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(root.join(".git"), "gitdir: ../nowhere\n").unwrap();
+    let r = inspect(&root).unwrap();
+    assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+    assert!(r.reasons[0].contains("which does not resolve"), "{:?}", r.reasons);
+    assert!(!r.reasons.iter().any(|w| w == NOT_SEEN), "{:?}", r.reasons);
+    assert!(r.remotes.is_err(), "{:?}", r.remotes);
+    assert_eq!((r.git_dir, r.common_dir), (None, None));
+    drop(d);
+}
+
+/// A linked worktree reads `objects` and `refs` from the common directory its `commondir` names, and its `HEAD` from
+/// its own git directory; the wrong placement is not a repository the host saw.
+#[test]
+fn a_worktrees_objects_and_refs_are_asked_of_the_common_directory_not_its_own_git_directory() {
+    let build = |objects_in_own: bool| {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let wt = root.join("wt");
+        let gitdir = root.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(root.join(".git/config"), REMOTE_CFG).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let place = if objects_in_own { &gitdir } else { &root.join(".git") };
+        for n in ["objects", "refs"] {
+            std::fs::create_dir_all(place.join(n)).unwrap();
+        }
+        (d, wt, root)
+    };
+    let (d, wt, _root) = build(true);
+    not_seen(&inspect(&wt).unwrap(), "objects and refs only in the worktree's own git dir");
+    drop(d);
+    let (d, wt, root) = build(false);
+    let r = inspect(&wt).unwrap();
+    assert!(!r.runs_code, "the control asks: {:?}", r.reasons);
+    assert!(r.remotes.as_ref().is_ok_and(|v| v.len() == 1), "the control reports its remote: {:?}", r.remotes);
+    assert_eq!(r.common_dir, Some(root.join(".git").canonicalize().unwrap()));
+    drop(d);
+}
+
+#[cfg(unix)]
+#[test]
+fn hostile_head_objects_and_refs_shapes_are_not_seen_as_a_repository() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+    let hostile: Vec<ShapeFn> = vec![
+        ("HEAD as a symlink", |g| {
+            make_git_dir(g);
+            std::fs::remove_file(g.join("HEAD")).unwrap();
+            symlink("refs/heads/main", g.join("HEAD")).unwrap();
+        }),
+        ("HEAD as a directory", |g| {
+            make_git_dir(g);
+            std::fs::remove_file(g.join("HEAD")).unwrap();
+            std::fs::create_dir(g.join("HEAD")).unwrap();
+        }),
+        ("objects as a file", |g| {
+            make_git_dir(g);
+            std::fs::remove_dir(g.join("objects")).unwrap();
+            std::fs::write(g.join("objects"), "x").unwrap();
+        }),
+        ("objects as a dangling link", |g| {
+            make_git_dir(g);
+            std::fs::remove_dir(g.join("objects")).unwrap();
+            symlink("nowhere", g.join("objects")).unwrap();
+        }),
+        ("refs as a file", |g| {
+            make_git_dir(g);
+            std::fs::remove_dir(g.join("refs")).unwrap();
+            std::fs::write(g.join("refs"), "x").unwrap();
+        }),
+        ("refs as a dangling link", |g| {
+            make_git_dir(g);
+            std::fs::remove_dir(g.join("refs")).unwrap();
+            symlink("nowhere", g.join("refs")).unwrap();
+        }),
+    ];
+    for (label, shape) in hostile {
+        let (d, root) = dotgit_shaped(Some(REMOTE_CFG), shape);
+        not_seen(&inspect_root(&root), label);
+        drop(d);
+    }
+    // HEAD as a FIFO is not a regular file and must not block the check.
+    let (d, root) = dotgit_shaped(Some(REMOTE_CFG), |g| {
+        make_git_dir(g);
+        std::fs::remove_file(g.join("HEAD")).unwrap();
+        assert!(Command::new("mkfifo").arg(g.join("HEAD")).status().unwrap().success());
+    });
+    not_seen(&inspect_root(&root), "HEAD as a FIFO");
+    drop(d);
+    // `objects` and `refs` the user may not search: the host could not look at them, so it saw no repository.
+    for name in ["objects", "refs"] {
+        let (d, root) = dotgit_shaped(Some(REMOTE_CFG), make_git_dir);
+        let dir = root.join(".git").join(name);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = inspect(&root);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        not_seen(&r.unwrap(), &format!("{name} without search permission"));
+        drop(d);
+    }
 }

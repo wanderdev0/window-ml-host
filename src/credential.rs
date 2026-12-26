@@ -40,10 +40,23 @@ pub struct Provider {
     pub fixed_env: &'static [(&'static str, &'static str)],
     /// The host's own variables the TOKEN FETCH sees (where the person's program keeps its config); never the call.
     pub fetch_pass: &'static [&'static str],
+    /// Whether the credential itself is held to the call's resource scope (the repository a policy allowed), reported
+    /// as `credential.scopeEnforced`. `false` when the token reaches every resource the person can: the scope is then
+    /// decided by the policy and the describer, and nothing on the wire narrows it.
+    pub scope_enforced: bool,
 }
 
 /// Every provider this host holds.
-pub const PROVIDERS: &[Provider] = &[Provider {
+pub const PROVIDERS: &[Provider] = &[
+    GITHUB,
+    #[cfg(feature = "test-provider")]
+    WMLTARGET,
+];
+
+#[cfg(all(feature = "test-provider", not(debug_assertions)))]
+compile_error!("`test-provider` is for tests: an optimized build must not hold it");
+
+const GITHUB: Provider = Provider {
     name: "github",
     program: "gh",
     ports: &[443],
@@ -61,7 +74,26 @@ pub const PROVIDERS: &[Provider] = &[Provider {
     config_env: "GH_CONFIG_DIR",
     fixed_env: &[("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_TELEMETRY", "0")],
     fetch_pass: &["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN"],
-}];
+    // `gh auth token` is the person's own OAuth token: every repository they can write to.
+    scope_enforced: false,
+};
+
+/// The tests' own provider: its program is tests/bin/wmltarget.rs, and its one host is a name only the proxy of this
+/// build can reach.
+#[cfg(feature = "test-provider")]
+const WMLTARGET: Provider = Provider {
+    name: "wmltarget",
+    program: "wmltarget",
+    ports: &[443],
+    hosts: &["target.test"],
+    profile: "credentialed:wmltarget",
+    token_args: &["print-token"],
+    token_env: "WMLTARGET_TOKEN",
+    config_env: "WMLTARGET_CONFIG_DIR",
+    fixed_env: &[],
+    fetch_pass: &[],
+    scope_enforced: false,
+};
 
 /// The manifests a credential is honoured for: byte copies of window-ml's shipped ones, pinned with the rest of
 /// `vectors/program-manifests/` (`tests/manifest_vectors.rs`). A unit test holds every vector manifest that names a
@@ -72,6 +104,8 @@ pub const PROVIDERS: &[Provider] = &[Provider {
 const PINNED: &[(&str, &[u8])] = &[
     ("gh.json", include_bytes!("../vectors/program-manifests/manifests/gh.json")),
     ("gh.json", include_bytes!("../pinned/gh.v1.json")),
+    #[cfg(feature = "test-provider")]
+    ("wmltarget.json", include_bytes!("../tests/fixtures/manifests/wmltarget.json")),
 ];
 
 /// The variables a credentialed call's proxy URL goes in (every client's spelling), and those emptied so no host is
@@ -217,12 +251,25 @@ fn token_from(b: &[u8]) -> Option<String> {
     (!s.is_empty() && s.len() <= MAX_TOKEN && s.bytes().all(|c| c.is_ascii_graphic())).then(|| s.to_string())
 }
 
+/// What every credentialed call's environment holds for the git its program runs: the repository's own config, which
+/// the host reads for the facts, is the only config file git reads. A call may not set either name (src/env.rs).
+pub const GIT_ENV: &[(&str, &str)] = &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
+
 /// What a credentialed `gh` may exec beside its own chain: `git`, the first on the call's PATH as gh finds it, and from
 /// git's exec path `git` itself (how git runs its own subcommands) and the https remote helpers. Missing pieces are left
 /// out, so a call that runs no git still starts; git over ssh stays impossible (no `ssh`, `~/.ssh` unreadable). A git
 /// for which `in_root` holds is the repository's: none is added, and it is never run here (`--exec-path` runs
 /// unconfined).
 pub fn git_set(path: Option<&str>, in_root: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    git_set_behind(path, in_root, &crate::launcher::behind)
+}
+
+/// [`git_set`] with the lookup of the git a launcher starts given, so a test can answer it.
+fn git_set_behind(
+    path: Option<&str>,
+    in_root: &dyn Fn(&Path) -> bool,
+    behind: &dyn Fn(&Path) -> Option<Result<PathBuf, String>>,
+) -> Vec<PathBuf> {
     let Some(git) = path.and_then(|p| {
         p.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join("git")).find(|c| c.is_file())
     }) else {
@@ -233,6 +280,16 @@ pub fn git_set(path: Option<&str>, in_root: &dyn Fn(&Path) -> bool) -> Vec<PathB
         return vec![];
     }
     let mut out = vec![git.clone()];
+    // The program on PATH may be macOS's launcher, which `gh` starts itself, so it stays in the set; the host asks the
+    // git behind it. With none there, a call that runs git could only start the launcher's install prompt.
+    let git = match behind(&git) {
+        None => git,
+        Some(Ok(real)) if !in_root(&real) => {
+            out.push(real.clone());
+            real
+        }
+        Some(_) => return vec![],
+    };
     let exec_path = Command::new(&git)
         .arg("--exec-path")
         .env_clear()
@@ -333,6 +390,32 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_is_never_run_and_the_git_behind_it_joins_the_set() {
+        use crate::launcher::tests::script;
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let (marker, exec_dir) = (base.join("ran"), base.join("exec"));
+        std::fs::create_dir(&exec_dir).unwrap();
+        std::fs::write(exec_dir.join("git-remote-https"), "").unwrap();
+        let (launcher, real) = (base.join("git"), base.join("real-git"));
+        script(&launcher, &format!("#!/bin/sh\necho > {}\n", marker.display()));
+        script(&real, &format!("#!/bin/sh\necho {}\n", exec_dir.display()));
+        let path = base.to_string_lossy().into_owned();
+        let none = |_: &Path| false;
+        let found = |p: &Path| (p == launcher).then(|| Ok(real.clone()));
+        let want = vec![launcher.clone(), real.clone(), exec_dir.join("git-remote-https")];
+        assert_eq!(git_set_behind(Some(&path), &none, &found), want);
+        let missing = |_: &Path| Some(Err("none".to_string()));
+        assert_eq!(git_set_behind(Some(&path), &none, &missing), Vec::<PathBuf>::new(), "no git behind it");
+        let real_in_root = |p: &Path| p == real;
+        assert_eq!(git_set_behind(Some(&path), &real_in_root, &found), Vec::<PathBuf>::new(), "the repository's");
+        assert!(!marker.exists(), "the launcher was started");
+        // Control: the same file is run when nothing says it is a launcher.
+        git_set_behind(Some(&path), &none, &|_| None);
+        assert!(marker.exists());
+    }
+
+    #[test]
     fn a_git_inside_a_root_is_neither_run_nor_added() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -359,10 +442,8 @@ mod tests {
     }
 
     fn script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("gh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launcher::tests::script(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 

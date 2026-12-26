@@ -28,11 +28,144 @@ pub struct RepoConfig {
     /// The common git directory, resolved: a linked worktree's `commondir`, else the git directory itself. Where git
     /// reads `info/exclude` from. `None` when it could not be found.
     pub common_dir: Option<PathBuf>,
+    /// The repository's remotes as the host parsed them ([`remotes`]), or why none are reported. Never a URL.
+    pub remotes: Result<Vec<Remote>, String>,
+}
+
+/// One remote of the repository a call runs in, as the host parsed its URL: the host name lowercased and the
+/// canonical `owner/repo` (window-ml's PROGRAM_MANIFEST.md, "Resources"). The URL itself never leaves the host: it can
+/// carry a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub host: String,
+    pub target: String,
+}
+
+/// Why a call that starts under a repository's own `modules` or `worktrees` runs code: `safe.bareRepository` leaves git
+/// free to use a repository kept there, and the facts describe the one around it.
+const INSIDE_GIT_DIR: &str =
+    "the call starts inside .git/modules or .git/worktrees, where git may use another repository's config";
+
+/// Whether `dir`, resolved, is `modules` or `worktrees` in a `.git`, or lies below one, anywhere in its path: git's own
+/// test, whatever repository is nearest. The names are compared as the file system does: in any case on macOS.
+fn in_kept_repositories(dir: &Path) -> bool {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let parts: Vec<_> = dir.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    let same = |a: &str, b: &str| if cfg!(target_os = "macos") { a.eq_ignore_ascii_case(b) } else { a == b };
+    parts.windows(2).any(|w| same(&w[0], ".git") && (same(&w[1], "modules") || same(&w[1], "worktrees")))
+}
+
+/// The path a gitfile or a `commondir` file holds, as git reads it: the line ends come off and nothing else, so a name
+/// with a space at either end is that name.
+pub(crate) fn named_path(s: &str) -> &str {
+    s.trim_end_matches(['\n', '\r'])
+}
+
+/// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened.
+pub(crate) fn read_path_file(p: &Path) -> std::io::Result<String> {
+    match std::fs::metadata(p)? {
+        m if !m.is_file() => Err(std::io::Error::other("it is not a regular file")),
+        m if m.len() > MAX_CONFIG_BYTES => Err(std::io::Error::other("it is larger than the host reads")),
+        _ => std::fs::read_to_string(p),
+    }
+}
+
+/// The path the gitfile `dotgit` names, as written there; `None` when it is not a gitfile the host reads.
+pub(crate) fn gitfile_path(dotgit: &Path) -> Option<PathBuf> {
+    let text = read_path_file(dotgit).ok()?;
+    let named = text.strip_prefix("gitdir:")?;
+    Some(PathBuf::from(named_path(named.strip_prefix(' ').unwrap_or(named))))
+}
+
+/// The directory the `commondir` file of `gitdir` names, resolved: where git reads the config, the hooks and the branches
+/// of a linked worktree. `None` when there is no such file, or it names nothing that exists.
+pub(crate) fn common_dir(gitdir: &Path) -> Option<PathBuf> {
+    let text = read_path_file(&gitdir.join("commondir")).ok()?;
+    gitdir.join(named_path(&text)).canonicalize().ok().filter(|d| d.is_dir())
+}
+
+/// Why the nearest `.git` answers for nothing when [`is_seen_repository`] did not see a repository in it.
+const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
+
+/// Whether the host has seen what git asks of a repository: a `HEAD` in `gitdir` that is a ref or an object id, and in
+/// `common` the directories `objects` and `refs`, each open to a search. Anything it could not look at is not seen.
+pub(crate) fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
+    // `x/.` resolves only where `x` is a directory this user may search, which is what git needs of the two.
+    let dir = |n: &str| std::fs::metadata(common.join(n).join(".")).is_ok_and(|m| m.is_dir());
+    reads_as_head(&gitdir.join("HEAD")) && dir("objects") && dir("refs")
+}
+
+/// Whether the file `head` starts as git's `HEAD` does: `ref:` and a name under `refs/`, or a whole object id. A
+/// symlink is not read, and nothing but a regular file is opened.
+fn reads_as_head(head: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(head).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut start = Vec::new();
+    // Git reads as much, so a name past it is not one to git either.
+    if !std::fs::File::open(head).is_ok_and(|f| f.take(255).read_to_end(&mut start).is_ok()) {
+        return false;
+    }
+    if let Some(name) = start.strip_prefix(b"ref:") {
+        // The blanks git skips here, a form feed not among them.
+        let blanks = name.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count();
+        return name[blanks..].starts_with(b"refs/");
+    }
+    let id = start.trim_ascii_end();
+    matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// What the repository's own config says of its index: the length of an object id in bytes, and the work tree the names
+/// in it are of when it is not the folder of the `.git`. The keys are git's (`extensions.objectFormat`,
+/// `extensions.worktreeConfig`, `core.worktree`), read where git reads them; an include is not followed. `None` when a
+/// config cannot be read, or one of the last two has a value that is none to git or to the host.
+pub(crate) fn index_facts(gitdir: &Path, common: &Path) -> Option<(usize, Option<PathBuf>)> {
+    let read = |f: PathBuf| match f.try_exists() {
+        Ok(false) => Some(vec![]),
+        Ok(true) => read_config(&f, "").ok(),
+        Err(_) => None,
+    };
+    let last = |of: &[Entry], section: &str, key: &str| {
+        let is = |e: &&Entry| e.section == section && e.subsection.is_none() && e.key == key;
+        of.iter().rfind(is).map(|e| e.value.clone())
+    };
+    let shared = read(common.join("config"))?;
+    let hash = match last(&shared, "extensions", "objectformat") {
+        Some(Some(v)) if v == "sha256" => 32,
+        _ => 20,
+    };
+    let per_worktree = match last(&shared, "extensions", "worktreeconfig") {
+        None => false,
+        Some(v) => git_bool(v.as_deref())?,
+    };
+    let own = if per_worktree { read(gitdir.join("config.worktree"))? } else { vec![] };
+    // Without the extension, git leaves the shared `core.worktree` to the main work tree. A repository with a
+    // `commondir` file is another one, whatever the file names.
+    let is_shared = per_worktree || gitdir.join("commondir").symlink_metadata().is_err();
+    let work = last(&own, "core", "worktree").or(last(&shared, "core", "worktree").filter(|_| is_shared));
+    match work {
+        None => Some((hash, None)),
+        Some(w) => Some((hash, Some(gitdir.join(w.filter(|w| !w.is_empty())?)))),
+    }
+}
+
+/// The boolean git reads from a value: `None` (a bare key) is true and an empty one false. `None` for a value that is
+/// none, and for a number in a form the host does not read (`0x0`, `0k`).
+fn git_bool(value: Option<&str>) -> Option<bool> {
+    let Some(v) = value else { return Some(true) };
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "" | "false" | "no" | "off" => Some(false),
+        n => git_int(n).map(|n| n != 0),
+    }
 }
 
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
 /// is in no repository, which the caller reports as runs-no-code: so only a `.git` that is certainly absent (NotFound)
-/// is passed over, and one that cannot be read is a repository whose config runs code.
+/// is passed over, and one that cannot be read is a repository whose config runs code. So is one the host did not see
+/// a repository in: git may pass over it and use one further up, which the host does not go looking for.
 pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     let (root, dotgit, md) = dir.ancestors().find_map(|a| {
         let p = a.join(".git");
@@ -41,11 +174,21 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             md => Some((a.to_path_buf(), p, md)),
         }
     })?;
-    let mut r = RepoConfig { root: root.clone(), runs_code: false, reasons: vec![], git_dir: None, common_dir: None };
+    let mut r = RepoConfig {
+        root: root.clone(),
+        runs_code: false,
+        reasons: vec![],
+        git_dir: None,
+        common_dir: None,
+        remotes: Err("the repository's config could not be read".into()),
+    };
     let mut flag = |why: String| {
         r.runs_code = true;
         r.reasons.push(why);
     };
+    if in_kept_repositories(dir) {
+        flag(INSIDE_GIT_DIR.into());
+    }
     let md = match md {
         Ok(md) => md,
         Err(e) => {
@@ -58,14 +201,14 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         return Some(r);
     } else if md.is_dir() {
         dotgit.clone()
+    } else if !md.is_file() {
+        flag(NOT_SEEN.into());
+        r.remotes = Err(NOT_SEEN.into());
+        return Some(r);
     } else {
         // A gitfile (`gitdir: <path>`): a worktree or a submodule.
-        match std::fs::read_to_string(&dotgit)
-            .ok()
-            .and_then(|s| s.strip_prefix("gitdir:").map(|p| p.trim().to_string()))
-        {
+        match gitfile_path(&dotgit) {
             Some(p) => {
-                let p = PathBuf::from(p);
                 let p = if p.is_absolute() { p } else { root.join(p) };
                 match p.canonicalize() {
                     Ok(c) => c,
@@ -84,14 +227,16 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     // A linked worktree keeps its shared config in the common dir, and may have its own config.worktree.
     // Only a `commondir` that is NotFound (a main worktree) falls back to the gitdir; one that cannot be read or does
     // not resolve would skip the shared config and report false, so it is runs-code with the reason.
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+    let common = match read_path_file(&gitdir.join("commondir")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
         Err(e) => {
             flag(format!("{} cannot be read: {e}", gitdir.join("commondir").display()));
+            flag(NOT_SEEN.into());
+            r.remotes = Err(NOT_SEEN.into());
             return Some(r);
         }
         Ok(c) => {
-            let c = PathBuf::from(c.trim());
+            let c = PathBuf::from(named_path(&c));
             let c = if c.is_absolute() { c } else { gitdir.join(c) };
             match c.canonicalize() {
                 Ok(c) => c,
@@ -113,9 +258,173 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
             scan_file(&f, &trusted, &mut chain, &mut reads, &mut flag);
         }
     }
+    if !is_seen_repository(&gitdir, &common) {
+        flag(NOT_SEEN.into());
+        r.remotes = Err(NOT_SEEN.into());
+        return Some(r);
+    }
     r.git_dir = git_dir;
     r.common_dir = common.canonicalize().ok();
+    r.remotes = remotes(&[common.join("config"), gitdir.join("config.worktree")]);
     Some(r)
+}
+
+/// The longest remote URL the host parses; a longer one makes the fact `null`.
+const MAX_URL: usize = 2048;
+
+/// The remotes the repository's own config files name, each parsed by [`canonical_remote`], or why there are none to
+/// report. A config whose remote URLs could mean something other than they say is `Err`: an include (followed or
+/// not), a `url.<base>.insteadOf` or `pushInsteadOf`, a `remote.<n>.pushurl`, a `remote.<n>.gh-resolved` that is not
+/// exactly `base` or is given more than once, a remote with no URL or more than one, a URL the host does not read, or a
+/// remote whose name is not plain characters (`is_plain`). Each reason names the remote and the cause, never the URL
+/// or any part of it.
+pub fn remotes(files: &[PathBuf]) -> Result<Vec<Remote>, String> {
+    let mut urls: Vec<(String, Vec<String>)> = Vec::new();
+    let mut resolved: Vec<String> = Vec::new();
+    // Why a file could not be read stays out of the fact: `reasons` already says it, for the call to ask on.
+    let unread = || "the repository's config could not be read".to_string();
+    for f in files {
+        if !f.try_exists().map_err(|_| unread())? {
+            continue;
+        }
+        for e in read_config(f, "the repository's config").map_err(|_| unread())? {
+            match (e.section.as_str(), e.key.as_str(), &e.subsection) {
+                ("include" | "includeif", _, _) => return Err("the repository's config includes another file".into()),
+                ("url", "insteadof" | "pushinsteadof", _) => {
+                    return Err("the repository's config rewrites remote URLs (url.*.insteadOf)".into());
+                }
+                ("remote", "pushurl", Some(n)) => return Err(format!("remote {} has a push URL", shown_name(n))),
+                ("remote", key, Some(n)) if key != "url" => {
+                    if key == "gh-resolved" {
+                        if e.value.as_deref() != Some("base") {
+                            return Err(format!("remote {} has a gh-resolved value other than base", shown_name(n)));
+                        }
+                        if resolved.contains(n) {
+                            return Err(format!("remote {} has more than one gh-resolved value", shown_name(n)));
+                        }
+                        resolved.push(n.clone());
+                    }
+                    if !urls.iter().any(|(m, _)| m == n) {
+                        urls.push((n.clone(), vec![]));
+                    }
+                }
+                ("remote", "url", Some(n)) => {
+                    let v = e.value.clone().unwrap_or_default();
+                    match urls.iter_mut().find(|(m, _)| m == n) {
+                        Some((_, list)) => list.push(v),
+                        None => urls.push((n.clone(), vec![v])),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, list) in urls {
+        if list.is_empty() {
+            // git reads a remote with no URL as its name, so a list without it is not the one git would use.
+            return Err(format!("remote {} has no URL", shown_name(&name)));
+        }
+        if list.len() > 1 {
+            return Err(format!("remote {} has more than one URL", shown_name(&name)));
+        }
+        let (host, target) =
+            canonical_remote(&list[0]).map_err(|cause| format!("remote {}'s URL {cause}", shown_name(&name)))?;
+        if !is_plain(&name) {
+            return Err("a remote's name is not plain characters".into());
+        }
+        out.push(Remote { name, host, target });
+    }
+    Ok(out)
+}
+
+/// A remote's name as a reason may show it: a name of plain characters, else "a remote".
+fn shown_name(n: &str) -> String {
+    if is_plain(n) { n.to_string() } else { "a remote".into() }
+}
+
+/// Parses a remote URL to `(host, owner/repo)`, both lowercased, the repo's trailing `.git` stripped, or the cause it
+/// is not read (PROGRAM_MANIFEST.md, "Resources", the canonical target). The forms read: `https://host[:443]/o/r[.git][/]`,
+/// `ssh://git@host[:22]/o/r[.git]` and `git@host:o/r[.git]`. Any userinfo other than the plain ssh user `git` is
+/// refused, as is a percent-escape, a character outside printable ASCII, another port, and a path that is not exactly
+/// two segments. The cause never quotes the URL.
+pub fn canonical_remote(url: &str) -> Result<(String, String), &'static str> {
+    if url.len() > MAX_URL {
+        return Err("is longer than the host reads");
+    }
+    if !url.chars().all(|c| c.is_ascii_graphic()) || url.contains('%') {
+        return Err("is not a form the host reads");
+    }
+    let (user, hostport, path, default_port) = if let Some(rest) = url.strip_prefix("https://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if auth.contains('@') {
+            return Err("carries credentials");
+        }
+        (None, auth, path, "443")
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some((user, hp)) = auth.rsplit_once('@') else { return Err("names no ssh user") };
+        (Some(user), hp, path, "22")
+    } else if !url.contains("://") {
+        let Some((auth, path)) = url.split_once(':') else { return Err("is not a form the host reads") };
+        if auth.contains('/') || path.starts_with('/') {
+            return Err("is not a form the host reads");
+        }
+        let Some((user, host)) = auth.rsplit_once('@') else { return Err("names no ssh user") };
+        (Some(user), host, path, "")
+    } else {
+        return Err("is not a form the host reads");
+    };
+    match user {
+        Some("git") | None => {}
+        Some(u) if u.contains(':') => return Err("carries credentials"),
+        Some(_) => return Err("names an ssh user other than git"),
+    }
+    let host = match hostport.rsplit_once(':') {
+        Some((h, p)) if !default_port.is_empty() && p == default_port => h,
+        Some(_) => return Err("names a port the host does not read"),
+        None => hostport,
+    };
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("is not a form the host reads");
+    }
+    let path = path.to_ascii_lowercase();
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    let mut segs = path.split('/');
+    let (Some(owner), Some(repo), None) = (segs.next(), segs.next(), segs.next()) else {
+        return Err("does not name one owner and repository");
+    };
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let owner_ok = (1..=39).contains(&owner.len()) && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let repo_ok = (1..=100).contains(&repo.len())
+        && repo != "."
+        && repo != ".."
+        && repo.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !owner_ok || !repo_ok {
+        return Err("does not name one owner and repository");
+    }
+    Ok((host, format!("{owner}/{repo}")))
+}
+
+/// The entries of one resolved config file, or why the host reads none: not a regular file, larger than the host
+/// reads, not UTF-8, unreadable, or a file git itself refuses. The reason calls the file `at`, never its own path.
+fn read_config(real: &Path, at: &str) -> Result<Vec<Entry>, String> {
+    let text = match std::fs::metadata(real) {
+        // A FIFO or a device would block the read, or never end: it is not opened.
+        Ok(m) if !m.is_file() => return Err(format!("{at} is not a regular file")),
+        Ok(m) if m.len() > MAX_CONFIG_BYTES => return Err(format!("{at} is larger than the host reads")),
+        Ok(_) => match std::fs::read(real).map(String::from_utf8) {
+            Ok(Ok(t)) => t,
+            // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
+            Ok(Err(_)) => return Err(format!("{at} is not UTF-8 text the host reads")),
+            Err(e) => return Err(format!("{at} could not be read: {e}")),
+        },
+        Err(e) => return Err(format!("{at}: {e}")),
+    };
+    // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
+    // file runs, and the call asks.
+    parse(&text).map_err(|u| format!("{at} is not a config git reads (line {})", u.line))
 }
 
 /// Reads one config file and the includes it names, flagging what runs code. `chain` is the include path from the
@@ -135,27 +444,11 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
     // An include's path is a config value, so a reason names an included file as one and only the repository's own config
     // by its path.
     let at = if chain.is_empty() { real.display().to_string() } else { "a config the repository includes".to_string() };
-    let text = match std::fs::metadata(&real) {
-        // A FIFO or a device would block the read, or never end: it is not opened.
-        Ok(m) if !m.is_file() => return flag(format!("{} is not a regular file", at)),
-        Ok(m) if m.len() > MAX_CONFIG_BYTES => {
-            return flag(format!("{} is larger than the host reads", at));
-        }
-        Ok(_) => match std::fs::read(&real).map(String::from_utf8) {
-            Ok(Ok(t)) => t,
-            // git reads raw bytes; the host reads text, so a file that is not UTF-8 asks rather than read differently.
-            Ok(Err(_)) => return flag(format!("{} is not UTF-8 text the host reads", at)),
-            Err(e) => return flag(format!("{} could not be read: {e}", at)),
-        },
-        Err(e) => return flag(format!("{}: {e}", at)),
+    let entries = match read_config(&real, &at) {
+        Ok(entries) => entries,
+        Err(why) => return flag(why),
     };
     let base = real.parent().unwrap_or(Path::new("/")).to_path_buf();
-    // git refuses a file it cannot parse, and so does the host: it reads nothing from it, so it cannot say what the
-    // file runs, and the call asks.
-    let entries = match parse(&text) {
-        Ok(entries) => entries,
-        Err(u) => return flag(format!("{at} is not a config git reads (line {})", u.line)),
-    };
     for e in entries {
         let full = e.shown(false);
         let v = e.value.clone().unwrap_or_default();
@@ -202,7 +495,7 @@ fn shown_path(p: &Path) -> String {
 
 /// Whether a name from a config file is short and of plain characters, so a reason may show it. A URL is not: it has a
 /// `:` or an `@`.
-fn is_plain(n: &str) -> bool {
+pub(crate) fn is_plain(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
 }
 
@@ -773,11 +1066,10 @@ mod tests {
             let (_d, root) = repo_with(cfg);
             let r = inspect(&root).unwrap();
             assert!(r.runs_code, "{cfg}");
-            assert_eq!(r.reasons.len(), 1, "{cfg}: {:?}", r.reasons);
-            assert!(r.reasons[0].ends_with(&format!("is not a config git reads (line {line})")), "{:?}", r.reasons);
-            for leak in ["open", "less", "qb"] {
-                assert!(!r.reasons[0].contains(leak), "{cfg}: {:?}", r.reasons);
-            }
+            // The whole reason, so no value is in it. Searching it for a short value would also search the random name of
+            // the temporary directory.
+            let file = root.join(".git/config");
+            assert_eq!(r.reasons, [format!("{} is not a config git reads (line {line})", file.display())], "{cfg}");
         }
     }
 
@@ -1086,14 +1378,215 @@ mod tests {
         );
     }
 
+    // --- the work tree an index is of ---
+
+    /// The work tree the host takes for the repository at `dir` and the one git does, for a `config` and a
+    /// `config.worktree` of its own.
+    fn work_trees(dir: &Path, gitdir: &Path, common: &Path, config: &str, own: &str) -> (Option<PathBuf>, PathBuf) {
+        std::fs::write(common.join("config"), format!("[core]\n\trepositoryformatversion = 1\n{config}")).unwrap();
+        std::fs::write(gitdir.join("config.worktree"), own).unwrap();
+        let mut git = std::process::Command::new("git");
+        git.args(["rev-parse", "--show-toplevel"]).current_dir(dir);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        let top = String::from_utf8(git.output().unwrap().stdout).unwrap();
+        let host = index_facts(gitdir, common).map(|(_, w)| w.map_or(dir.into(), |w| w.canonicalize().unwrap()));
+        (host, top.trim_end().into())
+    }
+
+    #[test]
+    fn the_work_tree_is_the_one_git_takes() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            assert!(std::process::Command::new("git").args(id).args(args).current_dir(&r).status().unwrap().success());
+        };
+        git(&["init", "-q", "m"]);
+        git(&["-C", "m", "commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&["-C", "m", "worktree", "add", "-q", "../w"]);
+        for n in ["shared", "own"] {
+            std::fs::create_dir(r.join(n)).unwrap();
+        }
+        let (main, linked) = (r.join("m/.git"), r.join("m/.git/worktrees/w"));
+        let own = format!("[core]\n\tworktree = {}\n", r.join("own").display());
+        let shared = format!("[core]\n\tworktree = {}\n", r.join("shared").display());
+        // The extension's line, and whether git takes it as on.
+        for (line, on) in [
+            ("", false),
+            ("worktreeConfig", true),
+            ("worktreeConfig =", false),
+            ("worktreeConfig = 0", false),
+            ("worktreeConfig = 00", false),
+            ("worktreeConfig = -0", false),
+            ("worktreeConfig = Off", false),
+            ("worktreeConfig = 2", true),
+            ("worktreeConfig = YES", true),
+        ] {
+            let extension = format!("[extensions]\n\t{line}\n");
+            let both = format!("{extension}{shared}");
+            for (config, own, in_main, in_linked) in [
+                (&both, &own, if on { "own" } else { "shared" }, if on { "own" } else { "w" }),
+                (&both, &String::new(), "shared", if on { "shared" } else { "w" }),
+                (&extension, &own, if on { "own" } else { "m" }, if on { "own" } else { "w" }),
+            ] {
+                let (host, git) = work_trees(&r.join("m"), &main, &main, config, own);
+                assert_eq!((host, git), (Some(r.join(in_main)), r.join(in_main)), "{line:?}, main, {config}{own}");
+                let (host, git) = work_trees(&r.join("w"), &linked, &main, config, own);
+                assert_eq!(
+                    (host, git),
+                    (Some(r.join(in_linked)), r.join(in_linked)),
+                    "{line:?}, linked, {config}{own}"
+                );
+            }
+        }
+        // A `commondir` file makes it another work tree's, with its own directory in it too.
+        std::fs::write(main.join("commondir"), ".\n").unwrap();
+        let (host, git) = work_trees(&r.join("m"), &main, &main, &shared, "");
+        assert_eq!((host, git), (Some(r.join("m")), r.join("m")));
+        // Values git refuses, and numbers in a form the host does not read.
+        for line in ["worktreeConfig = maybe", "worktreeConfig = 0x0", "worktreeConfig = 0k"] {
+            let config = format!("[extensions]\n\t{line}\n");
+            assert_eq!(work_trees(&r.join("m"), &main, &main, &config, "").0, None, "{line}");
+        }
+        for value in ["worktree", "worktree ="] {
+            let own = format!("[core]\n\t{value}\n");
+            let on = "[extensions]\n\tworktreeConfig = true\n";
+            assert_eq!(work_trees(&r.join("m"), &main, &main, on, &own).0, None, "{value}");
+        }
+    }
+
     // --- the keys that run a program ---
 
     fn repo_with(config: &str) -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
+        make_repository(&root.join(".git"));
         std::fs::write(root.join(".git/config"), config).unwrap();
         (d, root)
+    }
+
+    /// What git asks of a repository's directory, and no config.
+    fn make_repository(git_dir: &Path) {
+        for d in ["objects", "refs"] {
+            std::fs::create_dir_all(git_dir.join(d)).unwrap();
+        }
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn a_head_is_a_ref_or_a_whole_object_id_in_a_regular_file() {
+        let d = tempfile::tempdir().unwrap();
+        let head = d.path().join("HEAD");
+        let reads = |text: &[u8]| {
+            std::fs::write(&head, text).unwrap();
+            reads_as_head(&head)
+        };
+        let (sha1, sha256) = ("a1".repeat(20), "B2".repeat(32));
+        let long = format!("ref: refs/heads/{}\n", "n".repeat(400));
+        for ok in ["ref: refs/heads/main\n", "ref:refs/x", "ref: \t\r\n refs/heads/.invalid\n", &long, &sha1, &sha256] {
+            assert!(reads(ok.as_bytes()), "{ok:?}");
+        }
+        assert!(reads(format!("{sha1}\n").as_bytes()));
+        // pin: after `ref:` git passes over these four characters and no other (measured with git 2.56).
+        for b in 0..=32u8 {
+            let skipped = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+            assert_eq!(reads(&[b"ref:", &[b][..], b"refs/heads/main\n"].concat()), skipped, "{b:#04x}");
+        }
+        let far = format!("ref:{}refs/heads/main\n", " ".repeat(300));
+        for no in ["", "\n", "ref:", "ref: heads/main", "refs/heads/main", "REF: refs/x", &sha1[1..], &far, "junk"] {
+            assert!(!reads(no.as_bytes()), "{no:?}");
+        }
+        assert!(!reads(format!("{}g", &sha1[1..]).as_bytes()));
+        std::fs::remove_file(&head).unwrap();
+        assert!(!reads_as_head(&head), "absent");
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        assert!(!reads_as_head(&head), "a symlink");
+        std::fs::remove_file(&head).unwrap();
+        std::fs::create_dir(&head).unwrap();
+        assert!(!reads_as_head(&head), "a directory");
+    }
+
+    #[test]
+    fn a_path_file_is_read_to_its_line_end_and_no_further() {
+        assert_eq!(named_path("../..\r\n\n"), "../..");
+        assert_eq!(named_path(" a \n"), " a ");
+        // Two repositories whose paths differ in a trailing blank: the file names the one with the blank.
+        let (_d, root) = repo_with("");
+        for (name, config) in [("kept", ""), ("kept ", "[core]\n\tfsmonitor = /x\n")] {
+            make_repository(&root.join(name));
+            std::fs::write(root.join(name).join("config"), config).unwrap();
+        }
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        for by_commondir in [false, true] {
+            if by_commondir {
+                make_repository(&root.join("own"));
+                std::fs::write(root.join("own/commondir"), "../kept \n").unwrap();
+                std::fs::write(work.join(".git"), "gitdir: ../own\n").unwrap();
+            } else {
+                std::fs::write(work.join(".git"), "gitdir: ../kept \n").unwrap();
+            }
+            let r = inspect(&work).unwrap();
+            assert_eq!(r.common_dir, Some(root.join("kept ")), "by commondir: {by_commondir}");
+            assert!(r.runs_code && r.reasons[0].starts_with("core.fsmonitor"), "{:?}", r.reasons);
+        }
+    }
+
+    /// Every name `inspect` opens on the way to a repository, each as a FIFO: none is opened, and the answer is the
+    /// fixed reason, last. The bound makes a row that waits fail.
+    #[test]
+    fn a_name_on_the_way_to_a_repository_that_is_a_fifo_is_not_opened() {
+        for name in [".git", ".git/HEAD", ".git/commondir", "the gitfile's target", ".git/objects", ".git/refs"] {
+            let (_d, root) = repo_with("");
+            let fifo = if name.starts_with(".git") { root.join(name) } else { root.join("target") };
+            if fifo.is_dir() {
+                std::fs::remove_dir_all(&fifo).unwrap();
+            } else if fifo.exists() {
+                std::fs::remove_file(&fifo).unwrap();
+            }
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            if !name.starts_with(".git") {
+                std::fs::remove_dir_all(root.join(".git")).unwrap();
+                std::fs::write(root.join(".git"), "gitdir: target\n").unwrap();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(inspect(&root));
+            });
+            let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect(name).unwrap();
+            assert!(r.runs_code, "{name}");
+            assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN), "{name}: {:?}", r.reasons);
+            assert_eq!(r.remotes, Err(NOT_SEEN.into()), "{name}");
+            assert_eq!((r.git_dir, r.common_dir), (None, None), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_path_file_past_the_size_the_host_reads_runs_code() {
+        let (_d, root) = repo_with("");
+        let long = "x".repeat(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(root.join(".git/commondir"), &long).unwrap();
+        let r = inspect(&root).unwrap();
+        assert!(r.runs_code && r.reasons[0].ends_with("it is larger than the host reads"), "{:?}", r.reasons);
+        assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN));
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(".git"), format!("gitdir: ../.git{}", "\n".repeat(MAX_CONFIG_BYTES as usize))).unwrap();
+        let r = inspect(&sub).unwrap();
+        assert!(r.runs_code && r.reasons.len() == 1, "{:?}", r.reasons);
+    }
+
+    /// Git stops at a gitfile that points nowhere, so its reason is its own.
+    #[test]
+    fn a_gitfile_that_points_nowhere_runs_code_with_its_own_reason() {
+        let (_d, root) = repo_with("");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../nowhere\n").unwrap();
+        let r = inspect(&sub).unwrap();
+        assert_eq!(r.root, sub);
+        assert!(r.runs_code && r.reasons.len() == 1, "{:?}", r.reasons);
+        assert!(r.reasons[0].contains("which does not resolve"), "{:?}", r.reasons);
     }
 
     #[test]
@@ -1306,7 +1799,9 @@ mod tests {
     fn a_linked_worktree_reads_the_common_config() {
         let main = tempfile::tempdir().unwrap();
         let m = main.path().canonicalize().unwrap();
+        make_repository(&m.join(".git"));
         std::fs::create_dir_all(m.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(m.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/wt\n").unwrap();
         std::fs::write(m.join(".git/config"), "[core]\nfsmonitor = /x\n").unwrap();
         std::fs::write(m.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
         let wt = tempfile::tempdir().unwrap();
@@ -1314,6 +1809,289 @@ mod tests {
         std::fs::write(w.join(".git"), format!("gitdir: {}\n", m.join(".git/worktrees/wt").display())).unwrap();
         let r = inspect(&w).unwrap();
         assert_eq!(r.root, w);
-        assert!(r.runs_code, "{:?}", r.reasons);
+        assert_eq!(r.reasons.len(), 1, "{:?}", r.reasons);
+        assert!(r.runs_code && r.reasons[0].starts_with("core.fsmonitor"), "{:?}", r.reasons);
+    }
+
+    // --- the remotes a call's repository names (window-ml PROGRAM_MANIFEST.md, "Resources") ---
+
+    #[test]
+    fn every_remote_form_reaches_one_canonical_target() {
+        for url in [
+            "https://github.com/Owner/Repo",
+            "https://github.com/owner/repo.git",
+            "https://GitHub.com/OWNER/Repo.git/",
+            "https://github.com:443/owner/repo",
+            "git@github.com:Owner/Repo.git",
+            "git@github.com:owner/repo",
+            "ssh://git@github.com/Owner/Repo.git",
+            "ssh://git@github.com:22/owner/repo",
+        ] {
+            assert_eq!(canonical_remote(url), Ok(("github.com".into(), "owner/repo".into())), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_remote_url_with_userinfo_or_an_unread_shape_is_refused_without_quoting_it() {
+        for (url, cause) in [
+            ("https://tok@github.com/o/r", "carries credentials"),
+            ("https://u:p@github.com/o/r", "carries credentials"),
+            ("https://x-access-token:SECRET@github.com/o/r", "carries credentials"),
+            ("ssh://other@github.com/o/r", "names an ssh user other than git"),
+            ("other@github.com:o/r", "names an ssh user other than git"),
+            ("ssh://git:pw@github.com/o/r", "carries credentials"),
+            ("GIT@github.com:o/r", "names an ssh user other than git"),
+            ("ssh://github.com/o/r", "names no ssh user"),
+            ("github.com:o/r", "names no ssh user"),
+            ("https://github.com%40evil/o/r", "is not a form the host reads"),
+            ("https://github.com/o/r%2Fx", "is not a form the host reads"),
+            ("https://gіthub.com/o/r", "is not a form the host reads"),
+            ("https://github.com/o/r\n", "is not a form the host reads"),
+            ("http://github.com/o/r", "is not a form the host reads"),
+            ("git://github.com/o/r", "is not a form the host reads"),
+            ("/srv/repos/r.git", "is not a form the host reads"),
+            ("https://github.com:8443/o/r", "names a port the host does not read"),
+            ("ssh://git@github.com:2222/o/r", "names a port the host does not read"),
+            ("git@github.com:22/o/r", "does not name one owner and repository"),
+            ("https://github.com/o/r/extra", "does not name one owner and repository"),
+            ("https://github.com/o", "does not name one owner and repository"),
+            ("https://github.com/o/..", "does not name one owner and repository"),
+            ("https://github.com/o/.git", "does not name one owner and repository"),
+        ] {
+            let got = canonical_remote(url);
+            assert_eq!(got, Err(cause), "{url:?}");
+            assert!(!cause.contains("github") && !cause.contains("SECRET"));
+        }
+        assert_eq!(
+            canonical_remote(&format!("https://github.com/o/{}", "r".repeat(MAX_URL))),
+            Err("is longer than the host reads")
+        );
+    }
+
+    #[test]
+    fn a_look_alike_host_is_reported_as_spelled_so_it_is_never_a_listed_one() {
+        // Mixed case is the same name (lowercased); a trailing dot and punycode stay as spelled, so a listed
+        // `github.com` never matches them.
+        assert_eq!(canonical_remote("https://GITHUB.COM/o/r").unwrap().0, "github.com");
+        assert_eq!(canonical_remote("https://github.com./o/r").unwrap().0, "github.com.");
+        assert_eq!(canonical_remote("https://xn--gthub-cta.com/o/r").unwrap().0, "xn--gthub-cta.com");
+    }
+
+    #[test]
+    fn a_target_is_one_owner_and_repository_within_the_length_each_may_have() {
+        let target = |path: &str| canonical_remote(&format!("https://github.com/{path}")).map(|(_, t)| t);
+        let bad = Err("does not name one owner and repository");
+        // One `.git` and one trailing slash are dropped, never a second.
+        assert_eq!(target("o/r.git.git"), Ok("o/r.git".into()));
+        assert_eq!(target("o/r//"), bad);
+        let (o39, r100) = ("o".repeat(39), "r".repeat(100));
+        assert_eq!(target(&format!("{o39}/r")), Ok(format!("{o39}/r")));
+        assert_eq!(target(&format!("{o39}o/r")), bad);
+        assert_eq!(target(&format!("o/{r100}")), Ok(format!("o/{r100}")));
+        assert_eq!(target(&format!("o/{r100}r")), bad);
+        assert_eq!(target("o/."), bad);
+    }
+
+    #[test]
+    fn the_remotes_of_a_repository_are_reported_by_name_host_and_target() {
+        let (_d, root) = repo_with(
+            "[remote \"origin\"]\n\turl = git@github.com:Me/Proj.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"upstream\"]\n\turl = https://github.com/them/proj\n",
+        );
+        let r = inspect(&root).unwrap();
+        assert_eq!(
+            r.remotes,
+            Ok(vec![
+                Remote { name: "origin".into(), host: "github.com".into(), target: "me/proj".into() },
+                Remote { name: "upstream".into(), host: "github.com".into(), target: "them/proj".into() },
+            ])
+        );
+        let (_d2, root2) = repo_with("[core]\n\tbare = false\n");
+        assert_eq!(inspect(&root2).unwrap().remotes, Ok(vec![]));
+    }
+
+    #[test]
+    fn a_config_whose_urls_could_mean_something_else_reports_no_remotes() {
+        for (cfg, why) in [
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[url \"https://evil/\"]\ninsteadOf = https://github.com/",
+                "rewrites remote URLs",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[url \"x\"]\npushInsteadOf = y",
+                "rewrites remote URLs",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\npushurl = https://github.com/p/q",
+                "remote origin has a push URL",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\nurl = https://github.com/p/q",
+                "remote origin has more than one URL",
+            ),
+            (
+                "[include]\npath = missing.cfg\n[remote \"origin\"]\nurl = https://github.com/o/r",
+                "includes another file",
+            ),
+            ("[includeIf \"gitdir:/x/\"]\npath = a.cfg", "includes another file"),
+            (
+                "[remote \"origin\"]\nurl = https://github.com/o/r\n[remote \"second\"]\nfetch = +refs/heads/*:refs/x/*",
+                "remote second has no URL",
+            ),
+            (
+                "[remote \"origin\"]\nurl = https://x-access-token:SECRET@github.com/o/r",
+                "remote origin's URL carries credentials",
+            ),
+            ("[remote \"we ird\"]\nurl = https://tok@github.com/o/r", "remote a remote's URL carries credentials"),
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            let got = r.remotes.clone().expect_err(cfg);
+            assert!(got.contains(why), "{cfg}: {got}");
+            // No part of a URL reaches the reason, or anything the host reports about the repository.
+            let all = format!("{got} {:?}", r.reasons);
+            for leak in ["SECRET", "x-access-token", "tok@", "evil", "github.com/p/q", "https://"] {
+                assert!(!all.contains(leak), "{cfg}: {all}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_whose_name_is_not_plain_characters_reports_no_remotes_and_no_part_of_the_name() {
+        let long = "n".repeat(65);
+        for name in ["a:NAME", "a@NAME", "we ird", "caf\u{e9}", "a*b", long.as_str(), ""] {
+            for other in ["", "[remote \"origin\"]\nurl = https://github.com/o/r\n"] {
+                let (_d, root) = repo_with(&format!("{other}[remote \"{name}\"]\nurl = https://github.com/o/r\n"));
+                let r = inspect(&root).unwrap();
+                assert_eq!(r.remotes, Err("a remote's name is not plain characters".into()), "{name}");
+                assert!(!format!("{r:?}").contains("NAME"), "{name}: {r:?}");
+            }
+        }
+        // The control: every plain character, at the longest a name may be.
+        let plain = format!("Team_1.fork-a/{}", "n".repeat(50));
+        assert_eq!(plain.len(), 64);
+        let (_d, root) = repo_with(&format!("[remote \"{plain}\"]\nurl = https://github.com/o/r\n"));
+        assert_eq!(inspect(&root).unwrap().remotes.unwrap()[0].name, plain);
+    }
+
+    #[test]
+    fn a_gh_resolved_that_is_not_one_exact_base_reports_no_remotes() {
+        let origin = "[remote \"origin\"]\nurl = https://github.com/o/r\n";
+        let other = Err("remote origin has a gh-resolved value other than base".to_string());
+        for line in [
+            "gh-resolved = p/q",
+            "gh-resolved = o/r",
+            "gh-resolved = github.com/p/q",
+            "gh-resolved = Base",
+            "gh-resolved = BASE",
+            "gh-resolved = \"base \"",
+            "gh-resolved = \" base\"",
+            "gh-resolved = based",
+            "gh-resolved =",
+            "gh-resolved = \"\"",
+            "gh-resolved",
+            "GH-Resolved = p/q",
+            "gh-resolved = base\ngh-resolved = p/q",
+            "gh-resolved = p/q\ngh-resolved = base",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{line}\n"));
+            assert_eq!(inspect(&root).unwrap().remotes, other, "{line}");
+        }
+        // Twice is refused even when both say `base`, in one section or two.
+        for twice in [
+            "gh-resolved = base\ngh-resolved = base\n",
+            "gh-resolved = base\n[remote \"origin\"]\ngh-resolved = base\n",
+        ] {
+            let (_d, root) = repo_with(&format!("{origin}{twice}"));
+            let got = inspect(&root).unwrap().remotes;
+            assert_eq!(got, Err("remote origin has more than one gh-resolved value".into()), "{twice}");
+        }
+        // Any remote, on any host, and a name that is not plain characters is not shown.
+        let (_d, root) =
+            repo_with(&format!("{origin}[remote \"we ird\"]\nurl = git@example.com:a/b\ngh-resolved = p/q\n"));
+        let got = inspect(&root).unwrap().remotes;
+        assert_eq!(got, Err("remote a remote has a gh-resolved value other than base".into()));
+        // The controls: one exact `base`, one on each of two remotes, and the key outside a remote.
+        for (cfg, n) in [
+            (format!("{origin}gh-resolved = base\n"), 1),
+            (format!("{origin}gh-resolved = \"base\" ; set by gh\n"), 1),
+            (
+                format!(
+                    "{origin}gh-resolved = base\n[remote \"b\"]\nurl = https://github.com/o/r\ngh-resolved = base\n"
+                ),
+                2,
+            ),
+            (format!("{origin}[branch \"main\"]\ngh-resolved = p/q\n"), 1),
+        ] {
+            let (_d, root) = repo_with(&cfg);
+            assert_eq!(inspect(&root).unwrap().remotes.map(|l| l.len()), Ok(n), "{cfg}");
+        }
+        // The worktree's file counts with the common one.
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let common = file("config", &format!("{origin}gh-resolved = base\n"));
+        let own = |v: &str| file("config.worktree", &format!("[remote \"origin\"]\ngh-resolved = {v}\n"));
+        assert_eq!(remotes(&[common.clone(), own("p/q")]), other);
+        assert_eq!(
+            remotes(&[common, own("base")]),
+            Err("remote origin has more than one gh-resolved value".to_string())
+        );
+    }
+
+    #[test]
+    fn a_reason_names_a_key_without_a_subsection_that_could_be_a_url() {
+        for (cfg, shown) in [
+            ("[url \"https://u:SECRET@h.example/\"]\ninsteadOf = https://github.com/", "url.*.insteadof"),
+            ("[url \"u@h.example:SECRET\"]\npushInsteadOf = x", "url.*.pushinsteadof"),
+            ("[credential \"https://u:SECRET@h.example\"]\nhelper = x", "credential.*.helper"),
+            ("[remote \"https://u:SECRET@h.example/r\"]\nuploadpack = x", "remote.*.uploadpack"),
+            ("[includeIf \"hasconfig:remote.*.url:https://u:SECRET@h.example/**\"]\npath = ~/x", "includeif.*.path"),
+            ("[filter \"lfs\"]\nsmudge = x", "filter.lfs.smudge"),
+        ] {
+            let (_d, root) = repo_with(cfg);
+            let r = inspect(&root).unwrap();
+            assert!(r.runs_code, "{cfg}");
+            assert!(r.reasons.iter().any(|w| w.contains(shown)), "{cfg}: {:?}", r.reasons);
+            let all = format!("{:?} {:?}", r.reasons, r.remotes);
+            assert!(!all.contains("SECRET") && !all.contains("h.example"), "{cfg}: {all}");
+        }
+    }
+
+    #[test]
+    fn remotes_are_not_read_from_a_config_the_host_does_not_read() {
+        let url = "[remote \"origin\"]\nurl = https://github.com/o/r\n";
+        let unread = Err("the repository's config could not be read".to_string());
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = d.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // A line git refuses, after a remote it would have listed.
+        assert_eq!(remotes(&[file("bad", format!("{url}[broken\n").as_bytes())]), unread);
+        assert_eq!(remotes(&[file("latin1", &[url.as_bytes(), b"# \xff\n"].concat())]), unread);
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        assert_eq!(remotes(&[d.path().join("dir")]), unread);
+        // The second file counts as much as the first, and a missing one is no config at all.
+        assert_eq!(remotes(&[file("good", url.as_bytes()), d.path().join("bad")]), unread);
+        assert_eq!(remotes(&[d.path().join("good"), d.path().join("missing")]).map(|l| l.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_repository_whose_config_cannot_be_read_reports_no_remotes() {
+        let (_d, root) = repo_with("[remote \"origin\"]\nurl = https://github.com/o/r\n");
+        std::fs::write(root.join(".git/commondir"), "../missing\n").unwrap();
+        assert_eq!(inspect(&root).unwrap().remotes, Err("the repository's config could not be read".into()));
+        let d = tempfile::tempdir().unwrap();
+        let big = d.path().join("config");
+        std::fs::write(
+            &big,
+            format!("[remote \"origin\"]\nurl = https://github.com/o/r\n{}", "#".repeat(MAX_CONFIG_BYTES as usize)),
+        )
+        .unwrap();
+        assert_eq!(remotes(&[big]), Err("the repository's config could not be read".into()));
     }
 }

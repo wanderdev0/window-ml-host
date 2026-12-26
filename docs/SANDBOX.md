@@ -287,8 +287,8 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   - One call holds at most 256 repositories and the walk reads at most 100,000 names, over all roots. Past either, or at
     a directory that cannot be read, the call is refused with `SandboxFailed` and the reason.
   - Each held name is one more mount on Linux, so a call starts later the more of these repositories a root has. A whole
-    call of `true` took 10 to 12 ms (median) with none, 33 to 40 ms with 16 and 1.9 to 2.2 s with 256, each with all
-    four names (a debug build on GitHub's Linux runner, other tests running beside it).
+    call of `true` took 10 to 13 ms (median) with none, 33 to 58 ms with 16 and 1.9 to 3.8 s with 256, each with all
+    four names (two runs of a debug build on GitHub's Linux runner, other tests running beside it).
   - An existing name is read-only on both systems. An absent one cannot be created on macOS; on Linux its creation is
     reported in `done.protectedChanged`.
   - Between the repositories a call makes, moves and removes no name: an existing submodule or worktree works, a new one

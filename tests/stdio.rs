@@ -1405,6 +1405,9 @@ fn a_mirror_clone_is_used_when_the_argv_names_it() {
     h.close();
 }
 
+/// The reason for a nearest `.git` in which the host saw no repository, as docs/PROTOCOL.md's `repoConfigRunsCode`.
+const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
+
 /// Git may use a repository kept under `.git/modules` or `.git/worktrees`, so a call that starts there asks: by its
 /// cwd or a `-C`, through a symlink, in a nested repository, and in any case where the file system has none.
 #[test]
@@ -1442,7 +1445,9 @@ fn a_call_that_starts_under_a_repositorys_modules_or_worktrees_says_the_config_r
         ] {
             let f = h.ok("spawn", args);
             assert_eq!(f["repoConfigRunsCode"], true, "{s}: {f}");
-            assert_eq!(f["repo"]["reasons"], json!([why]), "{s}: {f}");
+            // The one start whose nearest `.git` is an empty directory has that reason too.
+            let want = if s == ".git/modules/m/sub" { json!([why, NOT_SEEN]) } else { json!([why]) };
+            assert_eq!(f["repo"]["reasons"], want, "{s}: {f}");
         }
     }
     // The two names count only as a pair, one directly in the other.
@@ -1452,6 +1457,35 @@ fn a_call_that_starts_under_a_repositorys_modules_or_worktrees_says_the_config_r
     for s in [".", ".git", ".git/objects", "sub", "sub/.git", "modules/x", "sub/worktrees", ".git/objects/modules"] {
         let f = h.ok("spawn", json!({ "argv": ["git", "status"], "cwd": r.join(s) }));
         assert_eq!(f["repoConfigRunsCode"], false, "{s}: {f}");
+    }
+    h.close();
+}
+
+/// A repository git made is seen as one, in each form git gives a `.git`: its own directory, a linked worktree's file, a
+/// submodule's file, a detached `HEAD`.
+#[test]
+fn a_repository_git_made_is_seen_in_every_form_its_dot_git_has() {
+    let (_d, r) = root();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(ID).args(args).current_dir(&r).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    };
+    for repo in ["m", "o"] {
+        git(&["init", "-q", repo]);
+        git(&["-C", repo, "commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+    let from = r.join("o");
+    git(&["-C", "m", "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from.to_str().unwrap(), "sub"]);
+    git(&["-C", "m", "worktree", "add", "-q", "../w"]);
+    git(&["-C", "o", "checkout", "-q", "--detach"]);
+    assert!(r.join("w/.git").is_file() && r.join("m/sub/.git").is_file());
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    for s in ["m", "w", "m/sub", "o", "m/.git"] {
+        let f = h.ok("spawn", json!({ "argv": ["true"], "cwd": r.join(s) }));
+        assert_eq!(f["repoConfigRunsCode"], false, "{s}: {f}");
+        assert_eq!(f["repo"]["reasons"], json!([]), "{s}: {f}");
+        assert_ne!(f["repo"]["remotesWhy"], NOT_SEEN, "{s}: {f}");
     }
     h.close();
 }

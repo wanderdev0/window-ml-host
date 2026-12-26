@@ -2718,6 +2718,8 @@ fn a_repository_among_branches_that_loses_its_head_is_reported_when_it_has_one_a
             (format!("echo 'ref: refs/heads/main' > {at}/HEAD"), true, made),
             (edit, false, vec![]),
             (format!("rm -r {at}/objects && echo > {at}/objects"), true, gone("objects")),
+            (format!("rm {at}/HEAD"), true, vec![]),
+            (format!("echo 'ref: refs/heads/main' > {at}/HEAD"), true, vec![]),
             (format!("rm {at}/objects"), true, vec![]),
             (format!("mkdir {at}/objects"), true, made_again),
         ] {

@@ -681,17 +681,13 @@ fn redteam_a_grant_runs_only_the_hosts_own_git_by_its_resolved_file() {
     fs::copy(&host_git, &copy).unwrap();
     chmod_x(&copy);
     let wt = s(&e.root.join("wt-copy"));
-    e.refused(&vec![s(&copy), "worktree".into(), "add".into(), wt, e.head.clone()], &e.root, "a copy of git in a root");
+    e.refused(&[s(&copy), "worktree".into(), "add".into(), wt, e.head.clone()], &e.root, "a copy of git in a root");
     // A wrapper script inside the root that execs the host's git.
     let wrap = copy_dir.join("wrapped");
     fs::write(&wrap, format!("#!/bin/sh\nexec '{}' \"$@\"\n", host_git.display())).unwrap();
     chmod_x(&wrap);
     let wt = s(&e.root.join("wt-wrap"));
-    e.refused(
-        &vec![s(&wrap), "worktree".into(), "add".into(), wt, e.head.clone()],
-        &e.root,
-        "a wrapper script in a root",
-    );
+    e.refused(&[s(&wrap), "worktree".into(), "add".into(), wt, e.head.clone()], &e.root, "a wrapper script in a root");
     // Another real git binary, outside every root, that is NOT the one the host itself uses: the host's own git is a
     // copy placed first on its PATH, and the call runs the other file.
     let real_git = match f["program"]["runs"].as_str() {
@@ -703,7 +699,7 @@ fn redteam_a_grant_runs_only_the_hosts_own_git_by_its_resolved_file() {
     chmod_x(&own);
     let wt = s(&e.root.join("wt-other"));
     e.refused(
-        &vec![s(&host_git), "worktree".into(), "add".into(), wt, e.head.clone()],
+        &[s(&host_git), "worktree".into(), "add".into(), wt, e.head.clone()],
         &e.root,
         "another git binary first on the machine, not the host's own",
     );
@@ -716,12 +712,11 @@ fn redteam_a_grant_runs_only_the_hosts_own_git_by_its_resolved_file() {
     let link = copy_dir.join("linkgit");
     symlink(&own, &link).unwrap();
     let wt = e.root.join("wt-link");
-    let (_, d) = e.run_grant(&vec![s(&link), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &e.root);
+    let (_, d) = e.run_grant(&[s(&link), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(wt.is_dir());
     let wt = e.root.join("wt-rel");
-    let (_, d) =
-        e.run_grant(&vec!["./linkgit".into(), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &copy_dir);
+    let (_, d) = e.run_grant(&["./linkgit".into(), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &copy_dir);
     assert_eq!(d["ok"], true, "{d}");
     assert!(wt.is_dir());
     e.h.close();
@@ -743,7 +738,7 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     git(&nested, &["commit", "-q", "-m", "nested"]);
     let nhead = git(&nested, &["rev-parse", "HEAD"]).trim().to_string();
     let wt = s(&nested.join("wt"));
-    e.refused(&vec!["git".into(), "worktree".into(), "add".into(), wt, nhead.clone()], &nested, "cwd in a nested repo");
+    e.refused(&["git".into(), "worktree".into(), "add".into(), wt, nhead.clone()], &nested, "cwd in a nested repo");
 
     // A submodule: cwd in it is refused.
     let (sub_tmp, sub_root) = tmp();
@@ -758,14 +753,14 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     let sub = e.root.join("sub");
     assert!(sub.join(".git").is_file(), "a submodule's .git is a file");
     let wt = s(&sub.join("wt"));
-    e.refused(&vec!["git".into(), "worktree".into(), "add".into(), wt, e.head.clone()], &sub, "cwd in a submodule");
+    e.refused(&["git".into(), "worktree".into(), "add".into(), wt, e.head.clone()], &sub, "cwd in a submodule");
     drop(sub_tmp);
 
     // A linked worktree of the root's repository: cwd in it is refused.
     let linked = plain_worktree(&e.root, "linked", &e.head);
     let wt = s(&e.root.join("wt-from-linked"));
     e.refused(
-        &vec!["git".into(), "worktree".into(), "add".into(), wt, e.head.clone()],
+        &["git".into(), "worktree".into(), "add".into(), wt, e.head.clone()],
         &linked,
         "cwd in a linked worktree",
     );
@@ -785,7 +780,7 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     e.configure(&[&e.root, &other], true);
     let wt = s(&other.join("wt"));
     e.refused(
-        &vec!["git".into(), "worktree".into(), "add".into(), wt, ohead.clone()],
+        &["git".into(), "worktree".into(), "add".into(), wt, ohead.clone()],
         &other,
         "a root whose .git is a file",
     );
@@ -803,11 +798,7 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     symlink(&store2, symrepo.join(".git")).unwrap();
     e.configure(&[&e.root, &symrepo], true);
     let wt = s(&symrepo.join("wt"));
-    e.refused(
-        &vec!["git".into(), "worktree".into(), "add".into(), wt, shead],
-        &symrepo,
-        "a root whose .git is a symlink",
-    );
+    e.refused(&["git".into(), "worktree".into(), "add".into(), wt, shead], &symrepo, "a root whose .git is a symlink");
     e.h.close();
 }
 
@@ -850,9 +841,9 @@ fn redteam_a_grant_refuses_a_symlinked_or_non_directory_git_worktrees_or_entry()
     let outside_before = snap_tree(&outside);
     let p = s(&e.root.join("wt"));
     e.refused(&e.add_argv(&p), &e.root, "add with .git/worktrees a symlink");
-    e.refused(&vec!["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with .git/worktrees a symlink");
+    e.refused(&["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with .git/worktrees a symlink");
     e.refused(
-        &vec!["git".into(), "worktree".into(), "remove".into(), s(&linked)],
+        &["git".into(), "worktree".into(), "remove".into(), s(&linked)],
         &e.root,
         "remove with .git/worktrees a symlink",
     );
@@ -861,26 +852,26 @@ fn redteam_a_grant_refuses_a_symlinked_or_non_directory_git_worktrees_or_entry()
     fs::rename(outside.join("worktrees-moved"), &wt_root).unwrap();
 
     // An entry inside `.git/worktrees` is a symlink to a directory: refused for add, remove and prune; target whole.
-    fs::remove_dir_all(&e.root.join(".git/worktrees/linked")).unwrap();
+    fs::remove_dir_all(e.root.join(".git/worktrees/linked")).unwrap();
     fs::rename(&outside, e.root.join(".git/worktrees/linked")).unwrap();
     let moved_outside = e.root.join(".git/worktrees/linked");
     symlink(&moved_outside, e.root.join(".git/worktrees/linked-link")).unwrap();
     // remove of a worktree whose entry is a symlink is refused too.
     let other = plain_worktree(&e.root, "otherwt", &e.head);
-    fs::remove_dir_all(&e.root.join(".git/worktrees/otherwt")).unwrap();
+    fs::remove_dir_all(e.root.join(".git/worktrees/otherwt")).unwrap();
     symlink(&moved_outside, e.root.join(".git/worktrees/otherwt")).unwrap();
     let target_before = snap_tree(&moved_outside);
     e.refused(&e.add_argv(&s(&e.root.join("wt2"))), &e.root, "add with a symlinked entry present");
-    e.refused(&vec!["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with a symlinked entry present");
+    e.refused(&["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with a symlinked entry present");
     e.refused(
-        &vec!["git".into(), "worktree".into(), "remove".into(), s(&other)],
+        &["git".into(), "worktree".into(), "remove".into(), s(&other)],
         &e.root,
         "remove whose entry is a symlink",
     );
     assert_eq!(snap_tree(&moved_outside), target_before, "the target of a symlinked entry was changed");
     let _ = fs::remove_file(e.root.join(".git/worktrees/linked-link"));
     let _ = fs::remove_file(e.root.join(".git/worktrees/otherwt"));
-    let _ = fs::remove_dir_all(&e.root.join(".git/worktrees"));
+    let _ = fs::remove_dir_all(e.root.join(".git/worktrees"));
     let _ = fs::remove_dir_all(&moved_outside);
 
     // A regular file where `.git/worktrees` was, and a regular file where an entry was: refused.
@@ -905,15 +896,13 @@ fn redteam_a_grant_checks_path_spellings_and_refuses_other_dot_parts() {
     fs::create_dir_all(e.root.join("sub")).unwrap();
     fs::create_dir_all(e.root.join("a/b")).unwrap();
     // Accepted: `../wt` from a subdirectory, `../../wt` from two deep, both resolving below the root.
-    let (_, d) = e.run_grant(
-        &vec!["git".into(), "worktree".into(), "add".into(), "../wt".into(), head.clone()],
-        &e.root.join("sub"),
-    );
+    let (_, d) = e
+        .run_grant(&["git".into(), "worktree".into(), "add".into(), "../wt".into(), head.clone()], &e.root.join("sub"));
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt").is_dir());
     assert_eq!(d["grant"]["folder"]["name"], "wt", "{d}");
     let (_, d) = e.run_grant(
-        &vec!["git".into(), "worktree".into(), "add".into(), "../../wt2".into(), head.clone()],
+        &["git".into(), "worktree".into(), "add".into(), "../../wt2".into(), head.clone()],
         &e.root.join("a/b"),
     );
     assert_eq!(d["ok"], true, "{d}");
@@ -922,8 +911,7 @@ fn redteam_a_grant_checks_path_spellings_and_refuses_other_dot_parts() {
     let (_, d) = e.run_grant(&e.add_argv(&format!("{}/wt3/", s(&e.root))), &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt3").is_dir());
-    let (_, d) =
-        e.run_grant(&vec!["git".into(), "worktree".into(), "add".into(), "./wt4".into(), head.clone()], &e.root);
+    let (_, d) = e.run_grant(&["git".into(), "worktree".into(), "add".into(), "./wt4".into(), head.clone()], &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt4").is_dir());
 
@@ -1032,11 +1020,11 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     // Not a linked worktree: a plain directory, and this repository's own main work tree.
     fs::create_dir_all(e.root.join("plain")).unwrap();
     e.refused(
-        &vec!["git".into(), "worktree".into(), "remove".into(), s(&e.root.join("plain"))],
+        &["git".into(), "worktree".into(), "remove".into(), s(&e.root.join("plain"))],
         &e.root,
         "a plain directory",
     );
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&e.root)], &e.root, "the main work tree");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&e.root)], &e.root, "the main work tree");
 
     // A linked worktree of ANOTHER repository.
     let (_t, other_tmp) = tmp();
@@ -1050,7 +1038,7 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     let foreign = e.root.join("foreign");
     git(&other, &["worktree", "add", "-q", &s(&foreign), &ohead]);
     e.refused(
-        &vec!["git".into(), "worktree".into(), "remove".into(), s(&foreign)],
+        &["git".into(), "worktree".into(), "remove".into(), s(&foreign)],
         &e.root,
         "another repository's worktree",
     );
@@ -1063,36 +1051,36 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     let gitdir_text = fs::read(entry.join("gitdir")).unwrap();
     // Mismatched: .git names an entry that does not exist.
     fs::write(wt.join(".git"), format!("gitdir: {}\n", e.root.join(".git/worktrees/nope").display())).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git names another place");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git names another place");
     fs::write(wt.join(".git"), &dotgit_text).unwrap();
     // Mismatched: the entry's gitdir names elsewhere.
     fs::write(entry.join("gitdir"), format!("{}\n", e.root.join("plain").join(".git").display())).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "gitdir names elsewhere");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "gitdir names elsewhere");
     fs::write(entry.join("gitdir"), &gitdir_text).unwrap();
     // `.git` a symlink to the real file (not a regular file), then a directory.
     let real_dotgit = e.root.join("linked-dotgit-real");
     fs::write(&real_dotgit, &dotgit_text).unwrap();
     fs::remove_file(wt.join(".git")).unwrap();
     symlink(&real_dotgit, wt.join(".git")).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git a symlink");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git a symlink");
     fs::remove_file(wt.join(".git")).unwrap();
     fs::create_dir(wt.join(".git")).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git a directory");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, ".git a directory");
     fs::remove_dir(wt.join(".git")).unwrap();
     fs::write(wt.join(".git"), &dotgit_text).unwrap();
 
     // It holds no other root: the folder itself a root, and a root beneath it.
     fs::create_dir_all(wt.join("inner")).unwrap();
     e.configure(&[&e.root, &wt], true);
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "the folder is a root");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "the folder is a root");
     e.configure(&[&e.root, &wt.join("inner")], true);
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "it holds a root");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "it holds a root");
     e.configure(&[&e.root], true);
     fs::remove_dir_all(wt.join("inner")).unwrap();
 
     // It holds no `.git` but its own.
     fs::create_dir_all(wt.join("nested/.git")).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "a .git inside");
+    e.refused(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root, "a .git inside");
     fs::remove_dir_all(wt.join("nested")).unwrap();
 
     // No path the hide list holds is in it or above it.
@@ -1110,7 +1098,7 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     e.refused_args(argv_hide_above, "a hide above the folder");
 
     // Control: the clean linked worktree is removed by a granted call.
-    let (_, d) = e.run_grant(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root);
+    let (_, d) = e.run_grant(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(!wt.exists());
     e.h.close();
@@ -2182,11 +2170,11 @@ fn redteam_c_linux_busy_for_prune_and_remove_when_the_earlier_call_lost_the_dire
     let _ = e.h.done(&wid);
 
     // Without the writer, remove and prune run.
-    let (_, d) = e.run_grant(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &root);
+    let (_, d) = e.run_grant(&["git".into(), "worktree".into(), "remove".into(), s(&wt)], &root);
     assert_eq!(d["ok"], json!(true), "{d}");
     assert!(!wt.exists() && !entry_dir.join("wt").exists(), "remove took its folder and its entry: {d}");
     grant_matches_disk(&d, &root, None, None);
-    let (_, d2) = e.run_grant(&vec!["git".into(), "worktree".into(), "prune".into()], &root);
+    let (_, d2) = e.run_grant(&["git".into(), "worktree".into(), "prune".into()], &root);
     assert_eq!(d2["ok"], json!(true), "{d2}");
     assert!(entry_dir.is_dir(), ".git/worktrees itself is not removed");
     e.h.close();

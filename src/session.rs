@@ -22,6 +22,7 @@ use crate::gitfacts::Git;
 use crate::glob;
 use crate::held;
 use crate::hide_list::{self, Effect};
+use crate::kept::{self, Kept};
 use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
 use crate::procs;
@@ -656,6 +657,7 @@ impl Session {
         // A mount whose root is no longer the deepest root holding it goes: its protected names were read against that
         // root, and the roots are the ceiling it was checked against. The rest stay.
         st.mounts.retain(|_, m| put::root_of(&m.path, &roots) == Some(&m.root));
+        st.mounts.values().for_each(|m| m.set_roots(&roots));
         st.config = Some(Config { roots, sandbox, path, timeout_ms, output_cap, memory_bound, memory_max, owner_loss });
         Ok(json!({ "roots": shown, "sandboxed": sandboxed, "memoryBound": memory_bound, "memoryMax": memory_max,
                    "onOwnerLoss": owner_loss.json() }))
@@ -1325,6 +1327,15 @@ impl Session {
             } else {
                 ExecScope::Any
             };
+            // Found now, and not at the spawn: what a call since made is held too. A call that writes no root needs none.
+            let kept = if env.write == sandbox::WriteScope::None {
+                Kept::default()
+            } else {
+                match kept::find(&p.config.roots) {
+                    Ok(k) => k,
+                    Err(m) => return failed(Fail("SandboxFailed", m)),
+                }
+            };
             let plan = Plan {
                 roots: p.config.roots.clone(),
                 tmp: tmp.clone(),
@@ -1347,6 +1358,7 @@ impl Session {
                 exec,
                 proxy: call_proxy.as_ref().map(|x| x.port),
                 proxy_socket: call_proxy.as_ref().and_then(|x| x.socket.clone()),
+                kept,
             };
             if !self.host.sandbox.can_hold(&plan) {
                 return failed(Fail(
@@ -1759,7 +1771,7 @@ impl Session {
         };
         let rel = put::rel_of(&root, &parent.path, name);
         let full = parent.path.join(name);
-        if put::refused_target(&full, &rel) {
+        if put::refused_target(&full, &rel, &config.roots) {
             return fail("Protected", format!("{rel} is a protected or credential name, which no write may touch"));
         }
         let fd = put::open_parent(&parent.path).map_err(|e| Fail("Failed", e.to_string()))?;
@@ -2498,8 +2510,10 @@ mod tests {
         let hello = one_call(hub, json!({ "seq": 3, "call": "hello" })).await;
         assert!(hello["value"]["splice"].is_null(), "the splice is a mount's, and a mount is native-only: {hello}");
         assert_eq!(hello["value"]["listing"], json!(false), "the listing is a mount's, so native-only: {hello}");
+        assert_eq!(hello["value"]["basisStrings"], json!(false), "no basis travels over the hub: {hello}");
         let hello = one_call(Transport::Native, json!({ "seq": 4, "call": "hello" })).await;
         assert_eq!(hello["value"]["listing"], json!(true), "{hello}");
+        assert_eq!(hello["value"]["basisStrings"], json!(true), "{hello}");
     }
 
     // --- `/files` in a spawn: the flag that tells the worker it maps, and the one transport it is false for ---

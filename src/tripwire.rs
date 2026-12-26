@@ -2,10 +2,11 @@
 //! reported as `protectedChanged` and never reverted.
 //!
 //! The names are the ones that run code LATER, when an editor, git, direnv or an MCP client acts on them
-//! (`sandbox::protected_rels()`, each entry of `.git/hooks`, and a `.git` that is a file). The OS sandbox holds the
-//! existing ones read-only, but on Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this
-//! reports what the call's lifetime left behind, on both OSes. It reports and never attributes: two calls in one root
-//! see each other's change. Only the top of each root is read; a nested repository's hooks are not walked.
+//! (`sandbox::protected_rels()`, each entry of `.git/hooks`, a `.git` that is a file, and git's own names in the
+//! repositories a root's repository keeps, `src/kept.rs`). The OS sandbox holds the existing ones read-only, but on
+//! Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this reports what the call's lifetime
+//! left behind, on both OSes. It reports and never attributes: two calls in one root see each other's change. A
+//! repository in a subfolder of a root is not walked.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::kept::{self, Kept};
 use crate::sandbox::{PROTECTED_AS_FILE, protected_rels};
 
 /// What a name looked like: enough to tell a create, a remove, an edit, a `chmod` or a replacement apart. `ctime` is
@@ -79,7 +81,7 @@ pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 
 /// The names one root is read for: every protected name (`sandbox::protected_rels()`), and each entry of
 /// `.git/hooks` that exists (at most [`MAX_HOOKS`]). An absent name is recorded too, so its creation shows.
-fn names_of(root: &Path) -> Vec<String> {
+fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
     let mut names: Vec<String> = protected_rels().collect();
     if let Ok(rd) = std::fs::read_dir(root.join(".git").join("hooks")) {
         let mut hooks: Vec<String> =
@@ -88,11 +90,18 @@ fn names_of(root: &Path) -> Vec<String> {
         hooks.truncate(MAX_HOOKS);
         names.extend(hooks);
     }
+    names.extend(kept.held().filter_map(|h| Some(h.strip_prefix(root).ok()?.to_string_lossy().into_owned())));
+    names.sort();
+    names.dedup();
     names
 }
 
 /// Records the protected names of `roots` now. A root named twice is read once.
 pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
+    snapshot_with(roots, &kept::find(roots).unwrap_or_default())
+}
+
+fn snapshot_with(roots: &[PathBuf], kept: &Kept) -> Snapshot {
     let mut out = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
     for root in roots {
@@ -100,7 +109,7 @@ pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
             continue;
         }
         seen.push(root);
-        for name in names_of(root) {
+        for name in names_of(root, kept) {
             let stamp = Stamp::of(&root.join(&name));
             out.push((root.clone(), name, stamp));
         }
@@ -141,9 +150,13 @@ impl Report {
     }
 }
 
-/// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first.
+/// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first. `truncated` too
+/// when the walk of the repositories cannot be finished now: what a call made there is then not named.
 pub fn report(before: &Snapshot) -> Report {
-    let all = changed(before, &before.roots());
+    let roots = before.roots();
+    let kept = kept::find(&roots);
+    let unread = kept.is_err();
+    let all = changes_between(before, &snapshot_with(&roots, &kept.unwrap_or_default()));
     let (mut changes, mut bytes) = (Vec::new(), 2usize);
     for c in &all {
         let size = serde_json::to_vec(&c.json()).map_or(usize::MAX, |b| b.len()) + 1;
@@ -153,7 +166,7 @@ pub fn report(before: &Snapshot) -> Report {
         bytes += size;
         changes.push(c.clone());
     }
-    let truncated = changes.len() < all.len();
+    let truncated = unread || changes.len() < all.len();
     Report { changes, truncated }
 }
 
@@ -161,7 +174,10 @@ pub fn report(before: &Snapshot) -> Report {
 /// and a different stamp `modified`. A hook that appeared since is read now, so a new `.git/hooks/<name>` is
 /// `created`. Sorted by root and name, so two hosts report one change the same way.
 pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
-    let now = snapshot(roots);
+    changes_between(before, &snapshot(roots))
+}
+
+fn changes_between(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
     let was = |root: &Path, name: &str| before.0.iter().find(|(r, n, _)| r == root && n == name).map(|(_, _, s)| s);
     let mut out = Vec::new();
     for (root, name, stamp) in &now.0 {
@@ -174,11 +190,19 @@ pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
         };
         out.push(Change { root: root.clone(), name: name.clone(), change });
     }
-    // A hook present before and gone now is not among the names read now.
+    // A name read before and not among the names read now (a hook that is gone, a kept repository the walk no longer
+    // reaches) is compared by itself.
     for (root, name, stamp) in &before.0 {
-        if stamp.is_some() && !now.0.iter().any(|(r, n, _)| r == root && n == name) {
-            out.push(Change { root: root.clone(), name: name.clone(), change: "removed" });
+        if now.0.iter().any(|(r, n, _)| r == root && n == name) {
+            continue;
         }
+        let change = match (stamp, Stamp::of(&root.join(name))) {
+            (Some(_), None) => "removed",
+            (None, Some(_)) => "created",
+            (Some(a), Some(b)) if *a != b => "modified",
+            _ => continue,
+        };
+        out.push(Change { root: root.clone(), name: name.clone(), change });
     }
     out.sort_by(|a, b| (&a.root, &a.name).cmp(&(&b.root, &b.name)));
     out
@@ -301,6 +325,45 @@ mod tests {
             c[0].json(),
             json!({ "root": b.path().to_string_lossy(), "name": ".gitmodules", "change": "created" })
         );
+    }
+
+    #[test]
+    fn a_name_of_a_repository_the_walk_no_longer_reaches_is_still_compared() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        fs::create_dir(r.join("store")).unwrap();
+        fs::write(r.join("store/config"), "").unwrap();
+        fs::write(r.join(".git"), "gitdir: store\n").unwrap();
+        let roots = [r.clone()];
+        let s = snapshot(&roots);
+        fs::write(r.join(".git"), "gitdir: gone\n").unwrap();
+        fs::write(r.join("store/commondir"), "x").unwrap();
+        fs::remove_file(r.join("store/config")).unwrap();
+        assert_eq!(
+            names(&changed(&s, &roots)),
+            vec![
+                (".git".into(), "modified"),
+                ("store/commondir".into(), "created"),
+                ("store/config".into(), "removed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_whose_walk_cannot_be_finished_says_it_is_not_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let a = r.join(".git/modules/a");
+        fs::create_dir_all(a.join("shut")).unwrap();
+        fs::write(a.join("config"), "").unwrap();
+        let s = snapshot(std::slice::from_ref(&r));
+        assert_eq!(report(&s), Report::default());
+        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        let can_read_all = fs::read_dir(a.join("shut")).is_ok();
+        let rep = report(&s);
+        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(can_read_all || rep == Report { changes: vec![], truncated: true }, "{rep:?}");
     }
 
     #[test]

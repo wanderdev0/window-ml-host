@@ -71,6 +71,20 @@ fn read_path_file(p: &Path) -> std::io::Result<String> {
     }
 }
 
+/// The path the gitfile `dotgit` names, as written there; `None` when it is not a gitfile the host reads.
+pub(crate) fn gitfile_path(dotgit: &Path) -> Option<PathBuf> {
+    let text = read_path_file(dotgit).ok()?;
+    let named = text.strip_prefix("gitdir:")?;
+    Some(PathBuf::from(named_path(named.strip_prefix(' ').unwrap_or(named))))
+}
+
+/// The directory the `commondir` file of `gitdir` names, resolved: where git reads the config, the hooks and the branches
+/// of a linked worktree. `None` when there is no such file, or it names nothing that exists.
+pub(crate) fn common_dir(gitdir: &Path) -> Option<PathBuf> {
+    let text = read_path_file(&gitdir.join("commondir")).ok()?;
+    gitdir.join(named_path(&text)).canonicalize().ok().filter(|d| d.is_dir())
+}
+
 /// Why the nearest `.git` answers for nothing when [`is_seen_repository`] did not see a repository in it.
 const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
 
@@ -148,12 +162,8 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         return Some(r);
     } else {
         // A gitfile (`gitdir: <path>`): a worktree or a submodule.
-        match read_path_file(&dotgit)
-            .ok()
-            .and_then(|s| s.strip_prefix("gitdir:").map(|p| named_path(p.strip_prefix(' ').unwrap_or(p)).to_string()))
-        {
+        match gitfile_path(&dotgit) {
             Some(p) => {
-                let p = PathBuf::from(p);
                 let p = if p.is_absolute() { p } else { root.join(p) };
                 match p.canonicalize() {
                     Ok(c) => c,

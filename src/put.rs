@@ -73,6 +73,13 @@ pub fn rel_of(root: &Path, parent: &Path, name: &str) -> String {
 /// case-insensitively: the default macOS volume is, and refusing one name too many costs nothing.
 pub fn is_protected(rel: &str) -> bool {
     let rel = rel.to_lowercase();
+    // What the root's repository keeps in `modules` and `worktrees`, at any depth.
+    if let Some((keeper, rest)) = rel.strip_prefix(".git/").and_then(|r| r.split_once('/'))
+        && crate::kept::KEEPERS.contains(&keeper)
+        && rest.split('/').any(|c| sandbox::PROTECTED_GIT.contains(&c))
+    {
+        return true;
+    }
     // Every write here makes a file, so a name protected as a file is refused whatever is there now.
     sandbox::PROTECTED_AS_FILE.contains(&rel.as_str())
         || sandbox::protected_rels().any(|p| {
@@ -81,9 +88,10 @@ pub fn is_protected(rel: &str) -> bool {
         })
 }
 
-/// A target no verdict can allow: a protected name of its root, or a credential's.
-pub fn refused_target(full: &Path, rel: &str) -> bool {
-    is_protected(rel) || facts::looks_secret(full)
+/// A target no verdict can allow: a protected name of its root or of a directory a root's `.git` file points at, or a
+/// credential's.
+pub fn refused_target(full: &Path, rel: &str, roots: &[PathBuf]) -> bool {
+    is_protected(rel) || facts::looks_secret(full) || crate::kept::is_pointed_name(full, roots)
 }
 
 /// What a name in the parent directory is right now.
@@ -444,6 +452,9 @@ mod tests {
         assert!(is_protected(".git") && is_protected(".GIT"), "a write makes it a file");
         assert!(is_protected(".git/commondir") && is_protected(".git/config.worktree"));
         assert!(!is_protected(".git/config.worktree2"), "a longer name is another name");
+        assert!(is_protected(".git/modules/a/config") && is_protected(".git/worktrees/w/HOOKS/pre-commit"));
+        assert!(is_protected(".git/modules/libs/x/modules/y/commondir"));
+        assert!(!is_protected(".git/modules/a/HEAD") && !is_protected(".git/other/a/config"));
         assert!(is_protected(".config/git/config"));
         assert!(!is_protected(".config/other/config"));
         assert!(!is_protected(".config/gitk"), "a longer name is another name");
@@ -451,9 +462,9 @@ mod tests {
 
     #[test]
     fn a_credential_name_is_refused_anywhere() {
-        assert!(refused_target(Path::new("/w/.ssh/x"), ".ssh/x"));
-        assert!(refused_target(Path::new("/w/a/.env"), "a/.env"));
-        assert!(!refused_target(Path::new("/w/a/notes.txt"), "a/notes.txt"));
+        assert!(refused_target(Path::new("/w/.ssh/x"), ".ssh/x", &[]));
+        assert!(refused_target(Path::new("/w/a/.env"), "a/.env", &[]));
+        assert!(!refused_target(Path::new("/w/a/notes.txt"), "a/notes.txt", &[]));
     }
 
     // --- the rename ---

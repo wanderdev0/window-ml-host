@@ -762,6 +762,31 @@ fn a_git_directory_and_a_roots_protected_name_are_protected() {
 }
 
 #[test]
+fn a_directory_that_a_roots_git_file_points_at_has_its_names_protected_from_the_next_configure_on() {
+    let mut e = Env::new();
+    for d in ["store/hooks", "tree"] {
+        std::fs::create_dir_all(e.proj.join(d)).unwrap();
+    }
+    std::fs::write(e.proj.join("store/config"), "kept").unwrap();
+    std::fs::write(e.proj.join("tree/.git"), "gitdir: ../store\n").unwrap();
+    e.h.ok("configure", json!({ "roots": [e.proj], "sandbox": false }));
+    let m = e.mount("s1");
+    assert_eq!(e.stat(&m, "store/config")["protected"], json!(false), "no root has the .git file at its top");
+    e.h.ok("configure", json!({ "roots": [e.proj, e.proj.join("tree")], "sandbox": false }));
+    assert_eq!(e.stat(&m, "store/config")["protected"], json!(true));
+    let b = e.basis(&m, "store/config");
+    let rm = json!({ "mount": m, "session": "s1", "path": "store/config", "basis": b });
+    let mv = json!({ "mount": m, "session": "s1", "from": "store/config", "to": "moved", "basis": b });
+    let new = json!({ "mount": m, "session": "s1", "path": "store/hooks/pre-commit", "size": 1 });
+    for (member, args) in [("remove", rm), ("rename", mv), ("store", new)] {
+        assert_eq!(e.code(member, args), "Protected", "{member}");
+    }
+    assert_eq!(std::fs::read_to_string(e.proj.join("store/config")).unwrap(), "kept");
+    e.h.ok("store", json!({ "mount": m, "session": "s1", "path": "store/HEAD", "size": 1 }));
+    e.h.close();
+}
+
+#[test]
 fn no_write_member_reaches_the_git_directory_of_config_and_each_reaches_its_sibling() {
     let mut e = Env::new();
     for d in [".config/git", ".config/other"] {

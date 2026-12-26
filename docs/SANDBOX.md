@@ -151,6 +151,10 @@ claims permit):
   commit on an existing one, work). `git worktree add` makes an entry of `.git/worktrees` and is refused; `git worktree
   prune` and `git worktree remove` leave the entry in place. `git init`, `git clone` and `git submodule add` into a root
   are refused as well: each writes a `.git/config`.
+- On Linux, sandboxed at all, where the root's repository already keeps a submodule or a worktree: another one is not
+  made beside it, and `git worktree prune` and `git worktree remove` leave the entry in place.
+- In a submodule, sandboxed at all: `git config`, `git remote add`, and what else writes its `config`, as in the root's
+  own repository.
 - `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
   `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so
@@ -273,6 +277,24 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   - Linux and the file writers (`put`, a mount's `store`, `remove` and `rename`) read the names from the top of each
     root, so a root that itself lies inside `.config` is not covered there, nor is a name deeper down. macOS matches at
     any depth. A mount's writers refuse a `.git` component at any depth.
+- **The names git reads code or settings from are held in every repository a call's roots use, whatever its directory is
+  called** (`src/kept.rs`): `config`, `hooks`, `commondir` and `config.worktree` of the repository a root's `.git`
+  directory, file or symlink leads to, of a linked worktree's main repository, and of what each keeps: its submodules
+  under `modules`, its worktrees under `worktrees`, theirs in turn. A walk finds them before each sandboxed call that may
+  write; below a repository it does not follow a symlink.
+  - A repository that lies outside every root of the call is not held: a call cannot write there.
+  - A directory counts as a repository when it holds one of the four names.
+  - One call holds at most 256 repositories and the walk reads at most 100,000 names, over all roots. Past either, or at
+    a directory that cannot be read, the call is refused with `SandboxFailed` and the reason.
+  - An existing name is read-only on both systems. An absent one cannot be created on macOS; on Linux its creation is
+    reported in `done.protectedChanged`.
+  - Between the repositories a call makes, moves and removes no name: an existing submodule or worktree works, a new one
+    is not made there.
+  - Among a repository's branches (its `refs` and `logs`) a name is held only in a directory with git's own shape, a
+    `HEAD` beside `objects` and `refs`, so a branch may be called `fix/hooks`. A repository a call makes there is named
+    in `done.protectedChanged` and held from the next call on.
+  - `put` and a mount's writers refuse the same names.
+  - A repository may be a protected name of its root, or hold one (`gitdir: .vscode`): that name stays read-only.
 - **On macOS, `/usr/bin/git` is a launcher, and the host runs the git behind it.** The launcher starts the git of the
   selected developer folder, a second program that `exec: "program-only"` refuses. So for a program whose real path is
   `/usr/bin/git` and which loads `/usr/lib/libxcselect.dylib`, the host asks `/usr/bin/xcode-select -p` for the folder,

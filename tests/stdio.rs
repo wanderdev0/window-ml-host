@@ -2520,6 +2520,169 @@ fn a_repository_among_a_submodules_branches_is_held_from_the_next_call_on_and_re
     h.close();
 }
 
+/// The names git reads code or settings from are held in the repository at `store`, and in what it keeps when
+/// `keeps`; it keeps its place, and git's own work in `at` goes on.
+fn store_is_held(h: &mut Host, r: &Path, at: &str, keeps: bool) {
+    let landlock = cfg!(target_os = "macos") || landlock_abi(h).is_some();
+    let mut names = vec!["store/config"];
+    if keeps {
+        names.extend(["store/modules/sub/config", "store/worktrees/wt/commondir"]);
+    }
+    std::fs::create_dir_all(r.join("d")).unwrap();
+    std::fs::create_dir_all(r.join("store/hooks")).unwrap();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        for name in &names {
+            let was = std::fs::read_to_string(r.join(name)).unwrap();
+            for script in [format!("echo >> {name}"), format!("rm -f {name}"), rename(name, "d/away")] {
+                let d = sh_under(h, r, &script, roots);
+                assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+                assert_eq!(std::fs::read_to_string(r.join(name)).unwrap(), was, "{script} (roots: {roots})");
+                assert_eq!(d["protectedChanged"], json!([]), "{script} (roots: {roots})");
+            }
+        }
+        for script in ["echo x > store/hooks/new".to_string(), rename("store", "d/away"), rename("store", "store.away")]
+        {
+            let d = sh_under(h, r, &script, roots);
+            assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+            assert!(r.join("store/HEAD").exists(), "{script} (roots: {roots})");
+        }
+        let id = ID.join(" ");
+        for script in [
+            format!("git {id} commit -q --allow-empty -m next"),
+            format!("git branch b/{roots}/{keeps}"),
+            "git status --short".into(),
+        ] {
+            let d = sh_under(h, &r.join(at), &script, roots);
+            assert_eq!(d["code"], 0, "{script} in {at} (roots: {roots}): {}", text(&h.read_all(&d["stderr"])));
+        }
+    }
+}
+
+/// A repository at `store` whose work tree is `tree`, with a submodule there and a linked worktree at `wt`.
+fn store_with_a_submodule_and_a_worktree(r: &Path, lib: &Path) {
+    git_in(lib, &["init", "-q"]);
+    git_in(lib, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git_in(r, &["init", "-q", "--separate-git-dir", r.join("store").to_str().unwrap(), "tree"]);
+    let tree = r.join("tree");
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.to_str().unwrap(), "sub"];
+    git_in(&tree, &add);
+    git_in(&tree, &["commit", "-q", "-m", "sub"]);
+    git_in(&tree, &["worktree", "add", "-q", r.join("wt").to_str().unwrap()]);
+}
+
+// guards: a root whose `.git` is a file that names a directory of another name.
+#[test]
+fn the_names_are_held_in_the_repository_a_roots_git_file_names() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    store_with_a_submodule_and_a_worktree(&r, &lib);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r, r.join("tree")] }));
+    store_is_held(&mut h, &r, "tree", true);
+    h.close();
+}
+
+// guards: a root that is a linked worktree, whose main repository lies in another root.
+#[test]
+fn the_names_are_held_in_the_main_repository_of_a_root_that_is_a_worktree() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    store_with_a_submodule_and_a_worktree(&r, &lib);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r, r.join("wt")] }));
+    store_is_held(&mut h, &r, "wt", true);
+    h.close();
+}
+
+// guards: a root whose `.git` is a symlink to a directory of another name.
+#[test]
+fn the_names_are_held_in_the_repository_a_roots_git_symlink_names() {
+    let (_d, r) = root();
+    git_in(&r, &["init", "-q"]);
+    git_in(&r, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    std::fs::rename(r.join(".git"), r.join("store")).unwrap();
+    std::os::unix::fs::symlink("store", r.join(".git")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    store_is_held(&mut h, &r, ".", false);
+    // On macOS neither directory that would keep repositories is made there, as none is in a `.git`.
+    if cfg!(target_os = "macos") {
+        for (keeper, roots) in [("modules", false), ("modules", true), ("worktrees", false), ("worktrees", true)] {
+            let d = sh_under(&mut h, &r, &format!("mkdir store/{keeper}"), roots);
+            assert_ne!(d["code"], 0, "mkdir store/{keeper} (roots: {roots}): {d}");
+            assert!(!r.join("store").join(keeper).exists(), "store/{keeper} (roots: {roots})");
+        }
+    }
+    h.close();
+}
+
+// guards: a repository that is a protected name of its root, or holds one: that name stays read-only.
+#[test]
+fn a_repository_that_is_or_holds_a_protected_name_leaves_it_held() {
+    for to in [".", ".vscode"] {
+        let (_d, r) = root();
+        std::fs::create_dir(r.join(".vscode")).unwrap();
+        for f in [".envrc", ".vscode/settings.json", "HEAD", "plain"] {
+            std::fs::write(r.join(f), "kept\n").unwrap();
+        }
+        std::fs::write(r.join(".git"), format!("gitdir: {to}\n")).unwrap();
+        let mut h = Host::start();
+        if !h.sandbox_available() {
+            return h.close();
+        }
+        h.ok("configure", json!({ "roots": [r] }));
+        let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+        for roots in [false, true] {
+            if roots && !landlock {
+                continue;
+            }
+            for f in [".envrc", ".vscode/settings.json", ".git"] {
+                let was = std::fs::read_to_string(r.join(f)).unwrap();
+                let d = sh_under(&mut h, &r, &format!("echo x >> {f}"), roots);
+                assert_ne!(d["code"], 0, "{f} with gitdir {to} (roots: {roots}): {d}");
+                assert_eq!(std::fs::read_to_string(r.join(f)).unwrap(), was, "{f} with gitdir {to} (roots: {roots})");
+            }
+            let d = sh_under(&mut h, &r, "echo x >> plain", roots);
+            assert_eq!(d["code"], 0, "plain with gitdir {to} (roots: {roots}): {d}");
+        }
+        h.close();
+    }
+}
+
+// guards: a hidden file in a kept repository: the directory above it keeps its place, so the file stays unreadable.
+#[test]
+fn a_directory_above_a_hidden_file_in_a_submodules_repository_keeps_its_place() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    let info = ".git/modules/sub/info";
+    std::fs::create_dir_all(r.join(info)).unwrap();
+    std::fs::write(r.join(info).join("x"), "SECRET\n").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let hide = json!([{ "id": "h1", "effect": "hide", "pattern": r.join(info).join("x") }]);
+    let script = format!("{}; cat {info}.away/x {info}/x", rename(info, &format!("{info}.away")));
+    let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r, "hideList": hide }));
+    assert!(!text(&h.read_all(&d["stdout"])).contains("SECRET"), "{d}");
+    assert!(r.join(info).join("x").exists(), "{d}");
+    h.close();
+}
+
 /// A repository among a submodule's branches whose `HEAD` a call removes, which is git's own to write, is one no more:
 /// that call's `done` names the `HEAD`. It is one again when a call gives it a `HEAD`, and `done` names what is in it. A
 /// `HEAD` written anew, and what goes from a directory that is no repository, are not named.

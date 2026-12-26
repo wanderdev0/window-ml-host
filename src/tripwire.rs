@@ -105,15 +105,18 @@ fn is_of_a_shape(name: &str) -> bool {
 
 /// Records the protected names of `roots` now. A root named twice is read once.
 pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
+    snapshot_with(roots, &kept::find(roots).unwrap_or_default())
+}
+
+fn snapshot_with(roots: &[PathBuf], kept: &Kept) -> Snapshot {
     let mut out = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
-    let kept = kept::find(roots).unwrap_or_default();
     for root in roots {
         if seen.contains(&root) {
             continue;
         }
         seen.push(root);
-        for name in names_of(root, &kept) {
+        for name in names_of(root, kept) {
             let stamp = Stamp::of(&root.join(&name));
             out.push((root.clone(), name, stamp));
         }
@@ -154,9 +157,13 @@ impl Report {
     }
 }
 
-/// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first.
+/// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first. `truncated` too
+/// when the walk of the repositories cannot be finished now: what a call made there is then not named.
 pub fn report(before: &Snapshot) -> Report {
-    let all = changed(before, &before.roots());
+    let roots = before.roots();
+    let kept = kept::find(&roots);
+    let unread = kept.is_err();
+    let all = changes_between(before, &snapshot_with(&roots, &kept.unwrap_or_default()));
     let (mut changes, mut bytes) = (Vec::new(), 2usize);
     for c in &all {
         let size = serde_json::to_vec(&c.json()).map_or(usize::MAX, |b| b.len()) + 1;
@@ -166,7 +173,7 @@ pub fn report(before: &Snapshot) -> Report {
         bytes += size;
         changes.push(c.clone());
     }
-    let truncated = changes.len() < all.len();
+    let truncated = unread || changes.len() < all.len();
     Report { changes, truncated }
 }
 
@@ -175,7 +182,10 @@ pub fn report(before: &Snapshot) -> Report {
 /// `created`. Of a repository among branches that lost git's shape, what is gone of it is `removed`. Sorted by root and
 /// name, so two hosts report one change the same way.
 pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
-    let now = snapshot(roots);
+    changes_between(before, &snapshot(roots))
+}
+
+fn changes_between(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
     let was = |root: &Path, name: &str| before.0.iter().find(|(r, n, _)| r == root && n == name).map(|(_, _, s)| s);
     let mut out = Vec::new();
     for (root, name, stamp) in now.0.iter().filter(|(_, n, _)| !is_of_a_shape(n)) {
@@ -333,6 +343,45 @@ mod tests {
             c[0].json(),
             json!({ "root": b.path().to_string_lossy(), "name": ".gitmodules", "change": "created" })
         );
+    }
+
+    #[test]
+    fn a_name_of_a_repository_the_walk_no_longer_reaches_is_still_compared() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        fs::create_dir(r.join("store")).unwrap();
+        fs::write(r.join("store/config"), "").unwrap();
+        fs::write(r.join(".git"), "gitdir: store\n").unwrap();
+        let roots = [r.clone()];
+        let s = snapshot(&roots);
+        fs::write(r.join(".git"), "gitdir: gone\n").unwrap();
+        fs::write(r.join("store/commondir"), "x").unwrap();
+        fs::remove_file(r.join("store/config")).unwrap();
+        assert_eq!(
+            names(&changed(&s, &roots)),
+            vec![
+                (".git".into(), "modified"),
+                ("store/commondir".into(), "created"),
+                ("store/config".into(), "removed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_whose_walk_cannot_be_finished_says_it_is_not_complete() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let a = r.join(".git/modules/a");
+        fs::create_dir_all(a.join("shut")).unwrap();
+        fs::write(a.join("config"), "").unwrap();
+        let s = snapshot(std::slice::from_ref(&r));
+        assert_eq!(report(&s), Report::default());
+        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        let can_read_all = fs::read_dir(a.join("shut")).is_ok();
+        let rep = report(&s);
+        fs::set_permissions(a.join("shut"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(can_read_all || rep == Report { changes: vec![], truncated: true }, "{rep:?}");
     }
 
     #[test]

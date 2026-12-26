@@ -7,13 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::facts::resolve_path;
 use crate::gitconfig::{self, gitfile_path, index_facts, is_plain, is_seen_repository, named_path, read_path_file};
-use crate::index::{self, gitlinks};
+use crate::index::{self, Left, TOO_MANY, gitlinks};
 
 /// The most listed folders with a `.git` read for one question.
 pub const MAX_FOLDERS: usize = 256;
-
-/// Why the list is not whole when there are more folders than [`MAX_FOLDERS`].
-const TOO_MANY: &str = "lists more folders than the host reads";
 
 /// A folder an index lists that holds a `.git`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +61,10 @@ impl Listed {
 
 /// Finds the folders listed for the repositories around `from`.
 pub fn find(from: &[PathBuf]) -> Listed {
-    find_within(from, MAX_FOLDERS, index::MAX_BYTES)
+    find_within(from, MAX_FOLDERS, Left::WHOLE)
 }
 
-fn find_within(from: &[PathBuf], most: usize, mut bytes: u64) -> Listed {
+fn find_within(from: &[PathBuf], most: usize, mut left: Left) -> Listed {
     let mut out = Listed::default();
     // Each repository to read, as its folder and the directories its `.git` leads to.
     let mut next: Vec<Folder> = from.iter().filter_map(|d| around(d)).collect();
@@ -76,7 +73,7 @@ fn find_within(from: &[PathBuf], most: usize, mut bytes: u64) -> Listed {
         if read.contains(&repo) {
             continue;
         }
-        let found = listed_by(&repo, &mut bytes);
+        let found = listed_by(&repo, &mut left);
         read.push(repo);
         let found = found.unwrap_or_else(|why| {
             out.unread = Some(why);
@@ -133,7 +130,7 @@ fn at(folder: &Path) -> Option<Folder> {
 }
 
 /// The folders with a `.git` that the index of `repo` lists.
-fn listed_by(repo: &Folder, bytes: &mut u64) -> Result<Vec<Folder>, &'static str> {
+fn listed_by(repo: &Folder, left: &mut Left) -> Result<Vec<Folder>, &'static str> {
     if !is_one(repo) {
         return Ok(vec![]);
     }
@@ -147,7 +144,7 @@ fn listed_by(repo: &Folder, bytes: &mut u64) -> Result<Vec<Folder>, &'static str
             Err(_) => return Ok(vec![]),
         },
     };
-    let links = gitlinks(gitdir, &work, hash, bytes)?;
+    let links = gitlinks(gitdir, &work, hash, left)?;
     Ok(links.iter().filter(|l| is_reached(&work, l)).filter_map(|l| at(&work.join(l).canonicalize().ok()?)).collect())
 }
 
@@ -269,6 +266,33 @@ mod tests {
         assert_eq!(paths, [r.join("w/y"), r.join("x")]);
     }
 
+    #[test]
+    fn a_work_tree_that_is_not_there_has_no_folders_and_a_config_not_read_is_said() {
+        let (_d, r) = root();
+        repository(&r.join("x"));
+        repository(&r.join("x/y"));
+        list(&r, "x");
+        list(&r.join("x"), "y");
+        let paths = |l: &Listed| l.folders.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&found(&r)), [r.join("x"), r.join("x/y")]);
+        let config = r.join("x/.git/config");
+        fs::write(&config, "[core]\n\tworktree = ../../gone\n").unwrap();
+        assert_eq!((paths(&found(&r)), found(&r).unread), (vec![r.join("x")], None));
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert_eq!((paths(&found(&r)), found(&r).unread), (vec![r.join("x")], Some(index::NOT_READ)));
+    }
+
+    #[test]
+    fn a_repository_with_sha256_ids_lists_its_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        git(&r, &["init", "-q", "--object-format", "sha256"]);
+        git(&r, &["init", "-q", "x"]);
+        git(&r, &["update-index", "--add", "--cacheinfo", &format!("160000,{},x", "1".repeat(64))]);
+        assert_eq!((found(&r).folders.len(), found(&r).unread), (1, None));
+    }
+
     // --- when a listed folder names a program ---
 
     #[test]
@@ -300,7 +324,7 @@ mod tests {
             repository(&r.join(x));
             list(&r, x);
         }
-        let at = |most, bytes| find_within(std::slice::from_ref(&r), most, bytes);
+        let at = |most, bytes| find_within(std::slice::from_ref(&r), most, Left { bytes, ..Left::WHOLE });
         assert_eq!((at(3, 1 << 20).folders.len(), at(3, 1 << 20).unread), (3, None));
         assert_eq!((at(2, 1 << 20).folders.len(), at(2, 1 << 20).unread), (2, Some(TOO_MANY)));
         assert_eq!(at(3, 10).unread, Some(index::TOO_LARGE));
@@ -334,7 +358,9 @@ mod tests {
                 })
                 .collect();
             took.sort();
-            eprintln!("{:?} (slowest {:?}), {} folders", took[10], took[20], found(Path::new(r)).folders.len());
+            let l = found(Path::new(r));
+            let (n, unread) = (l.folders.len(), l.unread);
+            eprintln!("{:?} (slowest {:?}), {n} folders, unread: {unread:?}, {r}", took[10], took[20]);
         }
     }
 }

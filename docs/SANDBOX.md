@@ -309,8 +309,13 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   - Where a listed folder's `.git` file leads to a directory that does not exist, macOS refuses making that directory;
     Linux reports it. A directory above it that does not exist either can be made, and what is then made in it is
     refused or reported the same way; one moved into place with it already inside is reported.
-  - One question reads at most 128 MiB of index files and 256 folders. Past either, or with an index the host cannot
-    read, the call is not refused: `protectedChangedTruncated` is true, and so is `repoConfigRunsCode`, with the reason.
+  - One question reads at most 128 MiB of index files and 256 folders with a `.git`, and of the names the indexes list
+    as folders at most 1 MiB and 20,000 parts (`a/b` is two; the folders a sparse index keeps closed count too). Past
+    any of these, or with an index the host cannot read, the call is not refused: `protectedChangedTruncated` is true,
+    and so is `repoConfigRunsCode`, with the reason.
+  - The host reads an index only where every way git has of reading it says the same: the length written for a name is
+    the name's, and the offsets an index holds for a git with threads are where its entries and extensions follow each
+    other. Any other index is one it cannot read.
   - One question took, as the median of 21 on macOS (release build, files cached): 0.1 ms with 500 files and no listed
     folder, 0.3 ms with three folders, 5 ms with 50, 3 ms with 100,000 files and three folders, and 25 ms with 1,000,000
     files and three folders (an index of 104 MB). The slowest single one was 182 ms. A git call asks up to four times.

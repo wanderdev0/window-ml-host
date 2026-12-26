@@ -1043,12 +1043,14 @@ host records, at `start` (once for a whole `pipe`, before its first stage), ever
 mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
 `modified`). `config`, `commondir`, `config.worktree` and `hooks` of every other repository git reads for a root,
 wherever it lies in the roots (docs/SANDBOX.md), are recorded and compared the same way, by those names alone: a new
-hook there shows as its `hooks` `modified`. Where a repository among another one's branches no longer has a `HEAD`,
-`objects` or `refs` that it had at `start`, that name is listed as `removed`, though it is not a held name, and the
-repository's own names are not held until it has them again. A `HEAD` put back outside a call is not reported. It is
-reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two
-calls in one root both see either's change. A repository in a subfolder of a root is not read. ABSENT means an older
-host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not
+hook there shows as its `hooks` `modified`. Where a call leaves a repository among another one's branches without git's
+shape, each `HEAD`, `objects` or `refs` that it had at `start` and no longer has is listed as `removed`, though it is
+not a held name, and the repository's own names are not held until it has that shape again. Git's shape is all three
+names, the last two as directories, or beside a `commondir` a `HEAD` alone. A name that is of another kind at `done`, a
+file where a directory was, counts as no longer there. A `HEAD` put back outside a call is not reported. The list is
+there for every call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls
+in one root both see either's change. A repository in a subfolder of a root is not read. ABSENT means an older host:
+unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not
 named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512 KiB of
 JSON, with `"protectedChangedTruncated": true` when it was cut, or when the repositories could not all be read at `done`
 (absent: complete). The bound, not the fallback below, is what keeps a `done` under the native limit (docs/SANDBOX.md).

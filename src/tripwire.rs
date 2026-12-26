@@ -368,6 +368,50 @@ mod tests {
     }
 
     #[test]
+    fn what_a_repository_among_branches_lost_is_named_when_it_has_gits_shape_no_more() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        fs::create_dir_all(r.join(".git/hooks")).unwrap();
+        fs::create_dir_all(r.join(".git/modules/a/refs")).unwrap();
+        fs::write(r.join(".git/modules/a/config"), "").unwrap();
+        let roots = [r.clone()];
+        let made = |x: &str, files: &[&str], dirs: &[&str]| {
+            let at = r.join(".git/modules/a/refs").join(x);
+            fs::create_dir(&at).unwrap();
+            files.iter().for_each(|f| fs::write(at.join(f), "a").unwrap());
+            dirs.iter().for_each(|n| fs::create_dir(at.join(n)).unwrap());
+            at
+        };
+        let step = |change: &dyn Fn()| {
+            let s = snapshot(&roots);
+            change();
+            names(&report(&s).changes)
+        };
+        let removed = |n: &str| vec![(format!(".git/modules/a/refs/{n}"), "removed")];
+
+        let x = made("x", &["HEAD"], &["objects", "refs"]);
+        assert_eq!(step(&|| fs::remove_dir(x.join("refs")).unwrap()), removed("x/refs"));
+
+        // Beside a `commondir` a `HEAD` is enough.
+        let y = made("y", &["HEAD", "commondir"], &["objects", "refs"]);
+        assert_eq!(step(&|| fs::remove_dir(y.join("objects")).unwrap()), vec![]);
+
+        // What was not there at the start is not gone.
+        let z = made("z", &["HEAD", "commondir"], &[]);
+        let head_for_objects = || {
+            fs::create_dir(z.join("objects")).unwrap();
+            fs::remove_file(z.join("HEAD")).unwrap();
+        };
+        assert_eq!(step(&head_for_objects), removed("z/HEAD"));
+
+        // A hook may have such a name.
+        assert_eq!(
+            step(&|| fs::write(r.join(".git/hooks/refs"), "").unwrap()),
+            vec![(".git/hooks".into(), "modified"), (".git/hooks/refs".into(), "created")]
+        );
+    }
+
+    #[test]
     fn a_report_whose_walk_cannot_be_finished_says_it_is_not_complete() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();

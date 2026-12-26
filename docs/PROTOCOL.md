@@ -1035,9 +1035,9 @@ envelope without it ran under the ordinary profile. `write: "today"` is the host
 envelope means, and what `done` reports for one — never `"roots"`. A worker may not SEND `"today"`; that is
 malformed. An ABSENT `envelope` on `done` means an older host; the extension treats that as unknown, never as narrow.
 
-`protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each `{
-"root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The host
-records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
+`protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each
+`{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
+host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
 (`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
 `.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
 mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`

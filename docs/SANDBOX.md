@@ -311,7 +311,10 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     refused or reported the same way; one moved into place with it already inside is reported.
   - One question reads at most 128 MiB of index files and 256 folders. Past either, or with an index the host cannot
     read, the call is not refused: `protectedChangedTruncated` is true, and so is `repoConfigRunsCode`, with the reason.
-  - @@TIMES@@
+  - One question took, as the median of 21 on macOS (release build, files cached): 0.1 ms with 500 files and no listed
+    folder, 0.3 ms with three folders, 5 ms with 50, 3 ms with 100,000 files and three folders, and 25 ms with 1,000,000
+    files and three folders (an index of 104 MB). The slowest single one was 182 ms. A git call asks up to four times.
+    Not measured on Linux.
 - **Three kinds of repository in a root are not held:**
   - A folder with git's own files in it under any name, in which a person runs git themselves. Set
     `git config --global safe.bareRepository explicit`: git then uses a repository it finds by `.git`, or one it is

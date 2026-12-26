@@ -2193,8 +2193,8 @@ mod tests {
             // The last bind at or above a path decides it.
             let how = |rel: &str| {
                 let p = r.join(rel);
-                let binds = a.windows(3).filter(|w| w[0].to_string_lossy().ends_with("bind") && w[1] == w[2]);
-                binds.filter(|w| p.starts_with(&w[2])).next_back().unwrap()[0].to_string_lossy().into_owned()
+                let mut binds = a.windows(3).filter(|w| w[0].to_string_lossy().ends_with("bind") && w[1] == w[2]);
+                binds.rfind(|w| p.starts_with(&w[2])).unwrap()[0].to_string_lossy().into_owned()
             };
             for held in [".envrc", ".vscode", ".git"] {
                 assert_eq!(how(held), "--ro-bind", "{held} with gitdir {to}");

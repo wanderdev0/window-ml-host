@@ -384,9 +384,7 @@ fn a_show_does_not_make_a_protected_name_writable() {
     h.close();
 }
 
-/// A `show` the group rule leaves unapplied releases no write: moving a linked template to a plain name, which needs
-/// no read, would let the same call read it there. Showing every held member releases the move.
-/// Nor one that is protected as a file.
+/// A `show` of a `.git` that is a file does not open it for writing.
 #[test]
 fn a_show_does_not_make_a_git_that_is_a_file_writable() {
     let (_d, r) = root();
@@ -399,6 +397,8 @@ fn a_show_does_not_make_a_git_that_is_a_file_writable() {
     h.close();
 }
 
+/// A `show` the group rule leaves unapplied releases no write: moving a linked template to a plain name, which needs
+/// no read, would let the same call read it there. Showing every held member releases the move.
 #[test]
 fn an_unapplied_show_does_not_let_a_linked_template_be_moved_out_of_its_hold() {
     let (_d, r) = root();

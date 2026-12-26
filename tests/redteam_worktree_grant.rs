@@ -981,7 +981,10 @@ fn redteam_a_grant_refuses_a_path_not_below_a_root_inside_a_git_dir_or_protected
     }
 
     // The uploads folder of a mount inside a root is refused, and anything below it.
-    let m = e.h.ok("mount", json!({ "session": "s1", "path": &e.root, "mode": "rw", "uploads": "window-ml-files/s1" }));
+    let m = e.h.ok(
+        "mount",
+        json!({ "session": "s1", "path": &e.root, "mode": "rw", "uploads": "window-ml-files/s1", "create": true }),
+    );
     let _ = m;
     let up = e.root.join("window-ml-files/s1");
     assert!(up.is_dir(), "the mount made the uploads folder");
@@ -1661,11 +1664,12 @@ fn redteam_b_remove_keeps_global_config_in_force_and_deletes_only_inside_the_fol
     assert_eq!(fs::read(root.join("outside-target.txt")).unwrap(), b"target\n", "a symlink's target stays");
 
     // includeIf (gitdir:) of a file INSIDE the root: its core.excludesFile alone lets the ignored file go.
+    // The trailing slash makes the pattern a directory prefix, matching a linked worktree's gitdir `.git/worktrees/<name>`.
     let list2 = root.join("list2.txt");
     fs::write(&list2, "*.fromif\n").unwrap();
     let inc2 = root.join("inc-if.gitconfig");
     fs::write(&inc2, format!("[core]\n\texcludesFile = {}\n", s(&list2))).unwrap();
-    fs::write(home.join(".gitconfig"), format!("[includeIf \"gitdir:{}/.git\"]\n\tpath = {}\n", s(&root), s(&inc2)))
+    fs::write(home.join(".gitconfig"), format!("[includeIf \"gitdir:{}/.git/\"]\n\tpath = {}\n", s(&root), s(&inc2)))
         .unwrap();
     let wt2 = plain_worktree(&root, "wt2", &e.head);
     fs::write(wt2.join("b.fromif"), "ignored by the includeIf list\n").unwrap();

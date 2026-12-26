@@ -1536,16 +1536,7 @@ fn row4_the_node_grant_is_dev_null_alone_with_no_entry_right_in_dev() {
             let nl = parse_kv_lines(&out, "N ");
             for (lab, v) in &nl {
                 let state = match lab.as_str() {
-                    "fd6" => v.first().map(String::as_str).unwrap_or("missing"),
-                    "stdio" => {
-                        if v.first().map(String::as_str) == Some("open_refused") {
-                            "open_refused"
-                        } else {
-                            let a = v.first().map(String::as_str).unwrap_or("");
-                            let b = v.get(1).map(String::as_str).unwrap_or("");
-                            if a == "0" || b == "0" { "pointed_writable" } else { "pointed_refused" }
-                        }
-                    }
+                    "fd6" | "stdio" => v.first().map(String::as_str).unwrap_or("missing"),
                     _ => "?",
                 };
                 if enforced {

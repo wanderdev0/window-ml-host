@@ -212,7 +212,11 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   repository only when the host has seen what git asks of one: a `HEAD` that is a ref or an object id, and the
   directories `objects` and `refs`, those two through `commondir` where there is one. A `.git` that is not a directory,
   a `HEAD` and a `commondir` are read only when each is a regular file, the first and the last of at most 1 MiB.
-  Anything else, and anything the host could not look at, is `true` with a fixed reason. `repo` then names the directory
+  Anything else, and anything the host could not look at, is `true` with a fixed reason. Git also goes into the folders
+  the repository's index lists as repositories, and into the ones their indexes list, so the config of each is read the
+  same way: the reasons of the first that makes git run a program are given, each as `in <folder>, which git's index
+  lists: <reason>` (`a folder` when its path is not plain characters). An index the host cannot read, or one past the
+  bounds in docs/SANDBOX.md, is `true` with the reason. When the nearest `.git` was not seen, `repo` names the directory
   that holds that `.git`, `remotes` is `null`, and the host runs no git query of its own there.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
@@ -1049,11 +1053,16 @@ not a held name, and the repository's own names are not held until it has that s
 names, the last two as directories, or beside a `commondir` a `HEAD` alone. A name that is of another kind at `done`, a
 file where a directory was, counts as no longer there. A `HEAD` put back outside a call is not reported. The list is
 there for every call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls
-in one root both see either's change. A repository in a subfolder of a root is not read. ABSENT means an older host:
-unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not
+in one root both see either's change. The folders that the index of the repository around a root lists as repositories,
+and the ones their own indexes list, are read the same way where they lie in the root: a folder's `.git` where it is not
+a directory, the four names in the directory it leads to, and each hook there that is not a `.sample` (at most 256 over
+all of them; past that the list is marked cut). A folder listed only at `done` has each of these names that exists as
+`created`, whenever it was made. A repository in a subfolder that no index lists is not read. ABSENT means an older
+host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not
 named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512 KiB of
-JSON, with `"protectedChangedTruncated": true` when it was cut, or when the repositories could not all be read at `done`
-(absent: complete). The bound, not the fallback below, is what keeps a `done` under the native limit (docs/SANDBOX.md).
+JSON, with `"protectedChangedTruncated": true` when it was cut, or when the repositories or an index could not all be
+read at `done` (absent: complete). The bound, not the fallback below, is what keeps a `done` under the native limit
+(docs/SANDBOX.md).
 
 `diff` is what changed in the call's repository during the call (window-ml's FILE_ATTACHMENTS.md, H13). The
 repository is the cwd's, or the one `repoArg` names. A `pipe` snapshots only its first stage's repository: a later

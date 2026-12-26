@@ -1269,6 +1269,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     // ones are not made either, nor removed.
     let mut containing = containing_names(plan);
     containing.extend(between_repositories(&plan.kept));
+    containing.extend(plan.kept.missing.iter().map(|m| re(&format!("^{}$", ci(&m.to_string_lossy())))));
     p.push(format!("(deny file-write-create file-write-unlink {})", containing.join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is

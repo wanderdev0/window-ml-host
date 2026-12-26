@@ -23,6 +23,7 @@ use crate::glob;
 use crate::held;
 use crate::hide_list::{self, Effect};
 use crate::kept::{self, Kept};
+use crate::listed;
 use crate::mounts::{self, Basis, Mount, Refusal, Splice, Stored};
 use crate::owners::{self, Entry, Ledger};
 use crate::procs;
@@ -790,7 +791,12 @@ impl Session {
             Some(i) if (1..argv.len()).contains(&(i as usize)) => facts::resolve_path(&argv[i as usize], &cwd).path,
             Some(_) => return fail("BadRequest", "repoArg is the index of an argument after argv[0]"),
         };
-        let repo = gitconfig::inspect(&repo_dir);
+        let mut repo = gitconfig::inspect(&repo_dir);
+        // Git goes into the folders the repository's index lists too (`git status` does).
+        if let Some(r) = repo.as_mut().filter(|r| !r.runs_code) {
+            r.reasons = listed::find(std::slice::from_ref(&r.root)).reasons(&r.root);
+            r.runs_code = !r.reasons.is_empty();
+        }
         let timeout_ms = opt_u64(a, "timeoutMs")?.unwrap_or(config.timeout_ms).clamp(1, MAX_TIMEOUT_MS);
         let memory_bound =
             opt_u64(a, "memoryBound")?.unwrap_or(config.memory_bound).clamp(MIN_MEMORY_BOUND, config.memory_max);
@@ -1332,7 +1338,7 @@ impl Session {
                 Kept::default()
             } else {
                 match kept::find(&p.config.roots) {
-                    Ok(k) => k,
+                    Ok(k) => Kept { missing: listed::find(&p.config.roots).missing(), ..k },
                     Err(m) => return failed(Fail("SandboxFailed", m)),
                 }
             };

@@ -249,17 +249,17 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   are held read-only on Linux only when they lie at the root's top and exist when the call starts. `write: "roots"`
   closes the second condition, not the first. An ABSENT envelope keeps the gap on Linux in every case — that is what
   "today" means, and the report-only tripwire watches it without closing it: `done.protectedChanged` (docs/PROTOCOL.md)
-  names a protected top-level name, a protected name in `.git` or `.config`, or a hook that changed during the call, on
-  both OSes, and the host never reverts it.
+  names a protected top-level name, a protected name in `.git` or `.config`, a hook, or one of those names in a folder
+  the index lists, that changed during the call, on both OSes, and the host never reverts it.
   `the_linux_floor_gap_is_reported_and_a_refused_write_reports_nothing` pins that the report matches the disk. The report
-  is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks`
-  entries are read per root, and the list stops at 256 changes or 512 KiB of JSON, whichever comes first, with
-  `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count alone would
-  not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to six bytes
-  each. Measured at that worst case (`the_report_fits_its_byte_budget_at_the_worst_case_and_says_so`): 92 changes,
-  522,575 bytes. A full report at the count bound with a 28-byte root and 37-byte hook names is 27,137 bytes.
-  The rest of a `done` is fixed in shape and well under 1 KB, so the event-shaped `TooLarge` fallback never has to
-  save one.
+  is bounded so that `done` always fits the 1 MiB native limit: at most 256 `.git/hooks` entries are read per root and
+  as many in all the folders the index lists, and the list stops at 256 changes or 512 KiB of JSON, whichever comes
+  first, with `protectedChangedTruncated: true` (`tripwire::MAX_HOOKS`, `MAX_CHANGES`, `MAX_REPORT_BYTES`). The count
+  alone would not do it: a change carries its root path (up to 4096 bytes) and a name whose control characters escape to
+  six bytes each. Measured at that worst case (`the_report_fits_its_byte_budget_at_the_worst_case_and_says_so`): 92
+  changes, 522,575 bytes. A full report at the count bound with a 28-byte root and 37-byte hook names is 27,137 bytes.
+  The rest of a `done` is fixed in shape and well under 1 KB, so the event-shaped `TooLarge` fallback never has to save
+  one.
 - **Two layers hold an existing protected name under `write: "roots"` on Linux, and one of them is not Landlock.**
   Landlock rights are inherited below the inode they are granted on: the root's `WriteFile` reaches every existing
   file beneath it, `.git`'s `MakeReg`/`RemoveFile` reach an existing `.git/hooks/`. What keeps `.envrc`, `.vscode/`,
@@ -298,6 +298,36 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     in `done.protectedChanged` and held from the next call on.
   - `put` and a mount's writers refuse the same names.
   - A repository may be a protected name of its root, or hold one (`gitdir: .vscode`): that name stays read-only.
+- **The repositories in folders the index lists are reported, not held** (`src/listed.rs`). Git goes into each folder
+  its index lists as a repository (a submodule, or any folder with a `.git` that was added), and into those that
+  folder's index lists. At `start` and at `done` the host reads the index of the repository around each root itself,
+  with no git started, and `done.protectedChanged` names a new or changed `.git` file, config or hook of each such
+  folder in a root, and every such name of a folder listed only since. `repoConfigRunsCode` is true when the config of a
+  listed folder names a program.
+  - Where a rule above holds one of these names, it stays held: at any depth under a `.git` on macOS, and in the
+    repositories a root's own keeps on both systems.
+  - Where a listed folder's `.git` file leads to a directory that does not exist, macOS refuses making that directory;
+    Linux reports it. A directory above it that does not exist either can be made, and what is then made in it is
+    refused or reported the same way; one moved into place with it already inside is reported.
+  - One question reads at most 128 MiB of index files and 256 folders with a `.git`, and of the names the indexes list
+    as folders at most 1 MiB and 20,000 parts (`a/b` is two; the folders a sparse index keeps closed count too). Past
+    any of these, or with an index the host cannot read, the call is not refused: `protectedChangedTruncated` is true,
+    and so is `repoConfigRunsCode`, with the reason.
+  - The host reads an index only where every way git has of reading it says the same: the length written for a name is
+    the name's, and the offsets an index holds for a git with threads are where its entries and extensions follow each
+    other. Any other index is one it cannot read.
+  - One question took, as the median of 21 on macOS (release build, files cached): 0.1 ms with 500 files and no listed
+    folder, 0.3 ms with three folders, 5 ms with 50, 3 ms with 100,000 files and three folders, and 25 ms with 1,000,000
+    files and three folders (an index of 104 MB). At the bounds on names: 20 ms with 20,000 names, 92 ms with 45 names in
+    a folder 440 deep. The slowest single one was 182 ms. A git call asks up to four times. Not measured on Linux.
+- **Three kinds of repository in a root are not held:**
+  - A folder with git's own files in it under any name, in which a person runs git themselves. Set
+    `git config --global safe.bareRepository explicit`: git then uses a repository it finds by `.git`, or one it is
+    given, and no other. The host sets it for a call's git and never writes the person's own configuration.
+  - On Linux, a repository in a plain subfolder of a root: its names are not held, and a change is reported only where
+    an index lists the folder. Git started at the root by the person goes into a listed one.
+  - A `.git` file that leads to a directory that does not exist, in a folder no index lists: a call can make that
+    directory, and it is reported once an index lists the folder. The host does not search a root for such files.
 - **On macOS, `/usr/bin/git` is a launcher, and the host runs the git behind it.** The launcher starts the git of the
   selected developer folder, a second program that `exec: "program-only"` refuses. So for a program whose real path is
   `/usr/bin/git` and which loads `/usr/lib/libxcselect.dylib`, the host asks `/usr/bin/xcode-select -p` for the folder,

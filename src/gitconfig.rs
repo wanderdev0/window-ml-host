@@ -58,12 +58,12 @@ fn in_kept_repositories(dir: &Path) -> bool {
 
 /// The path a gitfile or a `commondir` file holds, as git reads it: the line ends come off and nothing else, so a name
 /// with a space at either end is that name.
-fn named_path(s: &str) -> &str {
+pub(crate) fn named_path(s: &str) -> &str {
     s.trim_end_matches(['\n', '\r'])
 }
 
 /// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened.
-fn read_path_file(p: &Path) -> std::io::Result<String> {
+pub(crate) fn read_path_file(p: &Path) -> std::io::Result<String> {
     match std::fs::metadata(p)? {
         m if !m.is_file() => Err(std::io::Error::other("it is not a regular file")),
         m if m.len() > MAX_CONFIG_BYTES => Err(std::io::Error::other("it is larger than the host reads")),
@@ -90,7 +90,7 @@ const NOT_SEEN: &str = "the host could not see a repository in the nearest .git,
 
 /// Whether the host has seen what git asks of a repository: a `HEAD` in `gitdir` that is a ref or an object id, and in
 /// `common` the directories `objects` and `refs`, each open to a search. Anything it could not look at is not seen.
-fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
+pub(crate) fn is_seen_repository(gitdir: &Path, common: &Path) -> bool {
     // `x/.` resolves only where `x` is a directory this user may search, which is what git needs of the two.
     let dir = |n: &str| std::fs::metadata(common.join(n).join(".")).is_ok_and(|m| m.is_dir());
     reads_as_head(&gitdir.join("HEAD")) && dir("objects") && dir("refs")
@@ -115,6 +115,51 @@ fn reads_as_head(head: &Path) -> bool {
     }
     let id = start.trim_ascii_end();
     matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// What the repository's own config says of its index: the length of an object id in bytes, and the work tree the names
+/// in it are of when it is not the folder of the `.git`. The keys are git's (`extensions.objectFormat`,
+/// `extensions.worktreeConfig`, `core.worktree`), read where git reads them; an include is not followed. `None` when a
+/// config cannot be read, or one of the last two has a value that is none to git or to the host.
+pub(crate) fn index_facts(gitdir: &Path, common: &Path) -> Option<(usize, Option<PathBuf>)> {
+    let read = |f: PathBuf| match f.try_exists() {
+        Ok(false) => Some(vec![]),
+        Ok(true) => read_config(&f, "").ok(),
+        Err(_) => None,
+    };
+    let last = |of: &[Entry], section: &str, key: &str| {
+        let is = |e: &&Entry| e.section == section && e.subsection.is_none() && e.key == key;
+        of.iter().rfind(is).map(|e| e.value.clone())
+    };
+    let shared = read(common.join("config"))?;
+    let hash = match last(&shared, "extensions", "objectformat") {
+        Some(Some(v)) if v == "sha256" => 32,
+        _ => 20,
+    };
+    let per_worktree = match last(&shared, "extensions", "worktreeconfig") {
+        None => false,
+        Some(v) => git_bool(v.as_deref())?,
+    };
+    let own = if per_worktree { read(gitdir.join("config.worktree"))? } else { vec![] };
+    // Without the extension, git leaves the shared `core.worktree` to the main work tree. A repository with a
+    // `commondir` file is another one, whatever the file names.
+    let is_shared = per_worktree || gitdir.join("commondir").symlink_metadata().is_err();
+    let work = last(&own, "core", "worktree").or(last(&shared, "core", "worktree").filter(|_| is_shared));
+    match work {
+        None => Some((hash, None)),
+        Some(w) => Some((hash, Some(gitdir.join(w.filter(|w| !w.is_empty())?)))),
+    }
+}
+
+/// The boolean git reads from a value: `None` (a bare key) is true and an empty one false. `None` for a value that is
+/// none, and for a number in a form the host does not read (`0x0`, `0k`).
+fn git_bool(value: Option<&str>) -> Option<bool> {
+    let Some(v) = value else { return Some(true) };
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "" | "false" | "no" | "off" => Some(false),
+        n => git_int(n).map(|n| n != 0),
+    }
 }
 
 /// Finds the repository containing `dir` (walking up to the first `.git`) and inspects its config. `None` when `dir`
@@ -450,7 +495,7 @@ fn shown_path(p: &Path) -> String {
 
 /// Whether a name from a config file is short and of plain characters, so a reason may show it. A URL is not: it has a
 /// `:` or an `@`.
-fn is_plain(n: &str) -> bool {
+pub(crate) fn is_plain(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
 }
 
@@ -1331,6 +1376,83 @@ mod tests {
             "{:?}",
             r.reasons
         );
+    }
+
+    // --- the work tree an index is of ---
+
+    /// The work tree the host takes for the repository at `dir` and the one git does, for a `config` and a
+    /// `config.worktree` of its own.
+    fn work_trees(dir: &Path, gitdir: &Path, common: &Path, config: &str, own: &str) -> (Option<PathBuf>, PathBuf) {
+        std::fs::write(common.join("config"), format!("[core]\n\trepositoryformatversion = 1\n{config}")).unwrap();
+        std::fs::write(gitdir.join("config.worktree"), own).unwrap();
+        let mut git = std::process::Command::new("git");
+        git.args(["rev-parse", "--show-toplevel"]).current_dir(dir);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        let top = String::from_utf8(git.output().unwrap().stdout).unwrap();
+        let host = index_facts(gitdir, common).map(|(_, w)| w.map_or(dir.into(), |w| w.canonicalize().unwrap()));
+        (host, top.trim_end().into())
+    }
+
+    #[test]
+    fn the_work_tree_is_the_one_git_takes() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            assert!(std::process::Command::new("git").args(id).args(args).current_dir(&r).status().unwrap().success());
+        };
+        git(&["init", "-q", "m"]);
+        git(&["-C", "m", "commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&["-C", "m", "worktree", "add", "-q", "../w"]);
+        for n in ["shared", "own"] {
+            std::fs::create_dir(r.join(n)).unwrap();
+        }
+        let (main, linked) = (r.join("m/.git"), r.join("m/.git/worktrees/w"));
+        let own = format!("[core]\n\tworktree = {}\n", r.join("own").display());
+        let shared = format!("[core]\n\tworktree = {}\n", r.join("shared").display());
+        // The extension's line, and whether git takes it as on.
+        for (line, on) in [
+            ("", false),
+            ("worktreeConfig", true),
+            ("worktreeConfig =", false),
+            ("worktreeConfig = 0", false),
+            ("worktreeConfig = 00", false),
+            ("worktreeConfig = -0", false),
+            ("worktreeConfig = Off", false),
+            ("worktreeConfig = 2", true),
+            ("worktreeConfig = YES", true),
+        ] {
+            let extension = format!("[extensions]\n\t{line}\n");
+            let both = format!("{extension}{shared}");
+            for (config, own, in_main, in_linked) in [
+                (&both, &own, if on { "own" } else { "shared" }, if on { "own" } else { "w" }),
+                (&both, &String::new(), "shared", if on { "shared" } else { "w" }),
+                (&extension, &own, if on { "own" } else { "m" }, if on { "own" } else { "w" }),
+            ] {
+                let (host, git) = work_trees(&r.join("m"), &main, &main, config, own);
+                assert_eq!((host, git), (Some(r.join(in_main)), r.join(in_main)), "{line:?}, main, {config}{own}");
+                let (host, git) = work_trees(&r.join("w"), &linked, &main, config, own);
+                assert_eq!(
+                    (host, git),
+                    (Some(r.join(in_linked)), r.join(in_linked)),
+                    "{line:?}, linked, {config}{own}"
+                );
+            }
+        }
+        // A `commondir` file makes it another work tree's, with its own directory in it too.
+        std::fs::write(main.join("commondir"), ".\n").unwrap();
+        let (host, git) = work_trees(&r.join("m"), &main, &main, &shared, "");
+        assert_eq!((host, git), (Some(r.join("m")), r.join("m")));
+        // Values git refuses, and numbers in a form the host does not read.
+        for line in ["worktreeConfig = maybe", "worktreeConfig = 0x0", "worktreeConfig = 0k"] {
+            let config = format!("[extensions]\n\t{line}\n");
+            assert_eq!(work_trees(&r.join("m"), &main, &main, &config, "").0, None, "{line}");
+        }
+        for value in ["worktree", "worktree ="] {
+            let own = format!("[core]\n\t{value}\n");
+            let on = "[extensions]\n\tworktreeConfig = true\n";
+            assert_eq!(work_trees(&r.join("m"), &main, &main, on, &own).0, None, "{value}");
+        }
     }
 
     // --- the keys that run a program ---

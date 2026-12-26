@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::grant::Lift;
 use crate::hide_list::{self, Effect, Entry};
 
 /// Which sandbox this platform uses.
@@ -283,15 +284,30 @@ pub fn wrap_with(
     args: &[String],
     cwd: &Path,
 ) -> Option<(PathBuf, Vec<OsString>)> {
+    wrap_granted(av, plan, hides, None, program, args, cwd)
+}
+
+/// [`wrap_with`] for a call that has a grant: `plan` writes no root and execs git alone, and `lift` is what the call may
+/// write besides.
+pub fn wrap_granted(
+    av: &Availability,
+    plan: &Plan,
+    hides: &Hides,
+    lift: Option<&Lift>,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+) -> Option<(PathBuf, Vec<OsString>)> {
     let sandbox = av.program.clone()?;
     match av.kind? {
         Kind::Seatbelt => {
-            let mut a: Vec<OsString> = vec!["-p".into(), seatbelt_profile_with(plan, hides).into(), program.into()];
+            let mut a: Vec<OsString> =
+                vec!["-p".into(), seatbelt_profile_granted(plan, hides, lift).into(), program.into()];
             a.extend(args.iter().map(OsString::from));
             Some((sandbox, a))
         }
         Kind::Bwrap => {
-            let mut a: Vec<OsString> = bwrap_args_with(plan, cwd, hides);
+            let mut a: Vec<OsString> = bwrap_args_granted(plan, cwd, hides, lift);
             a.push("--".into());
             // An envelope narrower than today's floor rides an `exec-under` shim inside bwrap, which
             // applies the Landlock ruleset the host computed. An ABSENT envelope is today's floor and
@@ -302,7 +318,7 @@ pub fn wrap_with(
             if narrow {
                 let abi = av.landlock_abi?;
                 let exe = std::env::current_exe().ok()?;
-                let rules = landlock_rules(plan, abi);
+                let rules = landlock_rules_granted(plan, lift, abi);
                 let json = serde_json::to_string(&rules).ok()?;
                 a.push(exe.into());
                 a.push("exec-under".into());
@@ -377,6 +393,12 @@ pub struct LandlockRules {
     pub write_files: Vec<PathBuf>,
     /// Full write grants (a tree that may take new directories). Directories only.
     pub write_trees: Vec<PathBuf>,
+    /// Grants to remove, and nothing else: the files and directories in each of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_trees: Vec<PathBuf>,
+    /// Grants to remove a directory, and nothing else: each of these is the parent of one that goes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_dirs: Vec<PathBuf>,
     /// Nodes opened for writing and nothing else: `/dev/null`. Never the directory, whose rights reach all beneath it.
     pub write_nodes: Vec<PathBuf>,
     /// A credentialed call's forwarder, started before the ruleset applies.
@@ -472,7 +494,23 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
     // A held file is a bind of this same node, so the rule reaches it too. bubblewrap's binds are `nodev`, which refuses
     // to open the device there whatever Landlock grants.
     let write_nodes = vec![PathBuf::from("/dev/null")];
-    LandlockRules { abi, exec, write_edit, write_files, write_trees, write_nodes, forward }
+    let (remove_trees, remove_dirs) = (vec![], vec![]);
+    LandlockRules { abi, exec, write_edit, write_files, write_trees, remove_trees, remove_dirs, write_nodes, forward }
+}
+
+/// [`landlock_rules`] with what a grant lifts. The read-only binds hold what lies in these trees and is not lifted.
+fn landlock_rules_granted(plan: &Plan, lift: Option<&Lift>, abi: i32) -> LandlockRules {
+    let mut r = landlock_rules(plan, abi);
+    match lift {
+        None => {}
+        Some(Lift::Add { git, folder, .. }) => r.write_trees.extend([git.clone(), folder.clone()]),
+        Some(Lift::Remove { folder, entry, .. }) => {
+            r.remove_trees.extend([folder.clone(), entry.clone()]);
+            r.remove_dirs.extend([folder, entry].iter().filter_map(|p| p.parent()).map(Path::to_path_buf));
+        }
+        Some(Lift::Prune { worktrees }) => r.remove_trees.push(worktrees.clone()),
+    }
+    r
 }
 
 /// The exec set of one call: `program` plus its `#!` chain (including `env`'s target, resolved
@@ -1149,6 +1187,53 @@ pub fn seatbelt_profile(plan: &Plan) -> String {
 /// denied again: a credential directory, the held output, a root's top secret that no `show` decided, and on the write
 /// side every protected name. A `show`'s write is allowed only inside the roots. What the call names is allowed last.
 pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
+    seatbelt_profile_granted(plan, hides, None)
+}
+
+/// SBPL filter for `p` and everything in it, in any case.
+fn whole(p: &Path) -> String {
+    re(&format!("^{}(/|$)", ci(&p.to_string_lossy())))
+}
+
+/// The rules that lift, for a call with a grant, what the denials before them hold. What comes after them, the host's
+/// own files, is held whatever they say; a name a `hide` matches is left out of them.
+fn lifted(lift: &Lift, hides: &Hides) -> Vec<String> {
+    let hidden: Vec<String> = hides
+        .list
+        .iter()
+        .filter(|e| e.effect == Effect::Hide)
+        .map(|e| re(&e.pattern.sbpl_regex(e.effect)))
+        .chain(hides.targets.iter().map(|t| format!("(subpath {})", lit(t))))
+        .collect();
+    let but_hidden = |names: String| match hidden.is_empty() {
+        true => names,
+        false => format!("(require-all (require-any {names}) (require-not (require-any {})))", hidden.join(" ")),
+    };
+    match lift {
+        Lift::Add { git, folder, entry, .. } => {
+            // The entries of the other worktrees, which an ordinary call may edit, are not for this one.
+            let others = re(&format!("^{}/", ci(&git.join("worktrees").to_string_lossy())));
+            let names = format!("(literal {}) {}", lit(&folder.join(".git")), whole(entry));
+            // Both by name: a denial of one operation stands against a later rule for `file-write*`.
+            vec![
+                format!("(deny file-write* {others})"),
+                format!("(allow file-write* file-write-create file-write-unlink {})", but_hidden(names)),
+            ]
+        }
+        // Git looks at each name before it removes it, a secret's too, and reads none.
+        Lift::Remove { folder, entry, .. } => vec![
+            format!("(allow file-read-metadata {})", but_hidden(whole(folder))),
+            format!("(allow file-write-unlink {})", but_hidden(format!("{} {}", whole(folder), whole(entry)))),
+        ],
+        Lift::Prune { worktrees } => {
+            let inside = re(&format!("^{}/", ci(&worktrees.to_string_lossy())));
+            vec![format!("(allow file-write-unlink {})", but_hidden(inside))]
+        }
+    }
+}
+
+/// [`seatbelt_profile_with`] with what a grant lifts.
+fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> String {
     let mut p = vec![base_profile()];
     if let Some(port) = plan.proxy {
         // A credentialed call (src/credential.rs): its own proxy's port on localhost and nothing else, not even the
@@ -1200,6 +1285,9 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
     let mut write: Vec<String> = Vec::new();
     if plan.write != WriteScope::None {
         write.extend(plan.roots.iter().map(|r| format!("(subpath {})", lit(r))));
+    }
+    if let Some(Lift::Add { git, folder, .. }) = lift {
+        write.extend([git, folder].map(|p| format!("(subpath {})", lit(p))));
     }
     write.push(format!("(subpath {})", lit(&plan.tmp)));
     write.extend(
@@ -1284,6 +1372,10 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write-unlink {})", re(&top)));
         }
     }
+    if let Some(l) = lift {
+        p.push("; the grant".into());
+        p.extend(lifted(l, hides));
+    }
     if !plan.hidden.is_empty() {
         let hidden: Vec<String> = plan.hidden.iter().map(|h| format!("(subpath {})", lit(h))).collect();
         p.push(format!("(deny file-write* {})", hidden.join(" ")));
@@ -1331,6 +1423,29 @@ pub fn bwrap_args(plan: &Plan, cwd: &Path) -> Vec<OsString> {
 /// `hide` decided ([`Hides::masks`]) is, after the default masks. A mask is never skipped for a path the call names
 /// under it: that path is bound back, read-only, over the mask. A `show` under a masked directory is not released.
 pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> {
+    bwrap_args_granted(plan, cwd, hides, None)
+}
+
+/// The binds of a call with a grant, in order, each with whether it is writable: every other path stays read-only.
+fn lift_binds(lift: &Lift) -> Vec<(PathBuf, bool)> {
+    let read_only = |ps: &[PathBuf]| ps.iter().map(|p| (p.clone(), false)).collect::<Vec<_>>();
+    let parent = |p: &Path| p.parent().unwrap_or(p).to_path_buf();
+    match lift {
+        Lift::Add { git, existing, folder, .. } => {
+            [vec![(git.clone(), true), (folder.clone(), true)], read_only(existing)].concat()
+        }
+        // A mount point cannot be removed, so the folder and the entry are none: their parents are writable, and Landlock
+        // gives only the right to remove there.
+        Lift::Remove { folder, beside, entry, others } => {
+            [vec![(parent(folder), true)], read_only(beside), vec![(parent(entry), true)], read_only(others)].concat()
+        }
+        Lift::Prune { worktrees } if worktrees.is_dir() => vec![(worktrees.clone(), true)],
+        Lift::Prune { .. } => vec![],
+    }
+}
+
+/// [`bwrap_args_with`] for a call that may have a grant.
+fn bwrap_args_granted(plan: &Plan, cwd: &Path, hides: &Hides, lift: Option<&Lift>) -> Vec<OsString> {
     let mut a: Vec<OsString> = bwrap_fixed_args().into_iter().map(OsString::from).collect();
     if !plan.outlives_host {
         a.push("--die-with-parent".into());
@@ -1338,9 +1453,20 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     let mut push = |xs: &[&OsString]| a.extend(xs.iter().map(|x| (*x).clone()));
     let s = |x: &str| OsString::from(x);
     push(&[&s("--ro-bind"), &s("/"), &s("/"), &s("--dev"), &s("/dev"), &s("--proc"), &s("/proc")]);
-    for r in plan.roots.iter().chain(std::iter::once(&plan.tmp)) {
-        push(&[&s("--bind"), &r.clone().into(), &r.clone().into()]);
+    let writable: Vec<(PathBuf, bool)> = match lift {
+        None => plan.roots.iter().map(|r| (r.clone(), true)).collect(),
+        Some(l) => lift_binds(l),
+    };
+    for (p, writes) in writable.into_iter().chain(std::iter::once((plan.tmp.clone(), true))) {
+        push(&[&s(if writes { "--bind" } else { "--ro-bind" }), &p.clone().into(), &p.into()]);
     }
+    // Where the binds below apply: with a grant, only in what an `add` may write of the repository's git directory. All
+    // else is read-only already, and one of them would open it again.
+    let applies = |p: &Path| match lift {
+        None => true,
+        Some(Lift::Add { git, .. }) => p.starts_with(git) && !p.starts_with(git.join("worktrees")),
+        Some(_) => false,
+    };
     // A held path stays unreadable under any name a call can give it. A mask is found by path when the sandbox is
     // built, so each directory above a held path inside a root or the temp dir is bound onto itself: a mount point,
     // which no call can rename or remove. With them, what git reads for the roots: `modules` and `worktrees` read-only,
@@ -1357,6 +1483,7 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
     // Of two for one path the read-only one sorts last.
     ways.sort();
     ways.dedup();
+    ways.retain(|(p, _)| applies(p));
     for (p, how) in ways {
         push(&[&s(how), &p.clone().into(), &p.into()]);
     }
@@ -1364,18 +1491,18 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
         // Every protected name, from the lists the grants and the tripwire read, so a name added there is bound here.
         for rel in protected_rels() {
             let p = r.join(rel);
-            if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
+            if applies(&p) && std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
         }
         for n in PROTECTED_AS_FILE {
             let p = r.join(n);
-            if is_no_directory(&p) && !p.is_symlink() {
+            if applies(&p) && is_no_directory(&p) && !p.is_symlink() {
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
         }
     }
-    for p in plan.kept.held() {
+    for p in plan.kept.held().filter(|p| applies(p)) {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
             push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
         }

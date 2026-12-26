@@ -49,7 +49,7 @@ const INSIDE_GIT_DIR: &str =
 
 /// Whether `dir`, resolved, is `modules` or `worktrees` in a `.git`, or lies below one, anywhere in its path: git's own
 /// test, whatever repository is nearest. The names are compared as the file system does: in any case on macOS.
-fn in_kept_repositories(dir: &Path) -> bool {
+pub(crate) fn in_kept_repositories(dir: &Path) -> bool {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let parts: Vec<_> = dir.components().map(|c| c.as_os_str().to_string_lossy()).collect();
     let same = |a: &str, b: &str| if cfg!(target_os = "macos") { a.eq_ignore_ascii_case(b) } else { a == b };

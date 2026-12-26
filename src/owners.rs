@@ -45,13 +45,28 @@ pub struct Entry {
     /// A group a session started itself and declared with `register`, not one this host spawned. The host is not its
     /// parent: it never sees an exit status, and it signals the group only while the group is still the recorded one.
     pub registered: bool,
+    /// The roots the call may write, and the `.git/worktrees` of their repositories that existed when it started, each
+    /// with [`which_dir`]: on Linux it holds those and no other (src/grant.rs). From a ledger an older host wrote, the
+    /// roots of `protected`.
+    pub writes: Vec<PathBuf>,
+    pub worktrees: Vec<(PathBuf, String)>,
 }
 
 impl Entry {
+    /// Whether the call may make a name in `worktrees`, a repository's `.git/worktrees`: it writes a root that holds it
+    /// and does not hold this very directory. A call whose root lies further up never does, nor one that started before
+    /// the directory was made, or made again.
+    pub fn may_fill(&self, worktrees: &Path) -> bool {
+        let now = which_dir(worktrees);
+        let holds = |(p, which): &(PathBuf, String)| p == worktrees && now.as_ref() == Some(which);
+        self.writes.iter().any(|r| worktrees.starts_with(r)) && !self.worktrees.iter().any(holds)
+    }
+
     fn to_json(&self) -> Value {
         let mut v = json!({ "id": self.id, "pgid": self.pgid, "start": self.start, "owner": self.owner,
                 "startedMs": self.started_ms, "deadlineMs": self.deadline_ms, "memoryBound": self.memory_bound,
-                "protected": self.protected, "members": self.members });
+                "protected": self.protected, "members": self.members, "writes": self.writes,
+                "worktrees": self.worktrees });
         if self.registered {
             v["kind"] = json!("registered");
         }
@@ -64,6 +79,9 @@ impl Entry {
     }
 
     fn from_json(v: &Value) -> Option<Entry> {
+        let protected: Option<Snapshot> = serde_json::from_value(v["protected"].clone()).ok().flatten();
+        let writes = serde_json::from_value(v["writes"].clone())
+            .unwrap_or_else(|_| protected.as_ref().map(Snapshot::roots).unwrap_or_default());
         Some(Entry {
             id: v["id"].as_str()?.to_string(),
             pgid: u32::try_from(v["pgid"].as_u64()?).ok().filter(|p| *p > 1)?,
@@ -72,9 +90,11 @@ impl Entry {
             started_ms: v["startedMs"].as_u64().unwrap_or(0),
             deadline_ms: v["deadlineMs"].as_u64(),
             memory_bound: v["memoryBound"].as_u64().unwrap_or(0),
-            protected: serde_json::from_value(v["protected"].clone()).ok().flatten(),
+            protected,
             members: serde_json::from_value(v["members"].clone()).unwrap_or_default(),
             registered: v["kind"] == "registered",
+            writes,
+            worktrees: serde_json::from_value(v["worktrees"].clone()).unwrap_or_default(),
         })
     }
 }
@@ -168,6 +188,18 @@ impl Ledger {
         }
     }
 
+    /// Orders the starts of calls against a grant, over every host with this state directory: a call's start takes it
+    /// `alone: false` from before it looks at the roots until its row is written, a grant `alone: true` while it reads
+    /// the rows. `None` where it cannot be taken.
+    pub fn lock_starts(&self, alone: bool) -> Option<StartLock> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(self.path.with_file_name("starts.lock"), flags, Mode::from_raw_mode(0o600)).ok()?;
+        let how = if alone { FlockOperation::LockExclusive } else { FlockOperation::LockShared };
+        rustix::fs::flock(&fd, how).ok()?;
+        Some(StartLock { _fd: fd })
+    }
+
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -195,6 +227,20 @@ impl Ledger {
             Err(e) => eprintln!("wmlhost: the warden did not start: {e}"),
         }
     }
+}
+
+/// Tells the directory at `p` from another one made there later: an inode number is used again, the time it was made is
+/// not. `None` when there is none, or the file system does not say when it was made.
+pub fn which_dir(p: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir())?;
+    let made = m.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}:{}", m.dev(), m.ino(), made.as_nanos()))
+}
+
+/// What [`Ledger::lock_starts`] holds until it is dropped.
+pub struct StartLock {
+    _fd: std::os::fd::OwnedFd,
 }
 
 /// What a sweep found of hosts that are gone.
@@ -642,6 +688,8 @@ mod tests {
             protected: None,
             members: Vec::new(),
             registered: false,
+            writes: vec![],
+            worktrees: vec![],
         }
     }
 
@@ -656,6 +704,58 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("owners");
         (d, p)
+    }
+
+    // --- which calls may make a name in a repository's .git/worktrees ---
+
+    #[test]
+    fn a_call_holds_only_the_worktrees_directory_that_was_there_when_it_started() {
+        let (_d, r) = private_tmp();
+        let w = r.join(".git").join("worktrees");
+        std::fs::create_dir_all(&w).unwrap();
+        let mut c = sleeper();
+        let held = vec![(w.clone(), which_dir(&w).expect("the file system says when a directory was made"))];
+        let call = |writes: &Path, worktrees: &[(PathBuf, String)]| Entry {
+            writes: vec![writes.to_path_buf()],
+            worktrees: worktrees.to_vec(),
+            ..entry(&c, None)
+        };
+        assert!(!call(&r, &held).may_fill(&w), "it holds the directory");
+        assert!(call(&r, &[]).may_fill(&w), "there was none when it started");
+        assert!(call(r.parent().unwrap(), &[]).may_fill(&w), "its root lies further up");
+        assert!(!call(&r.join("sub"), &[]).may_fill(&w), "it does not write there");
+        // Through the ledger and back, for the hosts that read it.
+        let back = Entry::from_json(&call(&r, &held).to_json()).unwrap();
+        assert!(!back.may_fill(&w));
+        // The same path, another directory: removed and made again, and an older one moved into its place.
+        let older = r.join("older");
+        std::fs::create_dir(&older).unwrap();
+        std::fs::remove_dir(&w).unwrap();
+        std::fs::create_dir(&w).unwrap();
+        assert!(call(&r, &held).may_fill(&w), "made again");
+        std::fs::remove_dir(&w).unwrap();
+        std::fs::rename(&older, &w).unwrap();
+        assert!(call(&r, &held).may_fill(&w), "another one moved into its place");
+        c.kill().unwrap();
+        let _ = c.wait();
+    }
+
+    #[test]
+    fn a_row_of_an_older_host_may_fill_what_its_protected_roots_hold() {
+        let (_d, r) = private_tmp();
+        std::fs::create_dir_all(r.join(".git/worktrees")).unwrap();
+        let mut c = sleeper();
+        let mut row =
+            Entry { protected: Some(crate::tripwire::snapshot(std::slice::from_ref(&r))), ..entry(&c, None) }.to_json();
+        // The two fields as an older host wrote its rows: absent.
+        for k in ["writes", "worktrees"] {
+            row.as_object_mut().unwrap().remove(k);
+        }
+        let old = Entry::from_json(&row).unwrap();
+        assert!(old.may_fill(&r.join(".git/worktrees")));
+        assert!(!old.may_fill(Path::new("/elsewhere/.git/worktrees")));
+        c.kill().unwrap();
+        let _ = c.wait();
     }
 
     // --- sweeping a dead host's ledger ---

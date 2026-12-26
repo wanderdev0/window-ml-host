@@ -264,6 +264,22 @@ pub fn git_set(path: Option<&str>, in_root: &dyn Fn(&Path) -> bool) -> Vec<PathB
     git_set_behind(path, in_root, &crate::launcher::behind)
 }
 
+/// The directory where `git` finds the programs of its own subcommands. It runs unconfined.
+pub(crate) fn exec_path(git: &Path, path: &str) -> Option<PathBuf> {
+    let o = Command::new(git)
+        .arg("--exec-path")
+        .env_clear()
+        .env("PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let o = o.ok().filter(|o| o.status.success())?;
+    Some(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
 /// [`git_set`] with the lookup of the git a launcher starts given, so a test can answer it.
 fn git_set_behind(
     path: Option<&str>,
@@ -290,18 +306,7 @@ fn git_set_behind(
         }
         Some(_) => return vec![],
     };
-    let exec_path = Command::new(&git)
-        .arg("--exec-path")
-        .env_clear()
-        .env("PATH", path.unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    if let Some(o) = exec_path.ok().filter(|o| o.status.success()) {
-        let dir = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+    if let Some(dir) = exec_path(&git, path.unwrap_or_default()) {
         for name in ["git", "git-remote-http", "git-remote-https"] {
             let c = dir.join(name);
             if c.is_file() {

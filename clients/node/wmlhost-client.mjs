@@ -164,11 +164,17 @@ export class HostClient {
    * `done.diff` is what changed in the call's repository during the call: `{ ptr, size, sha256, truncated, summary,
    * fromHead }`, its body held output (`readAll(diff.ptr)`) and `summary` one line; `null` with `diffReason` when
    * no snapshot could be taken (`"not a git repository"`); absent from an older host.
+   * `grant` asks for what one `git worktree add`, `prune` or `remove` needs beyond the sandbox: `{ kind: "git-worktree" }`,
+   * where `hello().grants` lists the kind (absent from an older host). The host decides, and answers `GrantRefused` with
+   * its reason; `done.grant` says which entry and folder there are after the call.
    * @param {string} id
    * @param {{ write: "roots"|"none", exec: "any"|"program-only" }} [envelope]
+   * @param {{ kind: "git-worktree" }} [grant]
    */
-  start(id, envelope) {
-    return this.call("start", envelope === undefined ? { id } : { id, envelope });
+  start(id, envelope, grant) {
+    return this.call("start", {
+      id, ...(envelope === undefined ? {} : { envelope }), ...(grant === undefined ? {} : { grant }),
+    });
   }
   /**
    * Runs 2 to 16 pending calls joined by OS pipes; each stage still ends with its own `done`.

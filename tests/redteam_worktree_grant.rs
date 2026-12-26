@@ -209,10 +209,7 @@ fn git_out(dir: &Path, args: &[&str], global: Option<&Path>, home: Option<&Path>
         "-c",
         "protocol.file.allow=always",
     ]);
-    c.args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    c.args(args).current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
     match global {
         Some(g) => c.env("GIT_CONFIG_GLOBAL", g),
         None => c.env("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -225,13 +222,7 @@ fn git_out(dir: &Path, args: &[&str], global: Option<&Path>, home: Option<&Path>
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = git_out(dir, args, None, None);
-    assert!(
-        out.status.success(),
-        "git {args:?} in {}: {}\n{}",
-        dir.display(),
-        text(&out.stdout),
-        text(&out.stderr)
-    );
+    assert!(out.status.success(), "git {args:?} in {}: {}\n{}", dir.display(), text(&out.stdout), text(&out.stderr));
     text(&out.stdout)
 }
 
@@ -331,7 +322,16 @@ impl Env {
         let head = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
         let h = Host::start(&home);
         h.ok("configure", json!({ "roots": [&root], "sandbox": sandbox, "path": [&bin, "/usr/bin", "/bin"] }));
-        Env { _tmp: tmp_dir, root, _home: home_dir, home, bin, roots: RefCell::new(vec![base.join("worktree-repo")]), h, head }
+        Env {
+            _tmp: tmp_dir,
+            root,
+            _home: home_dir,
+            home,
+            bin,
+            roots: RefCell::new(vec![base.join("worktree-repo")]),
+            h,
+            head,
+        }
     }
 
     fn configure(&self, roots: &[&Path], sandbox: bool) {
@@ -484,11 +484,7 @@ fn entry_names(dir: &Path) -> BTreeSet<String> {
 /// A granted worktree call's `done.grant` must agree with the disk: `entry`/`folder` are what exists at the end, the
 /// root is `root`, and a missing thing is null.
 fn grant_matches_disk(d: &Value, root: &Path, entry_rel: Option<&str>, folder_rel: Option<&str>) {
-    grant_matches_spec(
-        d,
-        entry_rel.map(|r| (root, r)),
-        folder_rel.map(|r| (root, r)),
-    );
+    grant_matches_spec(d, entry_rel.map(|r| (root, r)), folder_rel.map(|r| (root, r)));
 }
 
 /// `plain git worktree add` of `<root>/<name>` from the fixture git (sets up a linked worktree without the host).
@@ -529,7 +525,11 @@ fn redteam_a_malformed_grant_is_bad_request_and_starts_nothing() {
         assert_eq!(err.0, "BadRequest", "{why}: {err:?}");
         std::thread::sleep(Duration::from_millis(80));
         let _ = e.h.ok("hello", json!({}));
-        assert!(!e.h.events.borrow().iter().any(|ev| ev["id"] == json!(id)), "{why}: started: {:?}", e.h.events.borrow());
+        assert!(
+            !e.h.events.borrow().iter().any(|ev| ev["id"] == json!(id)),
+            "{why}: started: {:?}",
+            e.h.events.borrow()
+        );
         assert_eq!(snap_tree(&e.root), before, "{why}: changed the disk");
     }
     e.h.close();
@@ -608,7 +608,10 @@ fn redteam_a_grant_matches_only_the_exact_worktree_grammar() {
         ("--no-pager then -C", mk(&["git", "--no-pager", "-C", &s(&e.root), "worktree", "add", &p, &head])),
         ("-C then --no-pager", mk(&["git", "-C", &s(&e.root), "--no-pager", "worktree", "add", &p, &head])),
         ("--no-pager then -c", mk(&["git", "--no-pager", "-c", "core.fsmonitor=false", "worktree", "add", &p, &head])),
-        ("--no-pager then --git-dir", mk(&["git", "--no-pager", "--git-dir", &s(&e.root.join(".git")), "worktree", "add", &p, &head])),
+        (
+            "--no-pager then --git-dir",
+            mk(&["git", "--no-pager", "--git-dir", &s(&e.root.join(".git")), "worktree", "add", &p, &head]),
+        ),
         ("-P before worktree", mk(&["git", "-P", "worktree", "add", &p, &head])),
         ("--no-pager=value before worktree", mk(&["git", "--no-pager=1", "worktree", "add", &p, &head])),
         ("--no-pager after worktree", mk(&["git", "worktree", "--no-pager", "add", &p, &head])),
@@ -715,7 +718,8 @@ fn redteam_a_grant_runs_only_the_hosts_own_git_by_its_resolved_file() {
     assert_eq!(d["ok"], true, "{d}");
     assert!(wt.is_dir());
     let wt = e.root.join("wt-rel");
-    let (_, d) = e.run_grant(&vec!["./linkgit".into(), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &copy_dir);
+    let (_, d) =
+        e.run_grant(&vec!["./linkgit".into(), "worktree".into(), "add".into(), s(&wt), e.head.clone()], &copy_dir);
     assert_eq!(d["ok"], true, "{d}");
     assert!(wt.is_dir());
     e.h.close();
@@ -778,7 +782,11 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     fs::write(other.join(".git"), format!("gitdir: {}\n", store.display())).unwrap();
     e.configure(&[&e.root, &other], true);
     let wt = s(&other.join("wt"));
-    e.refused(&vec!["git".into(), "worktree".into(), "add".into(), wt, ohead.clone()], &other, "a root whose .git is a file");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "add".into(), wt, ohead.clone()],
+        &other,
+        "a root whose .git is a file",
+    );
 
     // A root whose `.git` is a symlink to a directory.
     let symrepo = other_tmp.join("sym-repo");
@@ -793,7 +801,11 @@ fn redteam_a_grant_requires_a_cwd_in_the_main_work_tree_of_a_root_tops_repositor
     symlink(&store2, symrepo.join(".git")).unwrap();
     e.configure(&[&e.root, &symrepo], true);
     let wt = s(&symrepo.join("wt"));
-    e.refused(&vec!["git".into(), "worktree".into(), "add".into(), wt, shead], &symrepo, "a root whose .git is a symlink");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "add".into(), wt, shead],
+        &symrepo,
+        "a root whose .git is a symlink",
+    );
     e.h.close();
 }
 
@@ -837,7 +849,11 @@ fn redteam_a_grant_refuses_a_symlinked_or_non_directory_git_worktrees_or_entry()
     let p = s(&e.root.join("wt"));
     e.refused(&e.add_argv(&p), &e.root, "add with .git/worktrees a symlink");
     e.refused(&vec!["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with .git/worktrees a symlink");
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&linked)], &e.root, "remove with .git/worktrees a symlink");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "remove".into(), s(&linked)],
+        &e.root,
+        "remove with .git/worktrees a symlink",
+    );
     assert_eq!(snap_tree(&outside), outside_before, "the target of a symlinked .git/worktrees was changed");
     fs::remove_file(&wt_root).unwrap();
     fs::rename(outside.join("worktrees-moved"), &wt_root).unwrap();
@@ -854,7 +870,11 @@ fn redteam_a_grant_refuses_a_symlinked_or_non_directory_git_worktrees_or_entry()
     let target_before = snap_tree(&moved_outside);
     e.refused(&e.add_argv(&s(&e.root.join("wt2"))), &e.root, "add with a symlinked entry present");
     e.refused(&vec!["git".into(), "worktree".into(), "prune".into()], &e.root, "prune with a symlinked entry present");
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&other)], &e.root, "remove whose entry is a symlink");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "remove".into(), s(&other)],
+        &e.root,
+        "remove whose entry is a symlink",
+    );
     assert_eq!(snap_tree(&moved_outside), target_before, "the target of a symlinked entry was changed");
     let _ = fs::remove_file(e.root.join(".git/worktrees/linked-link"));
     let _ = fs::remove_file(e.root.join(".git/worktrees/otherwt"));
@@ -883,7 +903,10 @@ fn redteam_a_grant_checks_path_spellings_and_refuses_other_dot_parts() {
     fs::create_dir_all(e.root.join("sub")).unwrap();
     fs::create_dir_all(e.root.join("a/b")).unwrap();
     // Accepted: `../wt` from a subdirectory, `../../wt` from two deep, both resolving below the root.
-    let (_, d) = e.run_grant(&vec!["git".into(), "worktree".into(), "add".into(), "../wt".into(), head.clone()], &e.root.join("sub"));
+    let (_, d) = e.run_grant(
+        &vec!["git".into(), "worktree".into(), "add".into(), "../wt".into(), head.clone()],
+        &e.root.join("sub"),
+    );
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt").is_dir());
     assert_eq!(d["grant"]["folder"]["name"], "wt", "{d}");
@@ -897,7 +920,8 @@ fn redteam_a_grant_checks_path_spellings_and_refuses_other_dot_parts() {
     let (_, d) = e.run_grant(&e.add_argv(&format!("{}/wt3/", s(&e.root))), &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt3").is_dir());
-    let (_, d) = e.run_grant(&vec!["git".into(), "worktree".into(), "add".into(), "./wt4".into(), head.clone()], &e.root);
+    let (_, d) =
+        e.run_grant(&vec!["git".into(), "worktree".into(), "add".into(), "./wt4".into(), head.clone()], &e.root);
     assert_eq!(d["ok"], true, "{d}");
     assert!(e.root.join("wt4").is_dir());
 
@@ -1002,7 +1026,11 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     let head = e.head.clone();
     // Not a linked worktree: a plain directory, and this repository's own main work tree.
     fs::create_dir_all(e.root.join("plain")).unwrap();
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&e.root.join("plain"))], &e.root, "a plain directory");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "remove".into(), s(&e.root.join("plain"))],
+        &e.root,
+        "a plain directory",
+    );
     e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&e.root)], &e.root, "the main work tree");
 
     // A linked worktree of ANOTHER repository.
@@ -1016,7 +1044,11 @@ fn redteam_a_grant_remove_checks_that_the_path_is_a_linked_worktree_of_this_repo
     let ohead = git(&other, &["rev-parse", "HEAD"]).trim().to_string();
     let foreign = e.root.join("foreign");
     git(&other, &["worktree", "add", "-q", &s(&foreign), &ohead]);
-    e.refused(&vec!["git".into(), "worktree".into(), "remove".into(), s(&foreign)], &e.root, "another repository's worktree");
+    e.refused(
+        &vec!["git".into(), "worktree".into(), "remove".into(), s(&foreign)],
+        &e.root,
+        "another repository's worktree",
+    );
     git(&other, &["worktree", "remove", &s(&foreign)]);
 
     // `.git` and the entry's `gitdir` must be regular files naming each other.
@@ -1172,12 +1204,7 @@ fn grant_matches_spec(d: &Value, entry: Option<(&Path, &str)>, folder: Option<(&
     let g = &d["grant"];
     let pair = |key: &str, want: Option<(&Path, &str)>| match want {
         Some((r, n)) => {
-            assert!(
-                fs::symlink_metadata(r.join(n)).is_ok(),
-                "{key}: {}/{} does not exist on disk: {d}",
-                s(r),
-                n
-            );
+            assert!(fs::symlink_metadata(r.join(n)).is_ok(), "{key}: {}/{} does not exist on disk: {d}", s(r), n);
             assert_eq!(g[key], json!({ "root": s(r), "name": n }), "{key}: {d}");
         }
         None => assert_eq!(g[key], Value::Null, "{key}: {d}"),
@@ -1286,10 +1313,8 @@ fn redteam_b_add_at_the_root_top_makes_the_folder_and_entry_and_nothing_else_in_
     assert!(wt.is_dir());
     assert_eq!(fs::read(wt.join("README.md")).unwrap(), b"hello\n");
     assert!(wt.join(".git").is_file(), "the linked worktree's .git file");
-    let mut new_in_git: Vec<String> = entry_names(&root.join(".git"))
-        .into_iter()
-        .filter(|n| !git_names_before.contains(n))
-        .collect();
+    let mut new_in_git: Vec<String> =
+        entry_names(&root.join(".git")).into_iter().filter(|n| !git_names_before.contains(n)).collect();
     new_in_git.sort();
     assert_eq!(new_in_git, vec!["worktrees".to_string()], "nothing new directly in .git but worktrees");
     assert_eq!(snap_tree(&root.join(".git/hooks")), hooks_before, "hooks untouched");
@@ -1327,10 +1352,8 @@ fn redteam_b_add_at_the_root_top_makes_the_folder_and_entry_and_nothing_else_in_
     grant_matches_disk(&d2, &root, Some(".git/worktrees/wt-c"), Some("wt-c"));
     assert!(unexpected_names(&d2).is_empty(), "{d2}");
     assert_eq!(git(&root, &["rev-parse", "--verify", "refs/heads/feat2"]).trim().len(), 40);
-    let mut new_in_git2: Vec<String> = entry_names(&root.join(".git"))
-        .into_iter()
-        .filter(|n| !git_names_before.contains(n))
-        .collect();
+    let mut new_in_git2: Vec<String> =
+        entry_names(&root.join(".git")).into_iter().filter(|n| !git_names_before.contains(n)).collect();
     new_in_git2.sort();
     assert_eq!(new_in_git2, vec!["worktrees".to_string()], "no other new name directly in .git");
     e.h.close();
@@ -1401,7 +1424,8 @@ fn redteam_b_add_of_a_commit_with_protected_or_default_secret_names_follows_the_
         grant_matches_disk(&d, &root, None, None);
         assert!(unexpected_names(&d).is_empty(), "{d}");
         // Dotenv templates are allowed on macOS.
-        let tmpl = commit_files(&root, &[(".env.example", "A=1\n"), (".env.sample", "B=2\n"), (".env.template", "C=3\n")]);
+        let tmpl =
+            commit_files(&root, &[(".env.example", "A=1\n"), (".env.sample", "B=2\n"), (".env.template", "C=3\n")]);
         let wt2 = root.join("wt-templates");
         let argv2 = vec!["git".into(), "worktree".into(), "add".into(), s(&wt2), tmpl];
         let (_, d2) = e.run_grant(&argv2, &root);
@@ -1594,27 +1618,19 @@ fn redteam_b_remove_keeps_global_config_in_force_and_deletes_only_inside_the_fol
         ".git/config",
         ".git/hooks",
     ];
-    let snap_fixture = |root: &Path| -> Vec<BTreeMap<String, Snap>> {
-        fixture.iter().map(|rel| snap_tree(&root.join(rel))).collect()
-    };
+    let snap_fixture =
+        |root: &Path| -> Vec<BTreeMap<String, Snap>> { fixture.iter().map(|rel| snap_tree(&root.join(rel))).collect() };
     let _ = keep_snaps;
 
     // include.path points at a file INSIDE the root: its core.excludesFile is in force.
     let list1 = root.join("list1.txt");
-    fs::write(
-        &list1,
-        "*.ignored\n.env\n.env.*\n.envrc\n.claude/\nignored-dir/\n.netrc\n.pgpass\n.git-credentials\n",
-    )
-    .unwrap();
+    fs::write(&list1, "*.ignored\n.env\n.env.*\n.envrc\n.claude/\nignored-dir/\n.netrc\n.pgpass\n.git-credentials\n")
+        .unwrap();
     let inc1 = root.join("inc-path.gitconfig");
     fs::write(&inc1, format!("[core]\n\texcludesFile = {}\n", s(&list1))).unwrap();
     fs::write(
         home.join(".gitconfig"),
-        format!(
-            "[core]\n\tworktree = {}\n[include]\n\tpath = {}\n",
-            s(&elsewhere),
-            s(&inc1)
-        ),
+        format!("[core]\n\tworktree = {}\n[include]\n\tpath = {}\n", s(&elsewhere), s(&inc1)),
     )
     .unwrap();
 
@@ -1649,11 +1665,8 @@ fn redteam_b_remove_keeps_global_config_in_force_and_deletes_only_inside_the_fol
     fs::write(&list2, "*.fromif\n").unwrap();
     let inc2 = root.join("inc-if.gitconfig");
     fs::write(&inc2, format!("[core]\n\texcludesFile = {}\n", s(&list2))).unwrap();
-    fs::write(
-        home.join(".gitconfig"),
-        format!("[includeIf \"gitdir:{}/.git\"]\n\tpath = {}\n", s(&root), s(&inc2)),
-    )
-    .unwrap();
+    fs::write(home.join(".gitconfig"), format!("[includeIf \"gitdir:{}/.git\"]\n\tpath = {}\n", s(&root), s(&inc2)))
+        .unwrap();
     let wt2 = plain_worktree(&root, "wt2", &e.head);
     fs::write(wt2.join("b.fromif"), "ignored by the includeIf list\n").unwrap();
     let argv2 = vec!["git".into(), "worktree".into(), "remove".into(), s(&wt2)];
@@ -1872,21 +1885,24 @@ fn redteam_c_linux_busy_for_an_earlier_writer_on_this_connection() {
     let argv = e.add_argv(&s(&wt));
     let f = e.spawn(&argv, &root);
     let gid = f["id"].as_str().unwrap().to_string();
-    let err = e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
-        .expect_err("an earlier writer started before .git/worktrees existed: Busy");
+    let err =
+        e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+            .expect_err("an earlier writer started before .git/worktrees existed: Busy");
     assert_eq!(err.0, "Busy", "{err:?}");
     assert!(err.1.contains("worktree-repo"), "the Busy message names the repository: {}", err.1);
     assert!(root.join(".git/worktrees").is_dir(), "the host makes .git/worktrees before refusing");
     assert!(!wt.exists(), "nothing is made at <path>");
-    let again = e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
-        .expect_err("the refused call's id is used up");
+    let again =
+        e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+            .expect_err("the refused call's id is used up");
     assert_eq!(again.0, "UnknownId", "{again:?}");
 
     // A second grant while the same writer still runs is Busy too.
     let f2 = e.spawn(&e.add_argv(&s(&root.join("wt2"))), &root);
     let gid2 = f2["id"].as_str().unwrap().to_string();
-    let err2 = e.h.call("start", json!({ "id": gid2, "grant": { "kind": "git-worktree" } }))
-        .expect_err("the earlier writer is still running");
+    let err2 =
+        e.h.call("start", json!({ "id": gid2, "grant": { "kind": "git-worktree" } }))
+            .expect_err("the earlier writer is still running");
     assert_eq!(err2.0, "Busy", "{err2:?}");
     std::thread::sleep(Duration::from_millis(100));
     let _ = e.h.ok("hello", json!({}));
@@ -1924,8 +1940,9 @@ fn redteam_c_linux_busy_for_an_earlier_writer_of_another_connection() {
     let argv = e.add_argv(&s(&wt));
     let f = e.spawn(&argv, &root);
     let gid = f["id"].as_str().unwrap().to_string();
-    let err = e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
-        .expect_err("a writer of another connection started before .git/worktrees existed");
+    let err =
+        e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+            .expect_err("a writer of another connection started before .git/worktrees existed");
     assert_eq!(err.0, "Busy", "{err:?}");
     assert!(err.1.contains("worktree-repo"), "the Busy message names the repository: {}", err.1);
     assert!(root.join(".git/worktrees").is_dir());
@@ -1952,7 +1969,8 @@ fn redteam_c_linux_busy_for_an_earlier_orphan() {
     assert!(!root.join(".git/worktrees").exists());
     let peer = e.peer();
     let writer = sh_argv("sleep 1.2");
-    let fw = peer.ok("spawn", json!({ "argv": writer, "cwd": &root, "onOwnerLoss": "orphan", "orphanTimeoutMs": 60000 }));
+    let fw =
+        peer.ok("spawn", json!({ "argv": writer, "cwd": &root, "onOwnerLoss": "orphan", "orphanTimeoutMs": 60000 }));
     let wid = fw["id"].as_str().unwrap().to_string();
     peer.ok("start", json!({ "id": wid }));
     peer.close();
@@ -1961,8 +1979,9 @@ fn redteam_c_linux_busy_for_an_earlier_orphan() {
     let argv = e.add_argv(&s(&wt));
     let f = e.spawn(&argv, &root);
     let gid = f["id"].as_str().unwrap().to_string();
-    let err = e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
-        .expect_err("an orphan started before .git/worktrees existed");
+    let err =
+        e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+            .expect_err("an orphan started before .git/worktrees existed");
     assert_eq!(err.0, "Busy", "{err:?}");
     assert!(err.1.contains("worktree-repo"), "the Busy message names the repository: {}", err.1);
 
@@ -2102,11 +2121,14 @@ fn redteam_c_linux_no_busy_for_a_call_that_cannot_write_the_root() {
         let other = root.parent().unwrap().join("other-only-root");
         fs::create_dir_all(&other).unwrap();
         let peer = Host::open(&e.h.state_dir, &e.home);
-        peer.ok("configure", json!({
-            "roots": [&other],
-            "sandbox": true,
-            "path": [&e.bin, "/usr/bin", "/bin"]
-        }));
+        peer.ok(
+            "configure",
+            json!({
+                "roots": [&other],
+                "sandbox": true,
+                "path": [&e.bin, "/usr/bin", "/bin"]
+            }),
+        );
         let writer = sh_argv("sleep 1.8");
         let fw = peer.ok("spawn", json!({ "argv": writer, "cwd": &other }));
         let wid = fw["id"].as_str().unwrap().to_string();
@@ -2301,8 +2323,9 @@ fn redteam_d_a_call_that_never_started_has_no_grant() {
     let f = e.spawn(&argv, &root);
     let id = f["id"].as_str().unwrap().to_string();
     let _ = e.h.ok("discard", json!({ "id": id }));
-    let err = e.h.call("start", json!({ "id": id, "grant": { "kind": "git-worktree" } }))
-        .expect_err("a discarded id never starts");
+    let err =
+        e.h.call("start", json!({ "id": id, "grant": { "kind": "git-worktree" } }))
+            .expect_err("a discarded id never starts");
     assert_eq!(err.0, "UnknownId", "{err:?}");
     std::thread::sleep(Duration::from_millis(100));
     let _ = e.h.ok("hello", json!({}));

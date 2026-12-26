@@ -175,10 +175,13 @@ fn parse(file: &[u8], hash: usize, left: &mut Left) -> Option<Listing> {
         }
     }
     let extensions = end - b.len();
-    // Git looks for this one at its place before the checksum, whatever the extensions before it say.
-    let last = file.get(end.saturating_sub(12 + hash)..end)?;
-    if last.starts_with(b"EOIE") && u32_of(&mut &last[8..])? as usize != extensions {
-        return None;
+    // Git looks for this one at its place before the checksum, whatever the extensions before it say: with the hash of
+    // 20 bytes it counts in every repository, and with the one it writes.
+    for n in [20, hash] {
+        let last = file.get(end.saturating_sub(12 + n)..end)?;
+        if last.starts_with(b"EOIE") && u32_of(&mut &last[8..])? as usize != extensions {
+            return None;
+        }
     }
     while !b.is_empty() {
         let kind = take(&mut b, 4)?;
@@ -416,6 +419,20 @@ mod tests {
         let hidden = |at| extension("ZZZZ", &[vec![0; 9], ending(at)].concat());
         assert_eq!(with(&[hidden(end)]), all);
         assert_eq!(with(&[hidden(end + 8)]), None);
+    }
+
+    #[test]
+    fn with_sha256_ids_the_end_marker_counts_at_both_its_places() {
+        // No entry, so the extensions start at 12.
+        let with = |n: usize, at| {
+            let marker = extension("EOIE", &[numbers(&[at]), vec![0; n]].concat());
+            let mut f = index_of(2, 0, &[extension("ZZZZ", &marker)]);
+            f.extend([0; 12]);
+            parse(&f, 32, &mut { Left::WHOLE }).is_some()
+        };
+        for n in [20, 32] {
+            assert!(with(n, 12) && !with(n, 20), "{n}");
+        }
     }
 
     #[test]

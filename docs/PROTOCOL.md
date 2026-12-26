@@ -48,6 +48,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
   "listing": true,                                                  // `done` and `mount`'s answer carry the session folder's `listing` (see "The session folder's listing"); false over the hub; an older host has no such field, and the worker lists with `list`
+  "basisStrings": true,                                             // `dev`, `ino` and `mtimeNs` are decimal strings in a `basis`, a `list` entry and the session folder's `listing` (see "Mounts"); false over the hub, where no basis travels: `mount`, `stat`, `list`, `fetch`, `store`, `remove` and `rename` are all refused there; an older host has no such field and sends numbers
   "filesArgv": true,                                                // `spawn` takes `files` and maps `/files` to a mount's uploads folder (see "`/files` in an argv"); false over the hub; an older host has no such field and would ignore `files`
   "hideList": true,                                                 // `spawn` takes `hideList` (see "The hide list"); an older host has no such field and would ignore it
   "splice": { "max": 1048576 },                                     // a store's `commit` takes `splice` (see "The splice"); `max` is the largest file it restores from; null over the hub; an older host has no such field and would ignore `splice`, so the worker never sends one without it
@@ -205,7 +206,14 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
   the host cannot stat, a worktree's `commondir` it cannot read or resolve, or a config or include it cannot read, is
   `true` with the reason. A path a gitfile or a `commondir` file names is shown to at most 256 characters, a cut one
   ending in `…`, with a control character as `?`. With no repository around `cwd` (or `repoArg`) it is `false` and
-  `repo` is `null`: there is no repository config to run. The person's global config is not read.
+  `repo` is `null`: there is no repository config to run. The person's global config is not read. For a `cwd` (or
+  `repoArg`) at or below `modules` or `worktrees` in a `.git`, at any depth, it is `true` with a fixed reason: git may
+  use a repository kept there, and `repo` describes the nearest one with a `.git`. The nearest `.git` counts as the
+  repository only when the host has seen what git asks of one: a `HEAD` that is a ref or an object id, and the
+  directories `objects` and `refs`, those two through `commondir` where there is one. A `.git` that is not a directory,
+  a `HEAD` and a `commondir` are read only when each is a regular file, the first and the last of at most 1 MiB.
+  Anything else, and anything the host could not look at, is `true` with a fixed reason. `repo` then names the directory
+  that holds that `.git`, `remotes` is `null`, and the host runs no git query of its own there.
 - **`repo.remotes`** lists each remote the repository's own config names (its common config and `config.worktree`),
   in config order, on any host: `name`, `host` lowercased as spelled (a trailing dot or a punycode name stays as it
   is), and `target`, the canonical `owner/repo`, lowercased with a trailing `.git` stripped (window-ml's
@@ -220,6 +228,7 @@ The answer is the RESOLVED FACTS, everything a policy is given about the call (`
     - a remote with more than one URL;
     - a remote whose name is not plain characters;
     - a config it cannot read;
+    - a nearest `.git` in which it saw no repository;
     - a URL that is longer than 2048 characters, or outside printable ASCII;
     - a percent-escape, another port, or a path that is not exactly two segments;
     - a URL that carries any userinfo other than the plain ssh user `git`.
@@ -385,7 +394,9 @@ reports `"envelope": { "write": …, "exec": "program-only", "profile": "credent
 its verdict. **The host spawns nothing without it.** A second `start` of the same id fails `UnknownId`.
 
 What the host enforces whatever the verdict was: argv executed directly with no shell, git's `core.fsmonitor` off and
-`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config) and its optional locks off,
+`core.pager` set to `cat` (through `GIT_CONFIG_COUNT`, over the repository's own config), `safe.bareRepository` set to
+`explicit` the same way (from git 2.38: git in a call uses a repository it finds by `.git` or one the argv names, so a
+mirror clone needs `--git-dir`), its optional locks off,
 `program.path` executed, or `program.runs` when it is present (so a `PATH` change in between cannot swap it), stdin
 closed, no terminal, a new process group, the scrubbed environment, the time limit, the output cap, and the OS sandbox
 when `sandboxed` was true. If the sandbox then fails to start, the call's `done` carries
@@ -563,10 +574,10 @@ stat    args:  { "session": "chat-7f", "mount": "m4", "path": "src/a.rs" }      
         value: { "mount": "m4", "path": "src/a.rs", "inMount": true, "mode": "rw", "secret": false, "protected": false,
                  "kind": "file", "exists": true, "inUploads": false, "inAttached": false,
                  "ignored": false, "gitUndoable": true, "hardLinked": false,
-                 "basis": { "dev": 16777234, "ino": 8812345, "size": 912, "mtimeNs": 1760000000123456789, "sha256": "<hex>" } }
+                 "basis": { "dev": "16777234", "ino": "8812345", "size": 912, "mtimeNs": "1760000000123456789", "sha256": "<hex>" } }
 list    args:  { "session": "…", "mount": "m4", "path": "src", "offset": 0, "limit": 2000 }       // offset, limit optional
         value: { "mount": "m4", "path": "src", "total": 2, "more": false,
-                 "entries": [{ "name": "a.rs", "kind": "file", "size": 912, "mtimeNs": 1760000000123456789 }] }
+                 "entries": [{ "name": "a.rs", "kind": "file", "size": 912, "mtimeNs": "1760000000123456789" }] }
 fetch   args:  { "session": "…", "mount": "m4", "path": "src/a.rs", "basis": { … },
                  "offset": 0, "length": 524288, "cap": 67108864 }                  // offset, length, cap optional
         value: { "mount": "m4", "path": "src/a.rs", "offset": 0, "size": 912, "eof": true, "data": { "$bytes": "<base64>" } }
@@ -664,9 +675,10 @@ remade one included.
   git reads for the mount: the common git directory's, for a linked worktree. The line is the folder's path from the
   work tree's top, anchored, with every gitignore metacharacter escaped: `/window-ml-files/` for a mount at the top,
   `/sub/window-ml-files/` for one at `sub`. It is best effort and never fails the mount. No line is written outside a
-  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when there is no
-  `info/` (never created, so a gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not
-  a writable regular file of at most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
+  repository; when `.git`, `info/` or `info/exclude` is a symlink or a gitfile does not resolve; when the host saw no
+  repository in the nearest `.git` ("spawn", `repoConfigRunsCode`); when there is no `info/` (never created, so a
+  gitfile cannot aim the host at a directory of its choosing); when `info/exclude` is not a writable regular file of at
+  most 1 MiB; or when a name on the path has a newline or is not UTF-8. An absent
   `info/exclude` in an existing `info/` is created (`O_CREAT | O_EXCL | O_NOFOLLOW`, 0644). A remount never writes the
   line, even after the person removed it.
 
@@ -676,7 +688,7 @@ the program exited and before `done` is sent. No other call or event carries it.
 
 ```jsonc
 "listing": { "entries": [{ "path": "attached/h1/q3.csv", "kind": "file", "size": 912,
-                           "mtimeNs": 1760000000123456789, "dev": 16777234, "ino": 8812345 }],
+                           "mtimeNs": "1760000000123456789", "dev": "16777234", "ino": "8812345" }],
              "truncated": false }                    // or true, with "truncatedBy": "entries" | "bytes"
 "listing": { "error": { "code": "FolderGone", "message": "…" } }    // the folder could not be opened
 ```
@@ -747,11 +759,19 @@ would run as code. `hardLinked` is `st_nlink > 1` of a regular file. `ignored` i
 the worker judges on, and is `null` for anything but a regular file:
 
 ```jsonc
-{ "dev": 16777234, "ino": 8812345, "size": 912, "mtimeNs": 1760000000123456789, "sha256": "<hex>" }
+{ "dev": "16777234", "ino": "8812345", "size": 912, "mtimeNs": "1760000000123456789", "sha256": "<hex>" }
 ```
 
 `sha256` is present only for a file of at most 1 MiB (`DIFF_CAP`), hashed from the same descriptor the other fields
 came from; past it the basis is identity, size and time alone. The worker sends the basis back as it got it.
+
+`dev`, `ino` and `mtimeNs` are 64-bit integers written as decimal strings, here and wherever an entry carries them
+(`list`, the session folder's `listing`): a JavaScript number holds every integer only up to 2^53, and `mtimeNs` is
+past it for any file changed since 1970-04-15. `size` is a number. In a basis sent back, a string is 1 to 20 digits,
+with a `-` before them allowed for `mtimeNs` alone, and anything else is `BadRequest`: a blank, a `+`, an exponent, a
+fraction, a zero before another digit, `-0`, a value past 64 bits. A JSON integer is accepted for the three as well; a
+JSON number with a fraction or an exponent (`1.8e18`) is `BadRequest`. Either is compared exactly, so a number that was
+rounded on the way is `ChangedSinceJudged`.
 
 **`list`** is one page of the directory's entries, sorted bytewise by name, `.` and `..` left out. `limit` is clamped to
 1..=2000 and defaults to 2000, `offset` defaults to 0 and `more` says entries remain past the page. An entry is
@@ -1019,14 +1039,14 @@ malformed. An ABSENT `envelope` on `done` means an older host; the extension tre
 `{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
 host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
 (`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
-`.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size, mode, `mtime` and `ctime`, and
-compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks` `modified`). It is reported for every
-call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls in one root both
-see either's change. A nested repository's hooks are not read. ABSENT means an older host: unknown, never "nothing". It
-is bounded: at most 256 hooks per root are read (by name; past that a new hook is not named, but `.git/hooks` itself is
-reported `modified`), and the list holds at most 256 changes and at most 512 KiB of JSON, with
-`"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback below, is what keeps
-a `done` under the native limit (docs/SANDBOX.md).
+`.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
+mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
+`modified`). It is reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call,
+not BY it: two calls in one root both see either's change. A nested repository's hooks are not read. ABSENT means an
+older host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook
+is not named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512
+KiB of JSON, with `"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback
+below, is what keeps a `done` under the native limit (docs/SANDBOX.md).
 
 `diff` is what changed in the call's repository during the call (window-ml's FILE_ATTACHMENTS.md, H13). The
 repository is the cwd's, or the one `repoArg` names. A `pipe` snapshots only its first stage's repository: a later

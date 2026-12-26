@@ -2,10 +2,10 @@
 //! reported as `protectedChanged` and never reverted.
 //!
 //! The names are the ones that run code LATER, when an editor, git, direnv or an MCP client acts on them
-//! (`sandbox::protected_rels()`, and each entry of `.git/hooks`). The OS sandbox holds the existing
-//! ones read-only, but on Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this reports
-//! what the call's lifetime left behind, on both OSes. It reports and never attributes: two calls in one root see each
-//! other's change. Only the top of each root is read; a nested repository's hooks are not walked.
+//! (`sandbox::protected_rels()`, each entry of `.git/hooks`, and a `.git` that is a file). The OS sandbox holds the
+//! existing ones read-only, but on Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this
+//! reports what the call's lifetime left behind, on both OSes. It reports and never attributes: two calls in one root
+//! see each other's change. Only the top of each root is read; a nested repository's hooks are not walked.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::kept::{self, Kept};
-use crate::sandbox::protected_rels;
+use crate::sandbox::{PROTECTED_AS_FILE, protected_rels};
 
 /// What a name looked like: enough to tell a create, a remove, an edit, a `chmod` or a replacement apart. `ctime` is
 /// kept because a program can set `mtime` back (`touch -d`) but not `ctime`.
@@ -30,6 +30,8 @@ struct Stamp {
 
 /// `S_IFMT`: the file-type bits of `st_mode`, the same on Linux and macOS.
 const S_IFMT: u32 = 0o170000;
+/// `S_IFDIR`: a directory's type, the same on both.
+const S_IFDIR: u32 = 0o040000;
 
 impl Stamp {
     fn of(path: &Path) -> Option<Stamp> {
@@ -106,6 +108,11 @@ pub fn snapshot(roots: &[PathBuf]) -> Snapshot {
         for name in names_of(root, &kept) {
             let stamp = Stamp::of(&root.join(&name));
             out.push((root.clone(), name, stamp));
+        }
+        // Protected wherever it is not a directory: as one it counts as absent, so git's own writes in it move nothing.
+        for n in PROTECTED_AS_FILE {
+            let stamp = Stamp::of(&root.join(n)).filter(|s| s.kind != S_IFDIR);
+            out.push((root.clone(), n.to_string(), stamp));
         }
     }
     Snapshot(out)
@@ -310,6 +317,25 @@ mod tests {
     }
 
     #[test]
+    fn a_git_that_is_a_file_is_read_and_one_that_is_a_directory_counts_as_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let (roots, git) = ([d.path().to_path_buf()], d.path().join(".git"));
+        let step = |change: &dyn Fn()| {
+            let s = snapshot(&roots);
+            change();
+            names(&changed(&s, &roots))
+        };
+        assert_eq!(step(&|| fs::write(&git, "gitdir: a\n").unwrap()), vec![(".git".into(), "created")]);
+        assert_eq!(step(&|| fs::write(&git, "gitdir: bc\n").unwrap()), vec![(".git".into(), "modified")]);
+        assert_eq!(step(&|| fs::remove_file(&git).unwrap()), vec![(".git".into(), "removed")]);
+        assert_eq!(step(&|| fs::create_dir(&git).unwrap()), vec![]);
+        assert_eq!(step(&|| fs::write(git.join("index"), "x").unwrap()), vec![]);
+        fs::remove_file(git.join("index")).unwrap();
+        fs::remove_dir(&git).unwrap();
+        assert_eq!(step(&|| std::os::unix::fs::symlink("x", &git).unwrap()), vec![(".git".into(), "created")]);
+    }
+
+    #[test]
     fn a_flood_of_hooks_is_bounded_and_still_reported() {
         let r = root();
         let roots = vec![r.path().to_path_buf()];
@@ -318,7 +344,10 @@ mod tests {
             fs::write(r.path().join(format!(".git/hooks/h{i:05}")), "").unwrap();
         }
         let after = snapshot(&roots);
-        assert!(after.0.len() <= protected_rels().count() + MAX_HOOKS, "the snapshot is bounded");
+        assert!(
+            after.0.len() <= protected_rels().count() + PROTECTED_AS_FILE.len() + MAX_HOOKS,
+            "the snapshot is bounded"
+        );
         let rep = report(&s);
         assert!(rep.changes.len() <= MAX_CHANGES);
         assert!(rep.truncated, "past the cap the report says it was cut");

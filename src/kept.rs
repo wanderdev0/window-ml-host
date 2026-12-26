@@ -6,6 +6,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::gitconfig::gitfile_path;
 use crate::sandbox::PROTECTED_GIT;
 
 /// The most repositories held for one call, over all its roots.
@@ -123,9 +124,7 @@ fn git_dir(root: &Path) -> Option<(PathBuf, bool)> {
     if md.is_dir() {
         return Some((dot.canonicalize().ok()?, false));
     }
-    let text = std::fs::read_to_string(&dot).ok()?;
-    let to = text.strip_prefix("gitdir:")?.trim();
-    let dir = root.join(to).canonicalize().ok()?;
+    let dir = root.join(gitfile_path(&dot)?).canonicalize().ok()?;
     dir.is_dir().then_some((dir, true))
 }
 
@@ -326,6 +325,22 @@ mod tests {
         assert_eq!(find(&[r.join("w")]).unwrap(), Kept::default());
         fs::write(r.join("w/.git"), "gitdir: ../gone\n").unwrap();
         assert_eq!(find(&[r.join("w")]).unwrap(), Kept::default());
+        // The path is read as git reads it: a space at its end is part of the name.
+        repository(&r.join("w/kept "));
+        fs::write(r.join("w/.git"), "gitdir: kept \n").unwrap();
+        assert_eq!(find(&[r.join("w")]).unwrap().pointed, [r.join("w/kept ")]);
+    }
+
+    #[test]
+    fn a_git_that_is_not_a_regular_file_is_not_opened() {
+        let (_d, r) = root();
+        assert!(std::process::Command::new("mkfifo").arg(r.join(".git")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(find(&[r]));
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("find returns");
+        assert_eq!(found, Ok(Kept::default()));
     }
 
     #[test]

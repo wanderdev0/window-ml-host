@@ -12,8 +12,25 @@ use window_ml_host::gitconfig::{RepoConfig, inspect};
 
 const MARKER: &str = "ZXQMARKER";
 
+/// What git asks of a repository's directory, and no config: `objects`, `refs` and a `HEAD` that reads as one.
+fn make_git_dir(git_dir: &Path) {
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(git_dir.join(d)).unwrap();
+    }
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// What git asks of a linked worktree's repository: a `HEAD` in its own git directory, `objects` and `refs` in the
+/// common one.
+fn make_worktree_repository(root: &Path, gitdir: &Path) {
+    for d in ["objects", "refs"] {
+        std::fs::create_dir_all(root.join(".git").join(d)).unwrap();
+    }
+    std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+}
+
 fn repo_at(root: &Path, cfg: &[u8], files: &[(&str, &[u8])]) {
-    std::fs::create_dir_all(root.join(".git")).unwrap();
+    make_git_dir(&root.join(".git"));
     std::fs::write(root.join(".git/config"), cfg).unwrap();
     for (rel, body) in files {
         let p = root.join(rel);
@@ -544,6 +561,7 @@ fn a_gitfile_or_commondir_path_is_bounded_and_controls_are_question_marks() {
     std::fs::write(gitdir.join("config.worktree"), "[core]\nhooksPath = /x\n").unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
     std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    make_worktree_repository(&root, &gitdir);
     let r = inspect(&wt).unwrap();
     assert!(r.runs_code, "{:?}", r.reasons);
     assert!(r.reasons.iter().any(|w| w.starts_with("core.fsmonitor runs a program")), "{:?}", r.reasons);
@@ -563,6 +581,7 @@ fn a_gitfile_or_commondir_path_is_bounded_and_controls_are_question_marks() {
     std::fs::write(root.join(".git/config"), "[core]\nfsmonitor = /x\n").unwrap();
     std::fs::write(wt.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
     std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    make_worktree_repository(&root, &gitdir);
     let r = inspect(&wt).unwrap();
     assert!(r.runs_code, "{:?}", r.reasons);
     assert!(r.reasons.iter().any(|w| w.starts_with("core.fsmonitor")), "{:?}", r.reasons);
@@ -610,7 +629,7 @@ fn a_git_symlink_asks_without_showing_its_target_and_unreadable_files_ask() {
     // An unreadable own config asks rather than passing as clean.
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join(".git")).unwrap();
+    make_git_dir(&root.join(".git"));
     std::fs::write(root.join(".git/config"), format!("[core]\nfsmonitor = /{MARKER}\n")).unwrap();
     std::fs::set_permissions(root.join(".git/config"), std::fs::Permissions::from_mode(0o000)).unwrap();
     let r = inspect(&root);
@@ -719,7 +738,7 @@ fn lookalikes_and_unreadable_configs_do_not_false_assure() {
     // A repository with no `.git/config` is clean, not an error.
     let d = tempfile::tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join(".git")).unwrap();
+    make_git_dir(&root.join(".git"));
     let r = inspect(&root).unwrap();
     assert!(!r.runs_code, "{:?}", r.reasons);
     assert!(r.reasons.is_empty(), "{:?}", r.reasons);

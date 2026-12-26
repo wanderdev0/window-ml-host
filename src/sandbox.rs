@@ -340,6 +340,15 @@ pub(crate) const PROTECTED_CONFIG: &[&str] = &["git"];
 /// The top-level directories that are writable except for the names listed with each.
 const PROTECTED_WITHIN: &[(&str, &[&str])] = &[(".git", PROTECTED_GIT), (".config", PROTECTED_CONFIG)];
 
+/// Names protected wherever they are not a directory. `.git` as a file says where a linked worktree's or a submodule's
+/// repository is; as a directory it is git's own to write, but for the names in `PROTECTED_GIT`.
+pub(crate) const PROTECTED_AS_FILE: &[&str] = &[".git"];
+
+/// Whether `path` exists and is not a directory: when a name in [`PROTECTED_AS_FILE`] is held.
+pub(crate) fn is_no_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+}
+
 /// Every protected name of a root, relative to it: those inside a directory (`PROTECTED_WITHIN`), then `PROTECTED_TOP`.
 /// Public so the integration tests enumerate the same list the sandbox binds.
 pub fn protected_rels() -> impl Iterator<Item = String> {
@@ -418,9 +427,10 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
                             continue;
                         }
                         if let Some((_, held)) = PROTECTED_WITHIN.iter().find(|(dir, _)| *dir == name) {
-                            // A project may keep a regular file named `.config` (the Linux kernel does). It gets a
-                            // file's rights, the root's edit grant: file-level ops on a file are a hard Landlock error.
-                            if name == ".config" && !ent.file_type().is_ok_and(|t| t.is_dir()) {
+                            // A project may keep a regular file named `.config` (the Linux kernel does), and a linked
+                            // worktree's `.git` is one. It gets a file's rights, the root's edit grant: file-level ops
+                            // on a file are a hard Landlock error. The read-only bind holds `.git`.
+                            if !ent.file_type().is_ok_and(|t| t.is_dir()) {
                                 continue;
                             }
                             write_files.push(ent.path());
@@ -1158,6 +1168,11 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
         root_top_secrets_with(&plan.roots, &[], &hides.earlier).iter().map(|h| format!("(literal {})", lit(h))),
     );
     p.push(format!("(deny file-write* {})", held_write.join(" ")));
+    let as_file: Vec<String> = PROTECTED_AS_FILE
+        .iter()
+        .map(|n| format!("(require-all (require-not (vnode-type DIRECTORY)) {})", re(&format!("/{}$", ci(n)))))
+        .collect();
+    p.push(format!("(deny file-write* {})", as_file.join(" ")));
     if !hides.list.is_empty() {
         let roots: Vec<String> = plan.roots.iter().map(|r| format!("(subpath {})", lit(r))).collect();
         for e in &hides.list {
@@ -1175,7 +1190,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
             p.push(format!("(deny file-write* {})", t.join(" ")));
         }
         // A `show` releases a default hold, never a name that runs code later.
-        p.push(format!("(deny file-write* {})", deny_write.join(" ")));
+        p.push(format!("(deny file-write* {} {})", deny_write.join(" "), as_file.join(" ")));
         // A `show` whose group stays held releases no write either: a rename needs no read, so moving a linked
         // template to a plain name would let the next command read it.
         let unshown: Vec<String> = root_top_secrets_with(&plan.roots, &hides.shown, &hides.earlier)
@@ -1276,6 +1291,12 @@ pub fn bwrap_args_with(plan: &Plan, cwd: &Path, hides: &Hides) -> Vec<OsString> 
         for rel in protected_rels() {
             let p = r.join(rel);
             if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
+                push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
+            }
+        }
+        for n in PROTECTED_AS_FILE {
+            let p = r.join(n);
+            if is_no_directory(&p) && !p.is_symlink() {
                 push(&[&s("--ro-bind"), &p.clone().into(), &p.into()]);
             }
         }
@@ -2053,6 +2074,24 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_binds_a_git_that_is_a_file_read_only_and_leaves_a_directory_to_git() {
+        let bound = |make: &dyn Fn(&Path)| {
+            let root = tempfile::tempdir().unwrap();
+            let git = root.path().join(".git");
+            make(&git);
+            let pl = Plan { roots: vec![root.path().to_path_buf()], ..plan() };
+            let a: Vec<String> =
+                bwrap_args(&pl, root.path()).iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            let p = git.display().to_string();
+            a.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == p && w[2] == p)
+        };
+        assert!(bound(&|p| std::fs::write(p, "gitdir: x\n").unwrap()));
+        assert!(!bound(&|p| std::fs::create_dir(p).unwrap()));
+        assert!(!bound(&|p| std::os::unix::fs::symlink("x", p).unwrap()), "a symlink is never followed into a bind");
+        assert!(!bound(&|_| ()));
+    }
+
+    #[test]
     fn landlock_grants_no_protected_name_and_leaves_the_files_to_the_re_bind() {
         // Each name as a DIRECTORY, the shape that would earn a full-write grant if the enumeration missed it.
         let root = tempfile::tempdir().unwrap();
@@ -2087,14 +2126,16 @@ mod tests {
     }
 
     #[test]
-    fn landlock_gives_a_regular_file_named_config_the_roots_edit_grant_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join(".config");
-        std::fs::write(&file, "x").unwrap();
-        let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
-        let rules = landlock_rules(&pl, 4);
-        assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
-        assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+    fn landlock_gives_a_regular_file_named_config_or_git_the_roots_edit_grant_alone() {
+        for name in [".config", ".git"] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join(name);
+            std::fs::write(&file, "x").unwrap();
+            let pl = Plan { roots: vec![root.path().to_path_buf()], write: WriteScope::Roots, ..plan() };
+            let rules = landlock_rules(&pl, 4);
+            assert!(!rules.write_files.contains(&file) && !rules.write_trees.contains(&file), "{rules:?}");
+            assert_eq!(rules.write_edit, [root.path()], "{rules:?}");
+        }
     }
 
     #[test]

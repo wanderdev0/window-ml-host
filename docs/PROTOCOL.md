@@ -543,7 +543,7 @@ commit args:  { "id": "p3", "replace": false }                                  
        value: { "id": "p3", "path": "/Users/sb/work/inbox/report.pdf", "rel": "inbox/report.pdf", "size": 48213, "sha256": "<hex>" }
 ```
 
-`put` checks, in order: `size` is at most `hello.put.max` (`TooLarge`); the last component of `path` is a normal name, not empty, `.` or `..`, with no trailing `/` (`BadRequest`); the parent directory exists (`NoParent`; the host never creates a directory) and its realpath lies in a root (`OutsideRoots`, which a `..` or a symlinked directory leading out also gives); the target is not a protected name of its root (`sandbox::protected_rels()`, relative to the root the parent lies in, compared case-insensitively) and does not look like a credential (`Protected`, with no verdict that can allow it, the same names the sandbox keeps a child from writing); the target is not a symlink (`IsSymlink`, whatever it points at) or a directory (`IsDirectory`). `exists` and `existingSize` are the worker's input for "an existing file always asks". The host opens the parent once and holds it as a directory descriptor with the put; every later step goes through it, so a path component swapped for a symlink afterwards cannot redirect the write: the bytes land in the original directory, wherever it has been renamed to.
+`put` checks, in order: `size` is at most `hello.put.max` (`TooLarge`); the last component of `path` is a normal name, not empty, `.` or `..`, with no trailing `/` (`BadRequest`); the parent directory exists (`NoParent`; the host never creates a directory) and its realpath lies in a root (`OutsideRoots`, which a `..` or a symlinked directory leading out also gives); the target is not a protected name of its root (`sandbox::protected_rels()`, and `.git` itself whether or not it is a directory; relative to the root the parent lies in, compared case-insensitively) and does not look like a credential (`Protected`, with no verdict that can allow it, the same names the sandbox keeps a child from writing); the target is not a symlink (`IsSymlink`, whatever it points at) or a directory (`IsDirectory`). `exists` and `existingSize` are the worker's input for "an existing file always asks". The host opens the parent once and holds it as a directory descriptor with the put; every later step goes through it, so a path component swapped for a symlink afterwards cannot redirect the write: the bytes land in the original directory, wherever it has been renamed to.
 
 `write` appends one chunk of at most 512 KiB (the limit of `read`). `offset` must equal the bytes received so far, so a gap, a repeat, a chunk over the cap, bytes past the declared `size` and a malformed `bytes` are `BadRequest`, and the message of an offset error names the expected one. The first chunk creates a temp file `.wmlhost-put-<id>-<random>` in the parent through the held descriptor (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`, so no other user reads or writes it while it is staged). A put of `size: 0` needs no chunk.
 
@@ -1039,14 +1039,14 @@ malformed. An ABSENT `envelope` on `done` means an older host; the extension tre
 `{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
 host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
 (`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
-`.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size, mode, `mtime` and `ctime`, and
-compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks` `modified`). It is reported for every
-call, sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls in one root both
-see either's change. A nested repository's hooks are not read. ABSENT means an older host: unknown, never "nothing". It
-is bounded: at most 256 hooks per root are read (by name; past that a new hook is not named, but `.git/hooks` itself is
-reported `modified`), and the list holds at most 256 changes and at most 512 KiB of JSON, with
-`"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback below, is what keeps
-a `done` under the native limit (docs/SANDBOX.md).
+`.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
+mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
+`modified`). It is reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call,
+not BY it: two calls in one root both see either's change. A nested repository's hooks are not read. ABSENT means an
+older host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook
+is not named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512
+KiB of JSON, with `"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback
+below, is what keeps a `done` under the native limit (docs/SANDBOX.md).
 
 `diff` is what changed in the call's repository during the call (window-ml's FILE_ATTACHMENTS.md, H13). The
 repository is the cwd's, or the one `repoArg` names. A `pipe` snapshots only its first stage's repository: a later

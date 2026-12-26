@@ -2295,6 +2295,117 @@ fn git_works_in_a_repository_its_submodule_and_its_worktrees() {
     h.close();
 }
 
+/// A repository `m`, its linked worktree `w` and another repository `o`, all in one directory.
+fn linked_worktree(r: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(ID).args(args).current_dir(r).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    };
+    for repo in ["m", "o"] {
+        git(&["init", "-q", repo]);
+        std::fs::write(r.join(repo).join("a"), "a\n").unwrap();
+        git(&["-C", repo, "add", "a"]);
+        git(&["-C", repo, "commit", "-q", "-m", "first"]);
+    }
+    git(&["-C", "m", "worktree", "add", "-q", "../w"]);
+    // A first commit there, so the directories git keeps for a worktree exist.
+    git(&["-C", "w", "commit", "-q", "--allow-empty", "-m", "second"]);
+    (r.join("m"), r.join("w"), r.join("o"))
+}
+
+/// The `.git` file of a linked worktree is not written, removed, replaced, moved or linked, and git works there.
+#[test]
+fn a_linked_worktrees_git_file_is_read_only_and_git_works_in_the_worktree() {
+    let (_d, r) = root();
+    let (m, w, o) = linked_worktree(&r);
+    let kept = std::fs::read_to_string(w.join(".git")).unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [m, w, o] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        let mut run = |argv: Value| {
+            let args = json!({ "argv": argv, "cwd": w });
+            if roots { run_envelope(&mut h, args, json!({ "write": "roots", "exec": "any" })).1 } else { h.run(args).1 }
+        };
+        std::fs::create_dir_all(w.join("d")).unwrap();
+        for script in [
+            "echo x >> .git",
+            "rm -f .git",
+            "echo x > d/x && mv -f d/x .git",
+            "mv .git d/moved",
+            "ln .git d/alias && echo x >> d/alias",
+        ] {
+            let d = run(json!(["sh", "-c", script]));
+            assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");
+            assert_eq!(std::fs::read_to_string(w.join(".git")).unwrap(), kept, "{script} (roots: {roots})");
+            assert_eq!(d["protectedChanged"], json!([]), "{script} (roots: {roots})");
+        }
+        std::fs::write(w.join("a"), format!("{roots}\n")).unwrap();
+        let commit: Vec<&str> = ["git"].into_iter().chain(ID).chain(["commit", "-q", "-m", "next"]).collect();
+        let from = o.to_str().unwrap();
+        for argv in [
+            json!(["git", "status", "--short"]),
+            json!(["git", "add", "a"]),
+            json!(commit),
+            json!(["git", "fetch", "-q", from]),
+            json!(["git", "checkout", "-q", "-b", format!("topic-{roots}")]),
+        ] {
+            let d = run(argv.clone());
+            assert_eq!(d["code"], 0, "{argv} (roots: {roots}): {d}");
+        }
+        // git replaces a changed file by removing it first, which `write: "roots"` refuses at a root's top.
+        let d = run(json!(["git", "checkout", "-q", "HEAD~1", "--", "a"]));
+        assert_eq!(d["code"] == 0, !roots, "git checkout of a top-level file (roots: {roots}): {d}");
+    }
+    h.close();
+}
+
+/// An absent `.git` is not made as a file on macOS, at any depth. On Linux the floor reports one at a root's top.
+#[test]
+fn a_git_file_is_not_made_on_macos_and_is_reported_on_linux_and_a_directory_is_written_in() {
+    let (_d, r) = root();
+    std::fs::create_dir(r.join("sub")).unwrap();
+    std::fs::write(r.join("sub/x"), "x").unwrap();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let mut run = |script: &str| h.run(json!({ "argv": ["sh", "-c", script], "cwd": r })).1;
+    for script in ["echo x > .git", "cp sub/x .git", "ln sub/x .git", "ln -s sub/x .git"] {
+        let d = run(script);
+        if cfg!(target_os = "macos") {
+            assert_ne!(d["code"], 0, "{script}: {d}");
+            assert!(r.join(".git").symlink_metadata().is_err(), "{script}");
+        } else {
+            assert_eq!(changes(&d["protectedChanged"]), vec![(".git".into(), "created".into())], "{script}: {d}");
+            std::fs::remove_file(r.join(".git")).unwrap();
+        }
+    }
+    if cfg!(target_os = "macos") {
+        for script in ["echo x > sub/.git", "echo x > sub/.GIT"] {
+            let d = run(script);
+            assert_ne!(d["code"], 0, "{script}: {d}");
+        }
+        std::fs::write(r.join("sub/.git"), "kept\n").unwrap();
+        let d = run("echo x >> sub/.git");
+        assert_ne!(d["code"], 0, "{d}");
+        std::fs::remove_file(r.join("sub/.git")).unwrap();
+    }
+    // A directory of that name is no such file: its own files are written. macOS makes neither (the row above).
+    std::fs::create_dir(r.join(".git")).unwrap();
+    let d = run("echo x > .git/index && touch .git && chmod 755 .git");
+    assert_eq!(d["code"], 0, "a directory is written in, and is itself git's to change: {d}");
+    assert_eq!(d["protectedChanged"], json!([]));
+    h.close();
+}
+
 /// What a call may do in `.config`: nothing it holds under `git` can be written, made, removed or moved, and a sibling
 /// directory is written freely. `mv .config` and back is refused with it.
 #[test]

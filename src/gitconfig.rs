@@ -62,6 +62,16 @@ fn named_path(s: &str) -> &str {
     s.trim_end_matches(['\n', '\r'])
 }
 
+/// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened: a
+/// FIFO would block the read.
+fn read_path_file(p: &Path) -> std::io::Result<String> {
+    match std::fs::metadata(p)? {
+        m if !m.is_file() => Err(std::io::Error::other("it is not a regular file")),
+        m if m.len() > MAX_CONFIG_BYTES => Err(std::io::Error::other("it is larger than the host reads")),
+        _ => std::fs::read_to_string(p),
+    }
+}
+
 /// Why the nearest `.git` answers for nothing when [`is_seen_repository`] did not see a repository in it.
 const NOT_SEEN: &str = "the host could not see a repository in the nearest .git, so git may use another one's config";
 
@@ -133,9 +143,13 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         return Some(r);
     } else if md.is_dir() {
         dotgit.clone()
+    } else if !md.is_file() {
+        flag(NOT_SEEN.into());
+        r.remotes = Err(NOT_SEEN.into());
+        return Some(r);
     } else {
         // A gitfile (`gitdir: <path>`): a worktree or a submodule.
-        match std::fs::read_to_string(&dotgit)
+        match read_path_file(&dotgit)
             .ok()
             .and_then(|s| s.strip_prefix("gitdir:").map(|p| named_path(p.strip_prefix(' ').unwrap_or(p)).to_string()))
         {
@@ -159,7 +173,7 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
     // A linked worktree keeps its shared config in the common dir, and may have its own config.worktree.
     // Only a `commondir` that is NotFound (a main worktree) falls back to the gitdir; one that cannot be read or does
     // not resolve would skip the shared config and report false, so it is runs-code with the reason.
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+    let common = match read_path_file(&gitdir.join("commondir")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
         Err(e) => {
             flag(format!("{} cannot be read: {e}", gitdir.join("commondir").display()));
@@ -1390,6 +1404,42 @@ mod tests {
             assert_eq!(r.common_dir, Some(root.join("kept ")), "by commondir: {by_commondir}");
             assert!(r.runs_code && r.reasons[0].starts_with("core.fsmonitor"), "{:?}", r.reasons);
         }
+    }
+
+    /// The three files that say where a repository is, each as a FIFO nobody writes to: the answer comes without a read.
+    #[test]
+    fn a_fifo_where_a_repository_names_itself_is_not_opened() {
+        let not_a_file = "commondir cannot be read: it is not a regular file";
+        for (name, reason) in [(".git", NOT_SEEN), (".git/HEAD", NOT_SEEN), (".git/commondir", not_a_file)] {
+            let (d, root) = repo_with("");
+            let fifo = root.join(name);
+            if name == ".git" {
+                std::fs::remove_dir_all(&fifo).unwrap();
+            } else if fifo.exists() {
+                std::fs::remove_file(&fifo).unwrap();
+            }
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(inspect(&root)));
+            let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect(name).unwrap();
+            assert!(r.runs_code && r.reasons.len() == 1, "{name}: {:?}", r.reasons);
+            assert!(r.reasons[0].ends_with(reason), "{name}: {:?}", r.reasons);
+            drop(d);
+        }
+    }
+
+    #[test]
+    fn a_path_file_past_the_size_the_host_reads_runs_code() {
+        let (_d, root) = repo_with("");
+        let long = "x".repeat(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(root.join(".git/commondir"), &long).unwrap();
+        let r = inspect(&root).unwrap();
+        assert!(r.runs_code && r.reasons[0].ends_with("it is larger than the host reads"), "{:?}", r.reasons);
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join(".git"), format!("gitdir: ../.git{}", "\n".repeat(MAX_CONFIG_BYTES as usize))).unwrap();
+        let r = inspect(&sub).unwrap();
+        assert!(r.runs_code && r.reasons.len() == 1, "{:?}", r.reasons);
     }
 
     /// Git stops at a gitfile that points nowhere, so its reason is its own.

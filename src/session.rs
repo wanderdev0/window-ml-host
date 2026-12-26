@@ -211,7 +211,7 @@ struct Recall {
 #[derive(Default)]
 struct Footing {
     writes: Vec<PathBuf>,
-    worktrees: Vec<PathBuf>,
+    worktrees: Vec<(PathBuf, String)>,
     /// Kept until the call has its row, so that a grant is decided before the call looked at the disk or after its row
     /// is there.
     _lock: Option<owners::StartLock>,
@@ -224,6 +224,12 @@ const ENTRY_LOOK: Duration = Duration::from_millis(10);
 /// The entries this host has given to calls (src/grant.rs), each with whether its call is still to make it or running.
 /// Never emptied: a call's report leaves out what others were given while it ran. One path for each `git worktree add`.
 type Given = HashMap<PathBuf, bool>;
+
+/// The entry git makes for `folder` now, unless a call this host gave it to is still to make it.
+fn free_entry(given: &Given, worktrees: &Path, folder: &Path) -> Option<PathBuf> {
+    let entry = grant::entry_path(worktrees, folder, |p| p.symlink_metadata().is_ok());
+    (given.get(&entry) != Some(&true)).then_some(entry)
+}
 
 /// A started call as `launch` hands it back: the process, the next stage's stdin when its stdout is piped on (or the
 /// error that stopped it being handed on), its `unappliedShows`, its recall and its footing.
@@ -1202,9 +1208,7 @@ impl Session {
         if made.as_ref().is_some_and(|m| !m.is_dir()) {
             return Err(refuse("the repository's .git/worktrees is not a directory".into()));
         }
-        if let Some(made) = made.filter(|_| linux) {
-            let made_ms = made.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            let made_ms = made_ms.map(|d| d.as_millis() as u64);
+        if linux && made.is_some() {
             let mine = self.state.lock().unwrap().entries();
             let others = match &self.host.owners_dir {
                 Some(dir) => owners::other_rows(dir, self.ledger.as_ref()),
@@ -1212,14 +1216,14 @@ impl Session {
             };
             // Another host's row may be of a call that has ended since.
             let runs = |e: &&Entry| !owners::members_of(e).is_empty();
-            if mine.iter().any(|e| e.may_fill(&worktrees, made_ms))
-                || others.iter().filter(|e| e.may_fill(&worktrees, made_ms)).any(|e| runs(&e))
+            if mine.iter().any(|e| e.may_fill(&worktrees))
+                || others.iter().filter(|e| e.may_fill(&worktrees)).any(|e| runs(&e))
             {
                 return fail(
                     "Busy",
                     format!(
-                        "a command that started before {} had a .git/worktrees directory is still running and could write \
-                         in it: run this command again when that one has ended",
+                        "another command is still running that could write in .git/worktrees of {}: run this command \
+                         again when that one has ended",
                         c.repo.display()
                     ),
                 );
@@ -1238,10 +1242,7 @@ impl Session {
             },
             grant::What::Add(folder) => {
                 let mut st = self.state.lock().unwrap();
-                let entry = grant::entry_path(&worktrees, folder, |p| p.symlink_metadata().is_ok());
-                if st.given.get(&entry) == Some(&true) {
-                    return Ok(None);
-                }
+                let Some(entry) = free_entry(&st.given, &worktrees, folder) else { return Ok(None) };
                 std::fs::create_dir(folder).map_err(|e| match e.kind() {
                     std::io::ErrorKind::AlreadyExists => refuse("something is at the path already".into()),
                     _ => refuse(format!("the folder cannot be made: {e}")),
@@ -1502,8 +1503,8 @@ impl Session {
                 footing._lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
             }
             footing.writes = p.config.roots.clone();
-            footing.worktrees = p.config.roots.iter().map(|r| r.join(".git").join("worktrees")).collect();
-            footing.worktrees.retain(|w| std::fs::symlink_metadata(w).is_ok_and(|m| m.is_dir()));
+            let all = p.config.roots.iter().map(|r| r.join(".git").join("worktrees"));
+            footing.worktrees = all.filter_map(|w| owners::which_dir(&w).map(|which| (w, which))).collect();
         }
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
@@ -2667,6 +2668,44 @@ mod tests {
         assert!(memory.files.is_empty());
         apply_recalls(&mut memory, &[plain()]);
         assert_eq!(inodes(&memory), [(1, 7)].into());
+    }
+
+    // --- a grant: one call at a time is still to make an entry of one name ---
+
+    #[test]
+    fn an_entry_given_to_a_call_that_has_not_made_it_is_not_given_again() {
+        let d = tempfile::tempdir().unwrap();
+        let trees = d.path().join("worktrees");
+        std::fs::create_dir(&trees).unwrap();
+        let (a, b) = (d.path().join("a/wt"), d.path().join("b/wt"));
+        let mut given = Given::new();
+        let first = free_entry(&given, &trees, &a).unwrap();
+        assert_eq!(first, trees.join("wt"));
+        given.insert(first.clone(), true);
+        assert_eq!(free_entry(&given, &trees, &b), None, "the first call is still to make it");
+        std::fs::create_dir(&first).unwrap();
+        assert_eq!(free_entry(&given, &trees, &b), Some(trees.join("wt1")), "it made it, and git takes the next name");
+        std::fs::remove_dir(&first).unwrap();
+        given.insert(first.clone(), false);
+        assert_eq!(free_entry(&given, &trees, &b), Some(first), "it ended without it");
+    }
+
+    #[test]
+    fn a_grant_is_its_kind_and_nothing_else() {
+        assert!(matches!(parse_grant(None), Ok(false)));
+        assert!(matches!(parse_grant(Some(&json!({ "kind": "git-worktree" }))), Ok(true)));
+        for v in [
+            json!(null),
+            json!(true),
+            json!("git-worktree"),
+            json!([]),
+            json!({}),
+            json!({ "kind": "git" }),
+            json!({ "kind": ["git-worktree"] }),
+            json!({ "kind": "git-worktree", "path": "/x" }),
+        ] {
+            assert!(matches!(parse_grant(Some(&v)), Err(Fail("BadRequest", _))), "{v}");
+        }
     }
 
     // --- register over the hub: refused before anything is looked at ---

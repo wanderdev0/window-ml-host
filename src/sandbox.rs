@@ -1210,10 +1210,15 @@ fn lifted(lift: &Lift, hides: &Hides) -> Vec<String> {
         false => format!("(require-all (require-any {names}) (require-not (require-any {})))", hidden.join(" ")),
     };
     match lift {
-        Lift::Add { folder, entry, .. } => {
+        Lift::Add { git, folder, entry, .. } => {
+            // The entries of the other worktrees, which an ordinary call may edit, are not for this one.
+            let others = re(&format!("^{}/", ci(&git.join("worktrees").to_string_lossy())));
             let names = format!("(literal {}) {}", lit(&folder.join(".git")), whole(entry));
             // Both by name: a denial of one operation stands against a later rule for `file-write*`.
-            vec![format!("(allow file-write* file-write-create file-write-unlink {})", but_hidden(names))]
+            vec![
+                format!("(deny file-write* {others})"),
+                format!("(allow file-write* file-write-create file-write-unlink {})", but_hidden(names)),
+            ]
         }
         // Git looks at each name before it removes it, a secret's too, and reads none.
         Lift::Remove { folder, entry, .. } => vec![

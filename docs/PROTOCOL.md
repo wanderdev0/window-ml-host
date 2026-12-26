@@ -44,6 +44,7 @@ the host answers each as it finishes, not in order. A message that is not an obj
   "peek": true,                                                     // this host answers `peek`; an older host has no such field
   "tilde": true,                                                    // this host expands a leading `~` in argv and cwd (see `spawn`); an older host has no such field
   "credentials": ["github"],                                        // the credential providers a `spawn` may name (see "A credentialed call"); [] where the sandbox cannot hold the profile (Linux without Landlock) and over the hub; an older host has no such field
+  "grants": ["git-worktree"],                                       // the grants a `start` takes (see "The optional `grant`"); [] where the sandbox cannot hold one (Linux without Landlock) and over the hub; an older host has no such field and ignores `grant`
   "put": { "max": 67108864 },                                       // this host answers `put`, `write` and `commit`; `max` is the most bytes one put may declare; `null` over the hub, where the three are refused; an older host has no such field
   "mounts": true,                                                   // this host answers the mount calls (see "Mounts"); false over the hub, where they are refused; an older host has no such field, and the worker never probes by calling
   "sessionFolders": true,                                           // `mount` takes `create` and the session folder's shape `window-ml-files/<name>` (see "The session's folder"); false over the hub; an older host has no such field and takes any `uploads` holding an `attached/`
@@ -427,6 +428,73 @@ args: { "id": "c3", "envelope": { "write": "roots" | "none", "exec": "any" | "pr
 - On Linux, anything narrower than the bwrap floor (including every `write: "roots"`) needs Landlock
   (`hello.sandbox.landlockAbi`). Without it the call fails `SandboxFailed` rather than running unrestricted. On
   macOS, Seatbelt holds every envelope in-profile.
+
+**The optional `grant`**, `{ "kind": "git-worktree" }`, asks for what one `git worktree add`, `prune` or `remove` needs
+beyond the ordinary sandbox. The worker sends the kind and nothing else; `null`, an unknown key or an unknown kind is
+`BadRequest`. The host decides everything itself, at `start`, from the disk as it is then. It answers `GrantRefused`
+with the reason, starting nothing, unless all of these hold:
+
+- the connection is not over the hub; the call is sandboxed, carries no `credential` and sets no environment of its own;
+- the program's resolved file is the git the host itself uses, outside every root. How argv[0] spells it does not
+  matter;
+- argv after the program is exactly the following, with at most one `--no-pager` before it, which the worker adds to
+  every git call: `worktree add [--no-track] [-b <branch>] <path> [<commit>]`, `worktree prune` or
+  `worktree remove <path>`, and no `<branch>`, `<path>` or `<commit>` starts with `-`. With `-b`, a `<commit>` needs
+  `--no-track`;
+- `cwd` is in the main work tree of a repository whose git directory is `<root>/.git`, a real directory at the top of a
+  root. A `cwd` in a nested repository, a submodule or a linked worktree is refused;
+- `repoConfigRunsCode` is `false`;
+- `.git/worktrees`, when it exists, is a real directory, and so is every name in it;
+- for `add` and `remove`, `<path>` is absolute or relative to `cwd`. It may start with one `./`, or with one or more
+  `../`, and has no other `.` or `..` part, so `wt`, `sub/wt` and `../../wt` are taken and `sub/../wt` and `./../wt` are
+  refused. It is resolved once, and the place it leads to is judged the same way however it was spelled: no part of it
+  below its root is a symlink; it is below a root and outside every `.git`; no part of it is `window-ml-files`
+  (uploads), a protected name or a default secret name; and no rule of the person's hide list holds it or a directory
+  above it;
+- for `add`, nothing exists at `<path>`, a dangling symlink included, and its parent is a directory;
+- for `remove`, `<path>` is a linked worktree of this repository and no root. Its `.git` and its entry's `gitdir` are
+  regular files that name each other. It holds no other root, no `.git` but its own, no `window-ml-files`, nothing the
+  person's hide list holds, and at most 1,000,000 names.
+
+What changes on the disk between `spawn` and `start` can only turn the grant into a refusal. After the check the names
+are held by their resolved paths, so a directory swapped later is not reached.
+
+Before an `add` the host makes `.git/worktrees` when it is absent, and `<path>` as an empty directory. The call then
+runs with exec limited to git and the `git` in its exec path, each by its resolved file, with `core.hooksPath` set to an
+empty directory of the host, and may write its temp dir and this, nothing else in any root:
+
+- `add`: everything in `<path>`, its `.git` included; one new entry of `.git/worktrees`, the existing ones being
+  read-only; and in the repository's `.git` what any call may write there, for the new branch and its log: not `config`,
+  `hooks`, `commondir` or `config.worktree`, there or in the repositories under `modules` and `worktrees`, nor a new
+  name in those two;
+- `remove`: the removal, and nothing else, of `<path>`, of what is in it and of its one entry. That covers protected
+  names and the default secret names such as `.env`. On Linux every other directory beside `<path>` is read-only for the
+  call, so that the right to remove a directory reaches `<path>` alone; with more than 1,000 of them the grant is
+  refused;
+- `prune`: the removal, and nothing else, of what is in `.git/worktrees`.
+
+`.git/worktrees` itself is not removed, so an empty one may stay. The entry's name is git's: the last part of `<path>`,
+with a number after it when that is taken. The host works it out at `start`, and on macOS no other name can be made.
+Where another `add` of this session is still to make the entry of that name, the `start` waits for it, at most 10
+seconds, and is then `GrantRefused`. No other call may write these names, and the grant ends with the call.
+
+`Busy`, on Linux only and for all three commands: an `add` makes `.git/worktrees` first, and the grant is then refused
+while a call of any session or connection is running that may write a root the directory is in and does not hold it. A
+call holds the `.git/worktrees` at the top of its roots that existed when it started: bound read-only for it, with only
+the directories of the worktrees that exist by then writable in it, so it cannot make, replace or remove a name there.
+One that started before the directory was made, or before it was removed and made again, does not hold it, nor does one
+whose root lies further up than the repository. On macOS every call holds the name whether it exists or not. The message
+names the repository, so it is told apart from the other `Busy` answers. A refused call's `id` is used up.
+
+`done.grant`: `{ kind, entry, folder, unexpected }`, with `unexpectedTruncated: true` in the same object when that list
+was cut. `entry` and `folder` are `{ root, name }` as in `protectedChanged`, with the deepest root that holds each, and
+are what exists at the end, for `remove` too; `null` when nothing does, and for `prune`. `unexpected` lists every other
+new name in `.git/worktrees`, at most 256. A call that was killed or failed after its start reports it too; one that
+never started has no `grant`. The names of the command's own entry are left out of `protectedChanged`, since
+`done.grant` reports the entry, and `done.envelope` is what was applied: `{ "write": "none", "exec": "program-only" }`.
+A `start` with a `grant` ignores the `envelope` it carries. When an `add` ends in any way but exit 0 (an error, a kill,
+its time limit), the host removes the `<path>` it made if that is still empty, and then reads the disk for `done.grant`.
+What else is left is named and stays.
 
 **A hashed path argument that changed since `spawn`** (its `sha256` is not the one the facts reported) refuses the call
 with `PinChanged`, and the call is gone: it is a different program than the one judged, and nothing of it ran. The same
@@ -1015,6 +1083,8 @@ An `offset` past the end returns zero bytes with `eof: true`. Bytes, not text: o
   "peakFootprint": 61865984, "memoryBound": 4294967296,      // bytes; the peak the watchdog measured
   "cpuMs": 31,                                               // the largest CPU time the watchdog sampled (below)
   "envelope": { "write": "today", "exec": "any" },           // the scope the host APPLIED ("today" when the worker sent none)
+  "grant": { "kind": "git-worktree", "entry": { "root": "/r", "name": ".git/worktrees/wt" },
+             "folder": { "root": "/r", "name": "wt" }, "unexpected": [] },                    // only for a call that had a `grant` (see `start`)
   "protectedChanged": [],                                    // protected names that changed during the call (below)
   "stdout": { "ptr": "out:…", "size": 812, "sha256": "…", "truncated": false },   // { "piped": true } for a non-last `pipe` stage
   "stderr": { "ptr": "out:…", "size": 0, "sha256": "…", "truncated": false },
@@ -1147,6 +1217,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `CwdOutsideRoots` | `cwd` (of `spawn`, `glob` or `put`) missing, not a directory, or resolving outside every root. The message tells them apart (`… does not exist`, `… is not a directory`) only for an absolute, `..`-free path whose nearest existing ancestor, with symlinks resolved, is a directory inside a root; any other path gets `… is not a directory inside a root`, so the message is no oracle for paths outside the roots |
 | `EnvRefused` | an `env` name on the denylist (`src/env.rs`), which includes every `GH_*`, `GITHUB_*`, `SSL_CERT_*` and `*_PROXY` (any case), `GITPERLLIB` (any case), and every `GIT_*` (any case) but `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `GIT_COMMITTER_DATE` and `GIT_TERMINAL_PROMPT` |
 | `CredentialRefused` | `spawn`: a `credential` the host does not honour: an unknown provider, a manifest hash it did not pin or whose manifest names no such credential, another program, or the hub transport |
+| `GrantRefused` | `start` with a `grant` the call may not have; the message is the reason, and the call is gone |
 | `SecretUnavailable` | an `env` handle the host's store does not hold; `start`/`pipe` of a credentialed call whose provider gave no token |
 | `Unsupported` | `mode: "container"` this version |
 | `UnknownId` | `start`/`discard`/`cancel`/`pipe`/`peek`/`write`/`commit` (a put's or a store's) of an id that never existed, expired, or already started (`start`, `pipe`) |
@@ -1154,7 +1225,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `SandboxFailed` | the sandbox program itself could not be started (a refusal by the sandbox shows in `done`); a `start`/`pipe` with an `envelope` on a call that is not sandboxed (an envelope is a request for a bound; an unsandboxed call holds none); a `write: "roots"` or `exec: "program-only"` on Linux without Landlock; a `credential` on a session or platform that cannot hold the credentialed profile (unsandboxed, Linux without Landlock) |
 | `SpawnFailed` | the OS refused to start the program |
 | `PinChanged` | `start`/`pipe` of a call whose hashed path argument changed since its facts were read |
-| `Busy` | 256 calls already wait for a verdict, or 32 are running (a `pipe` counts its stages); 64 mounts are held |
+| `Busy` | 256 calls already wait for a verdict, or 32 are running (a `pipe` counts its stages); 64 mounts are held; `start` with a `grant` on Linux while a call that does not hold the repository's `.git/worktrees` runs |
 | `Failed` | reading held output failed on disk |
 | `Refused` | over the hub only: the host's own checks refused the caller before the call was looked at; `reason` is `scope`, `revoked`, `stale` or `notACaller` (`docs/HUB.md`) |
 | `TooLarge` | the answer would exceed 1 MiB (an `argv` that large, echoed back in the facts); a `put` whose `size` is over `hello.put.max` |

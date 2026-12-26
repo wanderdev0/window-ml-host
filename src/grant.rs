@@ -143,7 +143,7 @@ pub fn check(ask: &Ask) -> Result<Checked, String> {
         Command::Remove(given) => {
             let folder = place(&given, &ask.cwd, ask)?;
             let entry = entry_of(&folder, &worktrees)?;
-            is_all_its_own(&folder, ask)?;
+            is_all_its_own(&folder, ask, MAX_IN_FOLDER)?;
             What::Remove(folder, entry)
         }
     };
@@ -312,7 +312,7 @@ fn leads_to(entry: &Path, folder: &Path) -> bool {
 
 /// Nothing in `folder` belongs to anything but the worktree itself: no root, no other repository, nothing the person's
 /// hide list holds or could hold there.
-fn is_all_its_own(folder: &Path, ask: &Ask) -> Result<(), String> {
+fn is_all_its_own(folder: &Path, ask: &Ask, most: usize) -> Result<(), String> {
     if ask.roots.iter().any(|r| r.starts_with(folder)) {
         return Err("the path is a root, or holds one".into());
     }
@@ -327,10 +327,8 @@ fn is_all_its_own(folder: &Path, ask: &Ask) -> Result<(), String> {
         for e in std::fs::read_dir(&dir).map_err(|_| unread())? {
             let e = e.map_err(|_| unread())?;
             seen += 1;
-            if seen > MAX_IN_FOLDER {
-                return Err(format!(
-                    "the path holds more than {MAX_IN_FOLDER} files, more than one call looks through"
-                ));
+            if seen > most {
+                return Err(format!("the path holds more than {most} files, more than one call looks through"));
             }
             if dir != folder && e.file_name().eq_ignore_ascii_case(".git") {
                 return Err("the path holds another repository".into());
@@ -477,5 +475,244 @@ impl Run {
             v["unexpectedTruncated"] = json!(true);
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as Run_;
+
+    fn real() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        (d, p)
+    }
+
+    /// Git with no configuration of the machine; whether it exited 0.
+    fn git(dir: &Path, args: &[&OsStr]) -> bool {
+        let mut c = Run_::new("git");
+        c.current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+        c.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args);
+        c.output().unwrap().status.success()
+    }
+
+    fn git_words(dir: &Path, args: &[&str]) {
+        assert!(git(dir, &args.iter().map(OsStr::new).collect::<Vec<_>>()), "git {args:?}");
+    }
+
+    fn repo(dir: &Path) {
+        git_words(dir, &["init", "-q", "-b", "main"]);
+        git_words(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    }
+
+    // --- the grammar: one form for each command ---
+
+    #[test]
+    fn argv_is_one_of_the_three_commands_in_its_one_form() {
+        let read = |line: &str| command(&line.split(' ').map(String::from).collect::<Vec<_>>());
+        let add = |p: &str| Some(Command::Add(p.into()));
+        for (line, want) in [
+            ("git worktree add wt", add("wt")),
+            ("git worktree add wt HEAD~1", add("wt")),
+            ("git worktree add -b topic wt", add("wt")),
+            ("git worktree add --no-track wt main", add("wt")),
+            ("git worktree add --no-track -b topic wt origin/main", add("wt")),
+            ("git --no-pager worktree add wt", add("wt")),
+            ("any/spelling worktree prune", Some(Command::Prune)),
+            ("git worktree remove ../wt", Some(Command::Remove("../wt".into()))),
+        ] {
+            assert_eq!(read(line), want, "{line}");
+        }
+        for line in [
+            "git",
+            "git worktree",
+            "git worktree list",
+            "git worktree add",
+            "git worktree add ",
+            "git worktree add wt a b",
+            "git worktree add -b topic wt origin/main",
+            "git worktree add -b topic --no-track wt main",
+            "git worktree add -B topic wt",
+            "git worktree add -b -f wt",
+            "git worktree add -f wt",
+            "git worktree add --detach wt",
+            "git worktree add -- wt",
+            "git worktree add wt -f",
+            "git worktree add wt --lock",
+            "git worktree prune -v",
+            "git worktree remove",
+            "git worktree remove -f wt",
+            "git worktree remove --force wt",
+            "git worktree remove wt wt2",
+            "git --no-pager --no-pager worktree prune",
+            "git -C x worktree prune",
+            "git -c a=b worktree prune",
+            "git status",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_resolved_against_the_calls_folder_with_dot_parts_only_at_its_start() {
+        let at = |given: &str| spelled(given, Path::new("/r/a/b"));
+        for (given, want) in [
+            ("wt", "/r/a/b/wt"),
+            ("sub/wt", "/r/a/b/sub/wt"),
+            ("sub//wt/", "/r/a/b/sub/wt"),
+            ("./wt", "/r/a/b/wt"),
+            ("../wt", "/r/a/wt"),
+            ("../../wt", "/r/wt"),
+            ("/x/wt", "/x/wt"),
+            ("...", "/r/a/b/..."),
+        ] {
+            assert_eq!(at(given), Some(PathBuf::from(want)), "{given}");
+        }
+        for given in [
+            ".",
+            "..",
+            "./",
+            "../",
+            "/",
+            "",
+            "wt/.",
+            "wt/..",
+            "sub/../wt",
+            "./../wt",
+            "././wt",
+            ".././wt",
+            "/x/../wt",
+            "../../../../wt",
+        ] {
+            assert_eq!(at(given), None, "{given:?}");
+        }
+    }
+
+    // --- the entry's name, against git's own ---
+
+    #[test]
+    fn the_entry_has_the_name_git_gives_it() {
+        let (_d, r) = real();
+        let main = r.join("main");
+        std::fs::create_dir(&main).unwrap();
+        repo(&main);
+        let trees = main.join(".git").join("worktrees");
+        // guards: a name worked out differently from git's would name an entry the call never makes.
+        let names: &[&[u8]] = &[
+            b"@",
+            b"plain",
+            b"plain",
+            b"plain",
+            b"two words",
+            b"a..b",
+            b"a...b",
+            b".hidden",
+            b"..dots",
+            b"...",
+            b"x.lock",
+            b"x.lock.lock",
+            b"x.lock.",
+            b".lock",
+            b"@@",
+            b"a@{b",
+            b"@{",
+            b"a{b",
+            b"end.",
+            b"end..",
+            b"a~b^c:d?e[f*g",
+            b"back\\slash",
+            b"tab\there",
+            b"new\nline",
+            b"del\x7f",
+            "gr\u{fc}n".as_bytes(),
+            "\u{65e5}\u{672c}".as_bytes(),
+            b"-dash",
+            b"a.lock.b",
+            b"9",
+            b"a.LOCK",
+            b"CON",
+            b"~",
+            b"a b.lock",
+            b".a.lock",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let parent = r.join(format!("p{i}"));
+            std::fs::create_dir(&parent).unwrap();
+            let folder = parent.join(OsStr::from_bytes(name));
+            // As the host does, the folder is there and empty.
+            std::fs::create_dir(&folder).unwrap();
+            let before = entries(&trees).unwrap();
+            let want = entry_path(&trees, &folder, |p| p.symlink_metadata().is_ok());
+            let shown = String::from_utf8_lossy(name);
+            let ran = git(
+                &main,
+                &["worktree", "add", "-q", "--detach"]
+                    .map(OsStr::new)
+                    .into_iter()
+                    .chain([folder.as_os_str()])
+                    .collect::<Vec<_>>(),
+            );
+            // For `@` git makes the entry and then looks for it under another name.
+            assert!(ran || *name == *b"@", "git refused {shown:?}");
+            let now = entries(&trees).unwrap();
+            let made: Vec<&OsString> = now.difference(&before).collect();
+            assert_eq!(made, [want.file_name().unwrap()], "{shown:?}");
+            if !ran {
+                continue;
+            }
+            assert!(leads_to(&want, &folder), "{shown:?}");
+            assert_eq!(entry_of(&folder, &trees), Ok(want), "{shown:?}");
+        }
+    }
+
+    // --- a folder to remove: how many names are looked at ---
+
+    #[test]
+    fn a_folder_with_more_names_than_one_call_looks_through_is_refused() {
+        let (_d, r) = real();
+        let folder = r.join("wt");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        for f in [".git", "a", "sub/b"] {
+            std::fs::write(folder.join(f), "x").unwrap();
+        }
+        let ask = Ask { argv: vec![], program: r.clone(), cwd: r.clone(), roots: vec![r], path: vec![], hides: vec![] };
+        assert_eq!(is_all_its_own(&folder, &ask, 4), Ok(()));
+        let e = is_all_its_own(&folder, &ask, 3).unwrap_err();
+        assert_eq!(e, "the path holds more than 3 files, more than one call looks through");
+    }
+
+    // --- what `done.grant` says ---
+
+    #[test]
+    fn the_report_reads_the_disk_and_names_no_more_than_its_bound() {
+        let (_d, r) = real();
+        let worktrees = r.join(".git/worktrees");
+        let (folder, entry) = (r.join("wt"), worktrees.join("wt"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let lift = Lift::Add { git: r.join(".git"), existing: vec![], folder, entry: entry.clone() };
+        let run = Run { lift, worktrees: worktrees.clone(), before: BTreeSet::new(), roots: vec![r.clone()] };
+        let named = |n: &str| json!({ "root": r.to_string_lossy(), "name": n });
+        let v = run.report(&[]);
+        assert_eq!(
+            v,
+            json!({ "kind": KIND, "entry": named(".git/worktrees/wt"), "folder": named("wt"), "unexpected": [] })
+        );
+        std::fs::create_dir(worktrees.join("other")).unwrap();
+        assert_eq!(run.report(&[])["unexpected"], json!(["other"]));
+        // What this host gave another call is that call's, and is not reported here.
+        assert_eq!(run.report(&[worktrees.join("other")])["unexpected"], json!([]));
+        for i in 0..MAX_UNEXPECTED {
+            std::fs::create_dir(worktrees.join(format!("n{i}"))).unwrap();
+        }
+        let v = run.report(&[]);
+        assert_eq!(v["unexpected"].as_array().unwrap().len(), MAX_UNEXPECTED);
+        assert_eq!(v["unexpectedTruncated"], true);
+        // Nothing on the disk: nothing is named.
+        std::fs::remove_dir(&entry).unwrap();
+        run.undo_folder();
+        let v = run.report(&[]);
+        assert_eq!((&v["entry"], &v["folder"]), (&Value::Null, &Value::Null));
     }
 }

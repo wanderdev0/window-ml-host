@@ -379,6 +379,45 @@ async fn a_configure_may_narrow_the_granted_roots_and_never_widen_them_or_turn_t
 }
 
 #[tokio::test]
+async fn no_grant_is_offered_over_the_hub_and_a_start_that_asks_for_one_is_refused() {
+    let desk = Desktop::new().await;
+    let caller = desk.caller(23, &[scope::DESKTOP]);
+    desk.state.allow(&caller.id()).unwrap();
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&desk.workspace).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args);
+        assert!(c.status().unwrap().success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    let mut host = desk.client().await;
+    let store = tempfile::tempdir().unwrap();
+    let mut serving = desk.serving(store.path());
+    let mut client = caller.connect(&desk.url, &desk.root).await;
+    let to = desk.recipient();
+    let script = async {
+        let h = call(&mut client, &to, scope::DESKTOP, 1, "hello", json!({})).await;
+        assert_eq!(h["value"]["grants"], json!([]), "{h}");
+        if no_sandbox(&h) {
+            return;
+        }
+        let c = call(&mut client, &to, scope::DESKTOP, 2, "configure", json!({ "roots": [desk.workspace] })).await;
+        assert!(c["value"].is_object(), "{c}");
+        let spawn = json!({ "argv": ["git", "worktree", "add", "wt"], "cwd": desk.workspace });
+        let s = call(&mut client, &to, scope::DESKTOP, 3, "spawn", spawn).await;
+        let start = json!({ "id": s["value"]["id"], "grant": { "kind": "git-worktree" } });
+        let st = call(&mut client, &to, scope::DESKTOP, 4, "start", start).await;
+        assert_eq!(st["error"]["code"], "GrantRefused", "{st}");
+        assert_eq!(st["error"]["message"], "a grant is not offered over the hub", "{st}");
+        assert!(!desk.workspace.join("wt").exists() && !desk.workspace.join(".git/worktrees").exists());
+    };
+    tokio::select! {
+        _ = script => {}
+        e = serving.run(&mut host, &now_ms) => panic!("serving stopped: {e:?}"),
+    }
+}
+
+#[tokio::test]
 async fn with_no_granted_roots_every_configure_is_not_configured() {
     let desk = Desktop::new().await;
     std::fs::remove_file(desk.state.dir().join(window_ml_host::hub::state::ROOTS_FILE)).unwrap();

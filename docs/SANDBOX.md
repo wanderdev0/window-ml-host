@@ -47,6 +47,39 @@ stores hidden, because under the sandbox no legitimate local call needs them (`g
 which is denied anyway), and a read of one is a disclosure no enforcer bounds; hooks and rc files read-only, because a
 write there runs code the NEXT time the person's own unsandboxed git or shell starts.
 
+## A call with a grant (`start.grant`)
+
+`git worktree add`, `prune` and `remove` run in the sandbox with a grant (PROTOCOL.md, `start`). What the grant lets the
+call write comes after the denials it lifts, and it lifts no other. For `add` that is `<path>/.git` and the one entry;
+the other protected names in `<path>` stay as they are for any call. For `remove` it is every protected name and default
+secret name in `<path>`, for removal only, and the one entry. On macOS a `remove` may also read the metadata of those
+names (size, times, mode), which git asks for before it removes a file; their content stays unreadable. The person's
+hide list, the host's own files and every other name stay as they are.
+
+What Linux cannot name beforehand is the new entry: for `add`, `.git/worktrees` takes new names, with its existing
+entries read-only. For `remove`, a directory that another process makes beside `<path>` while the call runs is not
+read-only for it, so the call could remove it if it is empty. Git is the only program in the call.
+
+What such a call does not do:
+
+- run a hook: a `post-checkout` in the repository, or one that `core.hooksPath` of the repository or of the person's own
+  configuration names, does not run, since the host sets `core.hooksPath` for the call;
+- run any program but git, whichever configuration names it. A filter that needs one fails: when it is not marked
+  required, files are checked out as they are stored (a git-lfs pointer, for example) and git says so on stderr; when it
+  is, the command fails;
+- set up tracking for the new branch, which writes `.git/config`. Where `branch.autoSetupMerge` is `always` or
+  `worktree.guessRemote` is on, it fails unless `--no-track` is given;
+- on macOS, check out a commit that holds a protected name (`.claude/`, `.vscode/`, `.envrc`, `.gitmodules` and the
+  rest) or a default secret name (`.env`, `.env.local`, `.netrc`, `.pgpass`, `.git-credentials`; not `.env.example`,
+  `.env.sample` or `.env.template`): the command fails and leaves neither folder nor entry. On Linux it works for both
+  kinds, since they are held there only at a root's top.
+
+`git worktree remove` refuses a worktree with changed files, or with untracked files its ignore rules do not cover, and
+deletes ignored ones without a warning. The person's global configuration stays in force, with any file it names by
+`include.path` or `includeIf`, in a root or not. Its `core.excludesFile` can change which files in the folder count as
+ignored, and nothing outside the folder; its `core.worktree` does not change which folder is removed. `--force` is not
+in the grammar.
+
 ## The person's hiding rules (`spawn.hideList`)
 
 The worker sends the person's `hide` and `show` rules with each spawn (PROTOCOL.md, "The hide list"; window-ml's
@@ -105,6 +138,11 @@ sandbox that does not start fails the job instead of taking the fail-closed path
 | `a_credentialed_gh_reaches_only_its_proxy_and_the_proxy_only_the_listed_hosts` (macOS, and Linux with Landlock; skips when github.com is unreachable unconfined, the control) | the same fake `gh` under the ordinary profile reaches nothing; under the credentialed one, a direct connect to github.com's address on 443, a listener on another port of 127.0.0.1, and `CONNECT example.com:443` through the proxy (`403`) | `CONNECT github.com:443` through the proxy (`200`); `GH_TOKEN` is the provider's, `GH_CONFIG_DIR` is under the call's `$TMPDIR`, which is gone after; `NO_PROXY` is empty; `done.envelope` names the profile and the hosts; on Linux the call's proxy port is the forwarder's |
 | `no_token_is_secret_unavailable_and_the_program_never_runs` | a provider whose token fetch exits 1: `start` is `SecretUnavailable` and the program left no marker | |
 | `a_credential_is_refused_for_another_program_an_unpinned_manifest_a_bad_shape_or_no_sandbox` | an unknown provider, an unpinned manifest hash, another program (`curl`), a `gh` inside a root first on PATH, a malformed `credential` (`BadRequest`) and `sandbox: false` (`SandboxFailed`) | |
+| `a_worktree_is_added_pruned_and_removed_with_the_grant_and_not_without` | macOS: `git worktree add` with no grant | the three commands, each with the grant |
+| `what_an_add_with_the_grant_may_write_is_its_folder_its_entry_and_the_new_branch` | under an `add`'s sandbox: any other name in the root, `.git/config`, a hook, an existing entry | the folder with its `.git`, the entry, a branch; Linux: another new name in `.git/worktrees` |
+| `what_a_remove_with_the_grant_may_do_is_remove_its_folder_and_its_entry` | under a `remove`'s sandbox: any write; removing a neighbour, another worktree's file or entry, or anything else in `.git` | removing the folder and its entry |
+| `a_remove_reads_no_content_of_a_default_secret_name_on_macos` | `cat`, `cp`, `ln` and `mv` of `.env` in the folder | `ls -l` of it |
+| `what_a_prune_with_the_grant_may_do_is_remove_what_is_in_git_worktrees` | under a `prune`'s sandbox: any write, any removal outside `.git/worktrees`, that directory itself | removing the entries |
 | `exec_unders_failure_is_spoken_in_the_shape_sandbox_failed_listens_for` | `wmlhost exec-under` with an unenforceable ruleset exits 2, stderr head `wmlhost exec-under:` | |
 
 Each enforcement test was checked to FAIL against a weakened profile (writes and network allowed; the hooks deny

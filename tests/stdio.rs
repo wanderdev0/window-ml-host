@@ -2315,6 +2315,11 @@ fn the_protected_names_of_submodules_and_worktrees_are_read_only_and_git_works_i
     h.close();
 }
 
+/// The script that renames `from` to `to`, and nothing else: `mv` copies and removes where the rename is refused.
+fn rename(from: &str, to: &str) -> String {
+    format!("perl -e 'rename($ARGV[0], $ARGV[1]) or die $!' {from} {to}")
+}
+
 /// A folder in `.git/modules` that holds a slashed submodule is no repository, so a call makes and moves nothing in it.
 #[test]
 fn a_folder_between_kept_repositories_takes_no_new_name() {
@@ -2343,9 +2348,11 @@ fn a_folder_between_kept_repositories_takes_no_new_name() {
             assert!(std::fs::symlink_metadata(r.join(gone)).is_err(), "{script} (roots: {roots})");
         }
         for name in [".git/modules/libs/x", ".git/modules/libs"] {
-            let d = sh_under(&mut h, &r, &format!("mv {name} d/away"), roots);
-            assert_ne!(d["code"], 0, "mv {name} (roots: {roots}): {d}");
-            assert!(r.join(".git/modules/libs/x/HEAD").exists(), "mv {name} (roots: {roots})");
+            for to in ["d/away".to_string(), format!("{name}.away")] {
+                let d = sh_under(&mut h, &r, &rename(name, &to), roots);
+                assert_ne!(d["code"], 0, "{name} to {to} (roots: {roots}): {d}");
+                assert!(r.join(".git/modules/libs/x/HEAD").exists(), "{name} to {to} (roots: {roots})");
+            }
         }
     }
     h.close();
@@ -2479,8 +2486,9 @@ fn a_repository_among_a_submodules_branches_is_held_from_the_next_call_on_and_re
             format!("echo >> {at}/config"),
             format!("rm -f {at}/config"),
             format!("echo x > {at}/hooks/new"),
-            format!("mv {at} d/away"),
-            format!("mv {refs} d/away"),
+            rename(at, "d/away"),
+            rename(at, &format!("{at}.away")),
+            rename(refs, "d/away"),
         ] {
             let d = sh_under(h, &r, &script, roots);
             assert_ne!(d["code"], 0, "{script} (roots: {roots}): {d}");

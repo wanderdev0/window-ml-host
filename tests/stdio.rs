@@ -6550,7 +6550,12 @@ fn grant_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Host) {
 
 /// Whether this host offers the grant: always where a credentialed call could run, which is where CI runs these rows.
 fn offers_grant(h: &mut Host) -> bool {
-    h.sandbox_available() && h.ok("hello", json!({}))["grants"] == json!(["git-worktree"])
+    let runs = h.sandbox_available();
+    let hello = h.ok("hello", json!({}));
+    // Asserted, so that a host that stopped offering it does not pass these rows by running none of them.
+    let offers = runs && (cfg!(target_os = "macos") || hello["sandbox"]["landlockAbi"].is_number());
+    assert_eq!(hello["grants"], if offers { json!(["git-worktree"]) } else { json!([]) }, "{hello}");
+    offers
 }
 
 /// spawn, then `start` with the grant.

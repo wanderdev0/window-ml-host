@@ -164,8 +164,8 @@ fn repository(cwd: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let r = gitconfig::inspect(cwd).ok_or("the command does not run in a git repository")?;
     let git = r.root.join(".git");
     if !roots.contains(&r.root) || !is_real_dir(&git) || cwd.starts_with(&git) {
-        return Err("the command runs in the main work tree of a repository at the top of a root, not in a linked \
-                    worktree, a submodule or a repository further down"
+        return Err("the command must run in the main work tree of a repository at the top of a root, not in a \
+                    linked worktree, a submodule or a repository further down"
             .into());
     }
     let mut reasons = r.reasons;

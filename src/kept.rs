@@ -19,7 +19,7 @@ pub const MAX_NAMES: usize = 100_000;
 pub const KEEPERS: [&str; 2] = ["modules", "worktrees"];
 
 /// The directories of a repository whose names are its branches' and tags': one called like a protected name is a
-/// branch, unless it lies in a directory with git's own shape ([`has_git_shape`]).
+/// branch, unless it lies in a directory with git's own shape (`has_git_shape`).
 pub const BRANCH_DIRS: [&str; 2] = ["refs", "logs"];
 
 /// What the walk found, every path real and inside a root, each list sorted (a parent before what is in it).

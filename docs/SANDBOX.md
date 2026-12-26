@@ -151,6 +151,10 @@ claims permit):
   commit on an existing one, work). `git worktree add` makes an entry of `.git/worktrees` and is refused; `git worktree
   prune` and `git worktree remove` leave the entry in place. `git init`, `git clone` and `git submodule add` into a root
   are refused as well: each writes a `.git/config`.
+- On Linux, sandboxed at all, where the root's repository already keeps a submodule or a worktree: another one is not
+  made beside it, and `git worktree prune` and `git worktree remove` leave the entry in place.
+- In a submodule, sandboxed at all: `git config`, `git remote add`, and what else writes its `config`, as in the root's
+  own repository.
 - `git config --global`, sandboxed at all, where a root holds the home directory and git's settings are in
   `.config/git/config`: that file is a protected name.
 - An atomic-rename edit of a top-level file (`sed -i`, write-file-atomic): the temp name is a new top-level name, so

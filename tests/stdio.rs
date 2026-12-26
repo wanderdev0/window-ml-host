@@ -2351,6 +2351,41 @@ fn a_folder_between_kept_repositories_takes_no_new_name() {
     h.close();
 }
 
+/// Where a repository keeps a worktree, a call neither adds one beside it nor takes an entry away.
+#[test]
+fn a_call_neither_adds_a_worktree_beside_a_kept_one_nor_prunes_an_entry() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    git_in(&r, &["worktree", "add", "-q", "d/gone"]);
+    std::fs::remove_dir_all(r.join("d/gone")).unwrap();
+    let entries = || {
+        let mut names: Vec<_> =
+            std::fs::read_dir(r.join(".git/worktrees")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let was = entries();
+    assert_eq!(was, ["gone", "wt"]);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        let d = sh_under(&mut h, &r, &format!("git worktree add -q -b new-{roots} d/new"), roots);
+        assert_ne!(d["code"], 0, "add (roots: {roots}): {d}");
+        assert_eq!(entries(), was, "add (roots: {roots})");
+        sh_under(&mut h, &r, "git worktree prune", roots);
+        assert_eq!(entries(), was, "prune (roots: {roots})");
+    }
+    h.close();
+}
+
 /// Runs git outside the sandbox, as the person does.
 fn git_in(at: &std::path::Path, args: &[&str]) {
     let ok = Command::new("git").args(ID).args(args).current_dir(at).status().unwrap().success();

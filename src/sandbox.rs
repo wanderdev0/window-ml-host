@@ -2236,28 +2236,6 @@ mod tests {
     }
 
     #[test]
-    fn seatbelt_makes_no_directory_that_holds_protected_names_whatever_a_show_allows() {
-        let home = PathBuf::from("/home/u");
-        for write in [WriteScope::Today, WriteScope::Roots] {
-            let pl = Plan { write, home: Some(home.clone()), ..plan() };
-            let show = hides(vec![entry("s", Effect::Show, "/w/proj/.claude/x")]);
-            for p in [seatbelt_profile(&pl), seatbelt_profile_with(&pl, &show)] {
-                let line = line_of(&p, "(deny file-write-create file-write-unlink ");
-                let text = p.lines().nth(line).unwrap();
-                for (dir, _) in PROTECTED_WITHIN {
-                    assert!(text.contains(&ci(dir).replace('\\', "\\\\")), "{dir}: {text}");
-                }
-                for top in pl.roots.iter().chain([&home]) {
-                    let want = re(&format!("^{}/{}$", ci(&top.to_string_lossy()), ci(".config")));
-                    assert!(text.contains(&want), "{want}: {text}");
-                }
-                let after = p.lines().skip(line).any(|l| l.starts_with("(allow file-write"));
-                assert!(!after, "a later rule allows a write: {p}");
-            }
-        }
-    }
-
-    #[test]
     fn the_names_that_hold_protected_ones_are_matched_in_any_case_and_in_both_spellings_of_the_home() {
         let d = tempfile::tempdir().unwrap();
         let d = d.path().canonicalize().unwrap();

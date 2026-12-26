@@ -1041,8 +1041,10 @@ host records, at `start` (once for a whole `pipe`, before its first stage), ever
 (`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
 `.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
 mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
-`modified`). It is reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call,
-not BY it: two calls in one root both see either's change. A nested repository's hooks are not read. ABSENT means an
+`modified`). `config`, `commondir`, `config.worktree` and `hooks` of each repository the root's own keeps under
+`.git/modules` and `.git/worktrees`, and of the directory a root's `.git` file points at, are recorded and compared the
+same way, by those names alone: a new hook there shows as its `hooks` `modified`. It is reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call,
+not BY it: two calls in one root both see either's change. A repository in a subfolder of a root is not read. ABSENT means an
 older host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook
 is not named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512
 KiB of JSON, with `"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback
@@ -1146,7 +1148,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `OutsideRoots` | `put`: the parent directory's realpath is in no root |
 | `IsSymlink` | `put`/`commit`: the target is a symbolic link; a mount call: a symlink on the path or as the file operated on |
 | `IsDirectory` | `put`/`commit`: the target is a directory; `fetch`/`store`/`remove`/`rename`: the path names a directory |
-| `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.bashrc`, …) or looks like a credential; `store`/`remove`/`rename`: a protected name of the root, or any path with a `.git` component |
+| `Protected` | `put`: the target is a protected name of its root (`.git/hooks`, `.git/modules/<name>/config`, `.bashrc`, …) or of the directory a root's `.git` file points at, or looks like a credential; `store`/`remove`/`rename`: the same protected names, or any path with a `.git` component |
 | `Exists` | `commit` without `replace`: a file is at the target now; an attach `store`: something is at `attached/<handle>/<name>`; `rename`: the destination exists; `mount` with `create`: the session's folder is there already |
 | `NameRewritten` | `mount` with `uploads`: the read-back of `window-ml-files/` shows the session's folder, or after a create its marker, under other bytes than asked; a create removes what it made first, a remount writes nothing |
 | `FolderGone` | `mount` without `create`: `window-ml-files/` or the session's folder is missing; in a `listing`'s `error`: the session's folder is missing or is no longer the one `mount` held |

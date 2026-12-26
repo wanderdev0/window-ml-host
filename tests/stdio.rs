@@ -6945,6 +6945,54 @@ fn a_grant_waits_for_no_call_that_holds_git_worktrees_and_is_busy_beside_one_tha
     h.close();
 }
 
+/// Every file and directory at and under `p`, by its path, with a file's bytes.
+fn tree(p: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut out = vec![];
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if p.is_dir() {
+            stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        }
+        out.push((p.clone(), std::fs::read(&p).ok()));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_refused_move_leaves_what_is_held_as_it_was_whatever_else_is_in_the_git_directory() {
+    // pin: under today's floor a call may make other names in `.git`, so a program that copies what it may not move can
+    // leave the copy there (docs/PROTOCOL.md). What is held is asserted, and nothing about the copy.
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    let git = r.join(".git");
+    let add = ["worktree", "add", "-q", "wt"];
+    assert!(Command::new("git").args(add).current_dir(&r).status().unwrap().success());
+    std::fs::create_dir_all(git.join("hooks")).unwrap();
+    std::fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    let held = [git.join("worktrees"), git.join("config"), git.join("hooks")];
+    let now = || held.iter().map(|p| tree(p)).collect::<Vec<_>>();
+    let before = now();
+    for (from, to) in [
+        ("worktrees/wt", "moved-entry"),
+        ("worktrees/wt", "worktrees/renamed"),
+        ("worktrees", "moved-worktrees"),
+        ("config", "moved-config"),
+        ("hooks", "moved-hooks"),
+    ] {
+        let (_, d) = h.run(json!({ "argv": ["mv", format!(".git/{from}"), format!(".git/{to}")], "cwd": r }));
+        assert_ne!(d["code"], 0, "{from} to {to}: {d}");
+        assert!(now() == before, "{from} to {to} changed a held name: {d}");
+        assert_eq!(d["protectedChanged"], json!([]), "{from} to {to}: {d}");
+    }
+    // The control: another name in `.git` moves.
+    let (_, d) = h.run(json!({ "argv": ["mv", ".git/description", ".git/other"], "cwd": r }));
+    assert_eq!(d["code"], 0, "{d}");
+    h.close();
+}
+
 #[test]
 fn a_call_whose_root_lies_above_the_repository_makes_a_grant_busy_on_linux() {
     let (_d, r) = root();

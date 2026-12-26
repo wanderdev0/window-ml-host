@@ -482,9 +482,11 @@ seconds, and is then `GrantRefused`. No other call may write these names, and th
 while a call of any session or connection is running that may write a root the directory is in and does not hold it. A
 call holds the `.git/worktrees` at the top of its roots that existed when it started: bound read-only for it, with only
 the directories of the worktrees that exist by then writable in it, so it cannot make, replace or remove a name there.
-One that started before the directory was made, or before it was removed and made again, does not hold it, nor does one
-whose root lies further up than the repository. On macOS every call holds the name whether it exists or not. The message
-names the repository, so it is told apart from the other `Busy` answers. A refused call's `id` is used up.
+The hold is on that directory and the protected names: under today's floor a call may make any other name in `.git`, so
+a program that copies what it may not move can leave the copy there. A call that started before the directory was
+made, or before it was removed and made again, does not hold it, nor does one whose root lies further up than the
+repository. On macOS every call holds the name whether it exists or not. The message names the repository, so it is told
+apart from the other `Busy` answers. A refused call's `id` is used up.
 
 `done.grant`: `{ kind, entry, folder, unexpected }`, with `unexpectedTruncated: true` in the same object when that list
 was cut. `entry` and `folder` are `{ root, name }` as in `protectedChanged`, with the deepest root that holds each, and

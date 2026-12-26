@@ -318,8 +318,8 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     other. Any other index is one it cannot read.
   - One question took, as the median of 21 on macOS (release build, files cached): 0.1 ms with 500 files and no listed
     folder, 0.3 ms with three folders, 5 ms with 50, 3 ms with 100,000 files and three folders, and 25 ms with 1,000,000
-    files and three folders (an index of 104 MB). The slowest single one was 182 ms. A git call asks up to four times.
-    Not measured on Linux.
+    files and three folders (an index of 104 MB). At the bounds on names: 20 ms with 20,000 names, 92 ms with 45 names in
+    a folder 440 deep. The slowest single one was 182 ms. A git call asks up to four times. Not measured on Linux.
 - **Three kinds of repository in a root are not held:**
   - A folder with git's own files in it under any name, in which a person runs git themselves. Set
     `git config --global safe.bareRepository explicit`: git then uses a repository it finds by `.git`, or one it is

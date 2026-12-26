@@ -5139,14 +5139,18 @@ fn kill_pid(pid: u32) -> bool {
         .is_some_and(|p| rustix::process::kill_process(p, Signal::KILL).is_ok())
 }
 
-/// Whether `pid` has stopped running: gone, or a zombie (its files and sockets are closed before it becomes one), so
-/// a row waiting on this waits for the work to have ended, not for a signal to have been sent.
+/// Whether every thread of `pid` has ended: gone, or a zombie with no other thread left, so a row waiting on this waits
+/// for the work to have ended, not for a signal to have been sent. A process whose first thread has ended reads as a
+/// zombie while others still run, and its files and sockets are open until the last one ends. Both figures come from
+/// one read: a list of `/proc/<pid>/task` can miss a thread that ends beside another.
 fn finished(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return true };
-    // The command name may hold spaces and parentheses: the fields start after the LAST `)`.
-    stat.rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .is_some_and(|state| state == "Z" || state == "X")
+    // The command name may hold spaces and parentheses: the fields start after the LAST `)`, with the state (field 3).
+    let fields: Vec<&str> =
+        stat.rsplit_once(')').map(|(_, rest)| rest.split_whitespace().collect()).unwrap_or_default();
+    let ended = fields.first().is_some_and(|state| *state == "Z" || *state == "X");
+    let threads = fields.get(17).and_then(|n| n.parse::<u32>().ok());
+    ended && threads.is_some_and(|n| n <= 1)
 }
 
 #[test]

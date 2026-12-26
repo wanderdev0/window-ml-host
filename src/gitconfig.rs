@@ -62,8 +62,7 @@ fn named_path(s: &str) -> &str {
     s.trim_end_matches(['\n', '\r'])
 }
 
-/// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened: a
-/// FIFO would block the read.
+/// The text of a gitfile or a `commondir` file. Nothing but a regular file of at most [`MAX_CONFIG_BYTES`] is opened.
 fn read_path_file(p: &Path) -> std::io::Result<String> {
     match std::fs::metadata(p)? {
         m if !m.is_file() => Err(std::io::Error::other("it is not a regular file")),
@@ -177,6 +176,8 @@ pub fn inspect(dir: &Path) -> Option<RepoConfig> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
         Err(e) => {
             flag(format!("{} cannot be read: {e}", gitdir.join("commondir").display()));
+            flag(NOT_SEEN.into());
+            r.remotes = Err(NOT_SEEN.into());
             return Some(r);
         }
         Ok(c) => {
@@ -1354,20 +1355,13 @@ mod tests {
             assert!(reads(ok.as_bytes()), "{ok:?}");
         }
         assert!(reads(format!("{sha1}\n").as_bytes()));
+        // pin: after `ref:` git passes over these four characters and no other (measured with git 2.56).
+        for b in 0..=32u8 {
+            let skipped = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+            assert_eq!(reads(&[b"ref:", &[b][..], b"refs/heads/main\n"].concat()), skipped, "{b:#04x}");
+        }
         let far = format!("ref:{}refs/heads/main\n", " ".repeat(300));
-        for no in [
-            "",
-            "\n",
-            "ref:",
-            "ref: heads/main",
-            "refs/heads/main",
-            "REF: refs/x",
-            &sha1[1..],
-            &far,
-            "junk",
-            "ref:\x0crefs/heads/main",
-            "ref:\x0brefs/heads/main",
-        ] {
+        for no in ["", "\n", "ref:", "ref: heads/main", "refs/heads/main", "REF: refs/x", &sha1[1..], &far, "junk"] {
             assert!(!reads(no.as_bytes()), "{no:?}");
         }
         assert!(!reads(format!("{}g", &sha1[1..]).as_bytes()));
@@ -1406,25 +1400,30 @@ mod tests {
         }
     }
 
-    /// The three files that say where a repository is, each as a FIFO nobody writes to: the answer comes without a read.
+    /// Every name `inspect` opens on the way to a repository, each as a FIFO: none is opened, and the answer is the
+    /// fixed reason, last. The bound makes a row that waits fail.
     #[test]
-    fn a_fifo_where_a_repository_names_itself_is_not_opened() {
-        let not_a_file = "commondir cannot be read: it is not a regular file";
-        for (name, reason) in [(".git", NOT_SEEN), (".git/HEAD", NOT_SEEN), (".git/commondir", not_a_file)] {
-            let (d, root) = repo_with("");
-            let fifo = root.join(name);
-            if name == ".git" {
+    fn a_name_on_the_way_to_a_repository_that_is_a_fifo_is_not_opened() {
+        for name in [".git", ".git/HEAD", ".git/commondir", "the gitfile's target", ".git/objects", ".git/refs"] {
+            let (_d, root) = repo_with("");
+            let fifo = if name.starts_with(".git") { root.join(name) } else { root.join("target") };
+            if fifo.is_dir() {
                 std::fs::remove_dir_all(&fifo).unwrap();
             } else if fifo.exists() {
                 std::fs::remove_file(&fifo).unwrap();
             }
             assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            if !name.starts_with(".git") {
+                std::fs::remove_dir_all(root.join(".git")).unwrap();
+                std::fs::write(root.join(".git"), "gitdir: target\n").unwrap();
+            }
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(inspect(&root)));
             let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect(name).unwrap();
-            assert!(r.runs_code && r.reasons.len() == 1, "{name}: {:?}", r.reasons);
-            assert!(r.reasons[0].ends_with(reason), "{name}: {:?}", r.reasons);
-            drop(d);
+            assert!(r.runs_code, "{name}");
+            assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN), "{name}: {:?}", r.reasons);
+            assert_eq!(r.remotes, Err(NOT_SEEN.into()), "{name}");
+            assert_eq!((r.git_dir, r.common_dir), (None, None), "{name}");
         }
     }
 
@@ -1435,6 +1434,7 @@ mod tests {
         std::fs::write(root.join(".git/commondir"), &long).unwrap();
         let r = inspect(&root).unwrap();
         assert!(r.runs_code && r.reasons[0].ends_with("it is larger than the host reads"), "{:?}", r.reasons);
+        assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN));
         let sub = root.join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join(".git"), format!("gitdir: ../.git{}", "\n".repeat(MAX_CONFIG_BYTES as usize))).unwrap();

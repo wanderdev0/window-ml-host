@@ -1418,7 +1418,9 @@ mod tests {
                 std::fs::write(root.join(".git"), "gitdir: target\n").unwrap();
             }
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || tx.send(inspect(&root)));
+            std::thread::spawn(move || {
+                let _ = tx.send(inspect(&root));
+            });
             let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect(name).unwrap();
             assert!(r.runs_code, "{name}");
             assert_eq!(r.reasons.last().map(String::as_str), Some(NOT_SEEN), "{name}: {:?}", r.reasons);

@@ -90,10 +90,17 @@ fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
         hooks.truncate(MAX_HOOKS);
         names.extend(hooks);
     }
-    names.extend(kept.held().filter_map(|h| Some(h.strip_prefix(root).ok()?.to_string_lossy().into_owned())));
+    let in_root = |p: PathBuf| Some(p.strip_prefix(root).ok()?.to_string_lossy().into_owned());
+    names.extend(kept.held().chain(kept.shapes()).filter_map(in_root));
     names.sort();
     names.dedup();
     names
+}
+
+/// Whether `name` is one of a repository's shape (`kept::SHAPE`) and not a held name: git writes it, so it is reported
+/// only when it is gone and the repository's shape with it. An entry of `.git/hooks` may have any name.
+fn is_of_a_shape(name: &str) -> bool {
+    !name.starts_with(".git/hooks/") && name.rsplit('/').next().is_some_and(|n| kept::SHAPE.contains(&n))
 }
 
 /// Records the protected names of `roots` now. A root named twice is read once.
@@ -165,12 +172,13 @@ pub fn report(before: &Snapshot) -> Report {
 
 /// What changed between `before` and now: a name present now and absent before is `created`, the reverse `removed`,
 /// and a different stamp `modified`. A hook that appeared since is read now, so a new `.git/hooks/<name>` is
-/// `created`. Sorted by root and name, so two hosts report one change the same way.
+/// `created`. Of a repository among branches that lost git's shape, what is gone of it is `removed`. Sorted by root and
+/// name, so two hosts report one change the same way.
 pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
     let now = snapshot(roots);
     let was = |root: &Path, name: &str| before.0.iter().find(|(r, n, _)| r == root && n == name).map(|(_, _, s)| s);
     let mut out = Vec::new();
-    for (root, name, stamp) in &now.0 {
+    for (root, name, stamp) in now.0.iter().filter(|(_, n, _)| !is_of_a_shape(n)) {
         let prior = was(root, name).cloned().flatten();
         let change = match (&prior, stamp) {
             (None, Some(_)) => "created",
@@ -186,7 +194,17 @@ pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
         if now.0.iter().any(|(r, n, _)| r == root && n == name) {
             continue;
         }
-        let change = match (stamp, Stamp::of(&root.join(name))) {
+        let at = root.join(name);
+        let is = Stamp::of(&at);
+        if is_of_a_shape(name) {
+            // A file where the directory was is no directory either.
+            let gone = stamp.as_ref().map(|s| s.kind) != is.as_ref().map(|s| s.kind);
+            if gone && !at.parent().is_some_and(kept::has_git_shape) {
+                out.push(Change { root: root.clone(), name: name.clone(), change: "removed" });
+            }
+            continue;
+        }
+        let change = match (stamp, is) {
             (Some(_), None) => "removed",
             (None, Some(_)) => "created",
             (Some(a), Some(b)) if *a != b => "modified",

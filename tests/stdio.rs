@@ -2520,8 +2520,9 @@ fn a_repository_among_a_submodules_branches_is_held_from_the_next_call_on_and_re
     h.close();
 }
 
-/// A repository among a submodule's branches whose `HEAD` a call removes, which is git's own to write, is one again when
-/// a call gives it a `HEAD`: that call's `done` names what is in it.
+/// A repository among a submodule's branches whose `HEAD` a call removes, which is git's own to write, is one no more:
+/// that call's `done` names the `HEAD`. It is one again when a call gives it a `HEAD`, and `done` names what is in it. A
+/// `HEAD` written anew, and what goes from a directory that is no repository, are not named.
 #[test]
 fn a_repository_among_branches_that_loses_its_head_is_reported_when_it_has_one_again() {
     let (_d, r) = root();
@@ -2541,11 +2542,21 @@ fn a_repository_among_branches_that_loses_its_head_is_reported_when_it_has_one_a
         }
         let edit = format!("echo >> {at}/config");
         let made = vec![(format!("{at}/config"), "created".into()), (format!("{at}/hooks"), "created".into())];
+        let made_again = made.clone();
+        let gone = |n: &str| vec![(format!("{at}/{n}"), "removed".to_string())];
         for (script, works, reported) in [
-            (format!("rm {at}/HEAD"), true, vec![]),
+            (format!("cp {at}/HEAD {at}/new && mv {at}/new {at}/HEAD"), true, vec![]),
+            (format!("rm {at}/HEAD && echo 'ref: refs/heads/main' > {at}/HEAD"), true, vec![]),
+            (format!("rm {at}/HEAD"), true, gone("HEAD")),
+            (format!("rm -r {at}/objects && mkdir {at}/objects"), true, vec![]),
+            (format!("rm -r {at}/objects"), true, vec![]),
+            (format!("mkdir {at}/objects"), true, vec![]),
             (edit.clone(), true, vec![]),
             (format!("echo 'ref: refs/heads/main' > {at}/HEAD"), true, made),
             (edit, false, vec![]),
+            (format!("rm -r {at}/objects && echo > {at}/objects"), true, gone("objects")),
+            (format!("rm {at}/objects"), true, vec![]),
+            (format!("mkdir {at}/objects"), true, made_again),
         ] {
             let d = sh_under(&mut h, &r, &script, roots);
             assert_eq!(d["code"] == 0, works, "{script} (roots: {roots}): {d}");

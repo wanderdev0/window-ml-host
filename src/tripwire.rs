@@ -2,10 +2,11 @@
 //! reported as `protectedChanged` and never reverted.
 //!
 //! The names are the ones that run code LATER, when an editor, git, direnv or an MCP client acts on them
-//! (`sandbox::protected_rels()`, each entry of `.git/hooks`, and a `.git` that is a file). The OS sandbox holds the
-//! existing ones read-only, but on Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this
-//! reports what the call's lifetime left behind, on both OSes. It reports and never attributes: two calls in one root
-//! see each other's change. Only the top of each root is read; a nested repository's hooks are not walked.
+//! (`sandbox::protected_rels()`, each entry of `.git/hooks`, a `.git` that is a file, and git's own names in the
+//! repositories a root's repository keeps, `src/kept.rs`). The OS sandbox holds the existing ones read-only, but on
+//! Linux it cannot refuse an absent one under today's floor (docs/SANDBOX.md), so this reports what the call's lifetime
+//! left behind, on both OSes. It reports and never attributes: two calls in one root see each other's change. A
+//! repository in a subfolder of a root is not walked.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};

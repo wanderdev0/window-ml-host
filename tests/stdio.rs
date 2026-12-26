@@ -6959,22 +6959,42 @@ fn tree(p: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     out
 }
 
+/// The number that tells a directory from another one in its place.
+fn inode(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).unwrap().ino()
+}
+
+/// `git worktree add` of each name, outside the sandbox.
+fn worktrees_of(r: &Path, names: &[&str]) {
+    for n in names {
+        let add = ["worktree", "add", "-q", n];
+        assert!(Command::new("git").args(add).current_dir(r).status().unwrap().success());
+    }
+}
+
 #[test]
 fn a_refused_move_leaves_what_is_held_as_it_was_whatever_else_is_in_the_git_directory() {
-    // pin: under today's floor a call may make other names in `.git`, so a program that copies what it may not move can
-    // leave the copy there (docs/PROTOCOL.md). What is held is asserted, and nothing about the copy.
+    // pin: under today's floor a call may make other names in `.git` and write the other files of a worktree's own
+    // directory, so a program that copies what it may not move can leave the copy and delete those files
+    // (docs/PROTOCOL.md). What is held is asserted: the names in `.git/worktrees`, each still the same directory with its
+    // `commondir`, and all of `config` and `hooks`.
     let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
     if !h.sandbox_available() {
         return h.close();
     }
     let git = r.join(".git");
-    let add = ["worktree", "add", "-q", "wt"];
-    assert!(Command::new("git").args(add).current_dir(&r).status().unwrap().success());
+    worktrees_of(&r, &["wt", "other"]);
     std::fs::create_dir_all(git.join("hooks")).unwrap();
     std::fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
-    let held = [git.join("worktrees"), git.join("config"), git.join("hooks")];
-    let now = || held.iter().map(|p| tree(p)).collect::<Vec<_>>();
-    let before = now();
+    let worktrees = git.join("worktrees");
+    let now = || {
+        let names = std::fs::read_dir(&worktrees).unwrap().map(|e| e.unwrap().path());
+        let mut entries: Vec<_> = names.map(|e| (inode(&e), std::fs::read(e.join("commondir")).ok(), e)).collect();
+        entries.sort();
+        (inode(&worktrees), entries, tree(&git.join("config")), tree(&git.join("hooks")))
+    };
+    let (before, other) = (now(), tree(&worktrees.join("other")));
     for (from, to) in [
         ("worktrees/wt", "moved-entry"),
         ("worktrees/wt", "worktrees/renamed"),
@@ -6984,12 +7004,60 @@ fn a_refused_move_leaves_what_is_held_as_it_was_whatever_else_is_in_the_git_dire
     ] {
         let (_, d) = h.run(json!({ "argv": ["mv", format!(".git/{from}"), format!(".git/{to}")], "cwd": r }));
         assert_ne!(d["code"], 0, "{from} to {to}: {d}");
-        assert!(now() == before, "{from} to {to} changed a held name: {d}");
+        assert!(now() == before, "{from} to {to} changed what is held: {d}");
         assert_eq!(d["protectedChanged"], json!([]), "{from} to {to}: {d}");
+        // The first two cases name `wt` alone.
+        if from == "worktrees/wt" {
+            assert!(tree(&worktrees.join("other")) == other, "{from} to {to} reached the other worktree: {d}");
+        }
     }
     // The control: another name in `.git` moves.
     let (_, d) = h.run(json!({ "argv": ["mv", ".git/description", ".git/other"], "cwd": r }));
     assert_eq!(d["code"], 0, "{d}");
+    h.close();
+}
+
+#[test]
+fn a_call_may_copy_a_worktrees_own_directory_and_delete_its_files_but_for_what_is_held_there() {
+    // pin: what the row above allows for, with no `mv` in it, for a worktree in the root and for one outside every root.
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    let (_o, outside) = root();
+    worktrees_of(&r, &["wt", outside.join("far").to_str().unwrap()]);
+    for name in ["wt", "far"] {
+        let entry = r.join(".git/worktrees").join(name);
+        let (was, commondir) = (inode(&entry), std::fs::read(entry.join("commondir")).unwrap());
+        assert!(entry.join("HEAD").exists());
+        let script = format!("cp -R .git/worktrees/{name} .git/copy-{name}; rm -rf .git/worktrees/{name}/*");
+        let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r }));
+        assert_eq!(d["code"], 1, "{name}: `rm` could not remove `commondir`: {d}");
+        assert!(r.join(format!(".git/copy-{name}/HEAD")).exists(), "{name}: the copy is there");
+        assert_eq!(inode(&entry), was, "{name}: the same directory");
+        let left: Vec<_> = std::fs::read_dir(&entry).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["commondir"], "{name}");
+        assert_eq!(std::fs::read(entry.join("commondir")).unwrap(), commondir, "{name}");
+    }
+    assert!(outside.join("far/a.txt").exists(), "its working files are outside the call's roots");
+    h.close();
+}
+
+#[test]
+fn an_add_and_a_remove_with_the_grant_leave_another_worktrees_entry_as_it_was() {
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    worktrees_of(&r, &["other"]);
+    let other = r.join(".git/worktrees/other");
+    let before = (inode(&other), tree(&other), tree(&r.join("other")));
+    for args in [&["add", "wt"][..], &["remove", "wt"]] {
+        let d = worktree(&mut h, &r, args).unwrap();
+        assert_eq!(d["code"], 0, "{args:?}: {d}: {}", text(&h.read_all(&d["stderr"])));
+        assert_eq!(r.join(".git/worktrees/wt").exists(), args[0] == "add");
+        assert!((inode(&other), tree(&other), tree(&r.join("other"))) == before, "{args:?}: {d}");
+    }
     h.close();
 }
 

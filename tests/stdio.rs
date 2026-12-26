@@ -2359,6 +2359,8 @@ fn a_folder_between_kept_repositories_takes_no_new_name() {
 }
 
 /// Where a repository keeps a worktree, a call neither adds one beside it nor takes an entry away.
+// pin: on macOS the names of the entries are held by the profile's rule for `.git/worktrees/<x>` as well, so there this
+// row passes by either rule; the read-only bind it is about is Linux's.
 #[test]
 fn a_call_neither_adds_a_worktree_beside_a_kept_one_nor_prunes_an_entry() {
     let (_d, r) = root();
@@ -2681,6 +2683,54 @@ fn a_directory_above_a_hidden_file_in_a_submodules_repository_keeps_its_place() 
     h.close();
 }
 
+/// A repository among a submodule's branches whose `HEAD` a call removes, which is git's own to write, is one no more:
+/// that call's `done` names the `HEAD`. It is one again when a call gives it a `HEAD`, and `done` names what is in it. A
+/// `HEAD` written anew, and what goes from a directory that is no repository, are not named.
+#[test]
+fn a_repository_among_branches_that_loses_its_head_is_reported_when_it_has_one_again() {
+    let (_d, r) = root();
+    let (_l, lib) = root();
+    repository_with_a_submodule_and_worktrees(&r, &lib);
+    let at = ".git/modules/sub/refs/x";
+    git_in(&r, &["init", "-q", "--bare", at]);
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [r] }));
+    let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+    for roots in [false, true] {
+        if roots && !landlock {
+            continue;
+        }
+        let edit = format!("echo >> {at}/config");
+        let made = vec![(format!("{at}/config"), "created".into()), (format!("{at}/hooks"), "created".into())];
+        let made_again = made.clone();
+        let gone = |n: &str| vec![(format!("{at}/{n}"), "removed".to_string())];
+        for (script, works, reported) in [
+            (format!("cp {at}/HEAD {at}/new && mv {at}/new {at}/HEAD"), true, vec![]),
+            (format!("rm {at}/HEAD && echo 'ref: refs/heads/main' > {at}/HEAD"), true, vec![]),
+            (format!("rm {at}/HEAD"), true, gone("HEAD")),
+            (format!("rm -r {at}/objects && mkdir {at}/objects"), true, vec![]),
+            (format!("rm -r {at}/objects"), true, vec![]),
+            (format!("mkdir {at}/objects"), true, vec![]),
+            (edit.clone(), true, vec![]),
+            (format!("echo 'ref: refs/heads/main' > {at}/HEAD"), true, made),
+            (edit, false, vec![]),
+            (format!("rm -r {at}/objects && echo > {at}/objects"), true, gone("objects")),
+            (format!("rm {at}/HEAD"), true, vec![]),
+            (format!("echo 'ref: refs/heads/main' > {at}/HEAD"), true, vec![]),
+            (format!("rm {at}/objects"), true, vec![]),
+            (format!("mkdir {at}/objects"), true, made_again),
+        ] {
+            let d = sh_under(&mut h, &r, &script, roots);
+            assert_eq!(d["code"] == 0, works, "{script} (roots: {roots}): {d}");
+            assert_eq!(changes(&d["protectedChanged"]), reported, "{script} (roots: {roots})");
+        }
+    }
+    h.close();
+}
+
 /// Branches that together have git's own shape are held as a repository: one more beside them is not moved.
 #[test]
 fn branches_that_together_look_like_a_repository_are_held_as_one() {
@@ -2708,6 +2758,11 @@ fn branches_that_together_look_like_a_repository_are_held_as_one() {
     let d = sh_under(&mut h, &sub, &commit("x/other"), false);
     assert_eq!(d["code"], 0, "beside it: {}", text(&h.read_all(&d["stderr"])));
     h.close();
+}
+
+/// Prints past the test runner's capture, so a run whose rows all pass shows the line too.
+fn log_line(line: &str) {
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /// A root with as many kept repositories as one call holds, each with every held name on the disk: the call runs and
@@ -2745,7 +2800,7 @@ fn a_call_holds_256_kept_repositories_and_one_more_refuses_it_with_the_reason() 
                 assert_eq!(d["code"], 0, "{n} repositories (roots: {roots}): {d}");
             }
             ms.sort();
-            println!("kept repositories {n}, roots: {roots}: median {} ms of {ms:?}", ms[2]);
+            log_line(&format!("kept repositories {n}, roots: {roots}: median {} ms of {ms:?}", ms[2]));
         }
     }
     let heads = r.join(".git/modules/m0/refs/heads");
@@ -2758,7 +2813,7 @@ fn a_call_holds_256_kept_repositories_and_one_more_refuses_it_with_the_reason() 
         ms.push(t.elapsed().as_millis());
     }
     ms.sort();
-    println!("kept repositories 256 and 5000 branch files: median {} ms of {ms:?}", ms[2]);
+    log_line(&format!("kept repositories 256 and 5000 branch files: median {} ms of {ms:?}", ms[2]));
     let script = "for i in 0 128 255; do for f in config commondir config.worktree hooks/x; do \
                   (echo x >> .git/modules/m$i/$f) 2>/dev/null && echo m$i/$f; done; done; true";
     let (_, d) = h.run(json!({ "argv": ["sh", "-c", script], "cwd": r }));

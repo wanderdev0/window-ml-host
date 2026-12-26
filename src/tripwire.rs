@@ -90,10 +90,17 @@ fn names_of(root: &Path, kept: &Kept) -> Vec<String> {
         hooks.truncate(MAX_HOOKS);
         names.extend(hooks);
     }
-    names.extend(kept.held().filter_map(|h| Some(h.strip_prefix(root).ok()?.to_string_lossy().into_owned())));
+    let in_root = |p: PathBuf| Some(p.strip_prefix(root).ok()?.to_string_lossy().into_owned());
+    names.extend(kept.held().chain(kept.shapes()).filter_map(in_root));
     names.sort();
     names.dedup();
     names
+}
+
+/// Whether `name` is one of a repository's shape (`kept::SHAPE`) and not a held name: git writes it, so it is reported
+/// only when it is gone and the repository's shape with it. An entry of `.git/hooks` may have any name.
+fn is_of_a_shape(name: &str) -> bool {
+    !name.starts_with(".git/hooks/") && name.rsplit('/').next().is_some_and(|n| kept::SHAPE.contains(&n))
 }
 
 /// Records the protected names of `roots` now. A root named twice is read once.
@@ -172,7 +179,8 @@ pub fn report(before: &Snapshot) -> Report {
 
 /// What changed between `before` and now: a name present now and absent before is `created`, the reverse `removed`,
 /// and a different stamp `modified`. A hook that appeared since is read now, so a new `.git/hooks/<name>` is
-/// `created`. Sorted by root and name, so two hosts report one change the same way.
+/// `created`. Of a repository among branches that lost git's shape, what is gone of it is `removed`. Sorted by root and
+/// name, so two hosts report one change the same way.
 pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
     changes_between(before, &snapshot(roots))
 }
@@ -180,7 +188,7 @@ pub fn changed(before: &Snapshot, roots: &[PathBuf]) -> Vec<Change> {
 fn changes_between(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
     let was = |root: &Path, name: &str| before.0.iter().find(|(r, n, _)| r == root && n == name).map(|(_, _, s)| s);
     let mut out = Vec::new();
-    for (root, name, stamp) in &now.0 {
+    for (root, name, stamp) in now.0.iter().filter(|(_, n, _)| !is_of_a_shape(n)) {
         let prior = was(root, name).cloned().flatten();
         let change = match (&prior, stamp) {
             (None, Some(_)) => "created",
@@ -196,7 +204,17 @@ fn changes_between(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
         if now.0.iter().any(|(r, n, _)| r == root && n == name) {
             continue;
         }
-        let change = match (stamp, Stamp::of(&root.join(name))) {
+        let at = root.join(name);
+        let is = Stamp::of(&at);
+        if is_of_a_shape(name) {
+            // A file where the directory was is no directory either.
+            let gone = stamp.as_ref().map(|s| s.kind) != is.as_ref().map(|s| s.kind);
+            if gone && !at.parent().is_some_and(kept::has_git_shape) {
+                out.push(Change { root: root.clone(), name: name.clone(), change: "removed" });
+            }
+            continue;
+        }
+        let change = match (stamp, is) {
             (Some(_), None) => "removed",
             (None, Some(_)) => "created",
             (Some(a), Some(b)) if *a != b => "modified",
@@ -346,6 +364,50 @@ mod tests {
                 ("store/commondir".into(), "created"),
                 ("store/config".into(), "removed")
             ]
+        );
+    }
+
+    #[test]
+    fn what_a_repository_among_branches_lost_is_named_when_it_has_gits_shape_no_more() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        fs::create_dir_all(r.join(".git/hooks")).unwrap();
+        fs::create_dir_all(r.join(".git/modules/a/refs")).unwrap();
+        fs::write(r.join(".git/modules/a/config"), "").unwrap();
+        let roots = [r.clone()];
+        let made = |x: &str, files: &[&str], dirs: &[&str]| {
+            let at = r.join(".git/modules/a/refs").join(x);
+            fs::create_dir(&at).unwrap();
+            files.iter().for_each(|f| fs::write(at.join(f), "a").unwrap());
+            dirs.iter().for_each(|n| fs::create_dir(at.join(n)).unwrap());
+            at
+        };
+        let step = |change: &dyn Fn()| {
+            let s = snapshot(&roots);
+            change();
+            names(&report(&s).changes)
+        };
+        let removed = |n: &str| vec![(format!(".git/modules/a/refs/{n}"), "removed")];
+
+        let x = made("x", &["HEAD"], &["objects", "refs"]);
+        assert_eq!(step(&|| fs::remove_dir(x.join("refs")).unwrap()), removed("x/refs"));
+
+        // Beside a `commondir` a `HEAD` is enough.
+        let y = made("y", &["HEAD", "commondir"], &["objects", "refs"]);
+        assert_eq!(step(&|| fs::remove_dir(y.join("objects")).unwrap()), vec![]);
+
+        // What was not there at the start is not gone.
+        let z = made("z", &["HEAD", "commondir"], &[]);
+        let head_for_objects = || {
+            fs::create_dir(z.join("objects")).unwrap();
+            fs::remove_file(z.join("HEAD")).unwrap();
+        };
+        assert_eq!(step(&head_for_objects), removed("z/HEAD"));
+
+        // A hook may have such a name.
+        assert_eq!(
+            step(&|| fs::write(r.join(".git/hooks/refs"), "").unwrap()),
+            vec![(".git/hooks".into(), "modified"), (".git/hooks/refs".into(), "created")]
         );
     }
 

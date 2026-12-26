@@ -22,6 +22,9 @@ pub const KEEPERS: [&str; 2] = ["modules", "worktrees"];
 /// branch, unless it lies in a directory with git's own shape (`has_git_shape`).
 pub const BRANCH_DIRS: [&str; 2] = ["refs", "logs"];
 
+/// The names that together are git's own shape ([`Kept::shapes`]).
+pub const SHAPE: [&str; 3] = ["HEAD", "objects", "refs"];
+
 /// What the walk found, every path real and inside a root, each list sorted (a parent before what is in it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Kept {
@@ -58,6 +61,12 @@ impl Kept {
     /// Every name held in the repositories and the keepers, the absent ones included.
     pub fn held(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.repositories.iter().chain(&self.keepers).flat_map(|r| PROTECTED_GIT.iter().map(move |n| r.join(n)))
+    }
+
+    /// What makes each repository among branches one, as far as it exists: without it the repository is held no more.
+    pub fn shapes(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let all = self.among_branches.iter().flat_map(|r| SHAPE.iter().map(move |n| r.join(n)));
+        all.filter(|p| p.symlink_metadata().is_ok())
     }
 }
 
@@ -136,7 +145,7 @@ fn git_dirs(root: &Path) -> Vec<PathBuf> {
 
 /// Whether git would take `dir` for a repository by what is in it: `HEAD`, `objects` and `refs`. (With a `commondir` git
 /// asks for `HEAD` alone, so that is enough beside one.)
-fn has_git_shape(dir: &Path) -> bool {
+pub fn has_git_shape(dir: &Path) -> bool {
     dir.join("HEAD").symlink_metadata().is_ok()
         && (dir.join("commondir").is_file() || dir.join("objects").is_dir() && dir.join("refs").is_dir())
 }

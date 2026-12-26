@@ -1250,6 +1250,27 @@ fn wait_nonempty(dir: &Path, ms: u64) -> bool {
     false
 }
 
+/// Whether `p` exists within `ms`.
+fn exists(p: &Path, ms: u64) -> bool {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        if p.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    p.exists()
+}
+
+/// Whether `pid` is a running (not zombie, not dead) process on Linux, read from the test's own `/proc`.
+fn alive(pid: u64) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    // The command name may hold spaces and parentheses: the state is the first field after the LAST `)`.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| !matches!(state, "Z" | "X"))
+}
+
 fn sh_argv(script: &str) -> Vec<String> {
     vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()]
 }
@@ -1974,17 +1995,24 @@ fn redteam_c_linux_busy_for_an_earlier_orphan() {
     let root = e.root.clone();
     assert!(!root.join(".git/worktrees").exists());
     let peer = e.peer();
-    let writer = sh_argv("sleep 1.2");
+    let writer = sh_argv("touch started; sleep 1.2");
     let fw =
         peer.ok("spawn", json!({ "argv": writer, "cwd": &root, "onOwnerLoss": "orphan", "orphanTimeoutMs": 60000 }));
     let wid = fw["id"].as_str().unwrap().to_string();
-    peer.ok("start", json!({ "id": wid }));
+    let started = peer.ok("start", json!({ "id": wid }));
+    let pid = started["pid"].as_u64().expect("start names the writer's pid");
+    // The writer writes `started` before it sleeps. Closing the peer exits its host, which deletes the host's store
+    // folder (the call's temp dir lies in it): closed before bubblewrap bound that directory, the writer cannot start
+    // and ends at once, with no orphan left to hold `.git/worktrees` (tests/stdio.rs waits the same way).
+    assert!(exists(&root.join("started"), 5000), "the orphan writer wrote no `started` file: {started}");
     peer.close();
 
     let wt = root.join("wt");
     let argv = e.add_argv(&s(&wt));
     let f = e.spawn(&argv, &root);
     let gid = f["id"].as_str().unwrap().to_string();
+    // A red row says which happened: the host missed a running writer, or the writer had already ended.
+    assert!(alive(pid), "the orphan writer (pid {pid}) is not alive just before the grant");
     let err =
         e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
             .expect_err("an orphan started before .git/worktrees existed");

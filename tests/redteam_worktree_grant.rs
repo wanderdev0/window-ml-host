@@ -8,9 +8,11 @@
 //!      malformed `grant` is `BadRequest`; a condition that changes between `spawn` and `start` is decided at `start`.
 //!   B. what a granted call may then write is exactly what the text names, the protected names outside it stay held,
 //!      no hook and no program but git runs, and what `done.grant` reports is what is on the disk at the end.
-//!   C. the lock on `.git/worktrees`: Linux `Busy` only for a call that started before that directory existed (of any
-//!      session, another connection and an orphan too), a later call runs and cannot make, replace or remove a name
-//!      there, and a refused call leaves no lock.
+//!   C. the hold on `.git/worktrees`: on Linux a grant is `Busy`, for `add`, `prune` and `remove` alike, while a call
+//!      that may write a root the directory is in does not hold it (of any session, another connection and an orphan
+//!      too: one that started before the directory was made, or before it was removed and made again, or whose root
+//!      lies above the repository); a call that holds it cannot make, replace or remove a name there (macOS holds it
+//!      for every call), and a refused call leaves no lock.
 //!   D. `done.grant` for a call that was killed, timed out or failed after its start; none for one that never started.
 //!   E. `hello.grants` is `["git-worktree"]` where the sandbox holds, empty where it cannot.
 //!
@@ -1325,15 +1327,27 @@ fn redteam_b_add_at_the_root_top_makes_the_folder_and_entry_and_nothing_else_in_
     assert!(!root.join(".git/commondir").exists());
     assert!(!root.join(".git/config.worktree").exists());
 
-    // A second add, with -b (no commit): the existing entry is unchanged; only the new branch and its log appear.
-    let entry_before = snap_tree(&root.join(".git/worktrees/wt"));
+    // A second add, with -b (no commit): the existing entries of .git/worktrees are read-only for it and unchanged
+    // (the worktree's entry and one the fixture puts beside it); only the new branch, its log and the new entry appear.
+    fs::create_dir_all(root.join(".git/worktrees/other-existing")).unwrap();
+    fs::write(root.join(".git/worktrees/other-existing/keep"), "k\n").unwrap();
+    let entries_before = snap_tree(&root.join(".git/worktrees"));
     let wtb = root.join("wt-b");
     let argvb = vec!["git".into(), "worktree".into(), "add".into(), "-b".into(), "feat".into(), s(&wtb)];
     let (_, db) = e.run_grant(&argvb, &root);
     assert_eq!(db["ok"], json!(true), "{db}");
     grant_matches_disk(&db, &root, Some(".git/worktrees/wt-b"), Some("wt-b"));
     assert!(unexpected_names(&db).is_empty(), "{db}");
-    assert_eq!(snap_tree(&root.join(".git/worktrees/wt")), entry_before, "existing entry unchanged by add");
+    let entries_after = snap_tree(&root.join(".git/worktrees"));
+    for (rel, snap) in &entries_before {
+        assert_eq!(entries_after.get(rel), Some(snap), "an existing .git/worktrees entry changed by add: {rel}");
+    }
+    for rel in entries_after.keys() {
+        assert!(
+            entries_before.contains_key(rel) || rel == "wt-b" || rel.starts_with("wt-b/"),
+            "a name other than the new entry appeared in .git/worktrees: {rel}"
+        );
+    }
     assert_eq!(fs::read(root.join(".git/config")).unwrap(), cfg_before, "config untouched by branch add");
     assert_eq!(snap_tree(&root.join(".git/hooks")), hooks_before, "hooks untouched by branch add");
     assert_eq!(git(&root, &["rev-parse", "--verify", "refs/heads/feat"]).trim().len(), 40);
@@ -1868,7 +1882,7 @@ fn redteam_b_done_grant_cuts_unexpected_at_256_and_says_so() {
     e.h.close();
 }
 
-// --- C. the lock on `.git/worktrees` (Linux) and the later call's read-only hold (both) ---
+// --- C. the hold on `.git/worktrees`: Linux Busy for a call that does not hold it, and the later call's read-only hold (both) ---
 
 #[test]
 fn redteam_c_linux_busy_for_an_earlier_writer_on_this_connection() {
@@ -2081,6 +2095,100 @@ fn redteam_c_linux_no_busy_when_git_worktrees_existed_before_the_earlier_call() 
     grant_matches_disk(&d, &root, Some(".git/worktrees/wt"), Some("wt"));
     let _ = e.h.ok("cancel", json!({ "id": wid }));
     let _ = e.h.done(&wid);
+    e.h.close();
+}
+
+#[test]
+fn redteam_c_linux_busy_for_a_call_whose_root_lies_above_the_repository() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let above = root.parent().unwrap().to_path_buf();
+    // The directory exists before the writer starts, so only the root's lying above the repository is at issue.
+    fs::create_dir_all(root.join(".git/worktrees")).unwrap();
+    let peer = Host::open(&e.h.state_dir, &e.home);
+    peer.ok("configure", json!({ "roots": [&above], "sandbox": true, "path": [&e.bin, "/usr/bin", "/bin"] }));
+    let writer = sh_argv("sleep 1.8");
+    let fw = peer.ok("spawn", json!({ "argv": writer, "cwd": &above }));
+    let wid = fw["id"].as_str().unwrap().to_string();
+    peer.ok("start", json!({ "id": wid }));
+
+    let wt = root.join("wt");
+    let argv = e.add_argv(&s(&wt));
+    let f = e.spawn(&argv, &root);
+    let gid = f["id"].as_str().unwrap().to_string();
+    let err =
+        e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+            .expect_err("a writer whose root lies above the repository never holds .git/worktrees: Busy");
+    assert_eq!(err.0, "Busy", "{err:?}");
+    assert!(err.1.contains("worktree-repo"), "the Busy message names the repository: {}", err.1);
+    assert!(!wt.exists(), "nothing is made at <path>");
+    let _ = peer.ok("cancel", json!({ "id": wid }));
+    let _ = peer.done(&wid);
+    // Control: once the writer has ended, a fresh grant runs.
+    let (_, d) = e.run_grant(&argv, &root);
+    assert_eq!(d["ok"], json!(true), "{d}");
+    grant_matches_disk(&d, &root, Some(".git/worktrees/wt"), Some("wt"));
+    peer.close();
+    e.h.close();
+}
+
+#[test]
+fn redteam_c_linux_busy_for_prune_and_remove_when_the_earlier_call_lost_the_directory() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let wt = plain_worktree(&root, "wt", &e.head);
+    let entry_dir = root.join(".git/worktrees");
+    assert!(entry_dir.join("wt").is_dir(), "the fixture: a worktree and its entry exist");
+    let writer = sh_argv("sleep 3");
+    let wid = e.start_writer(&writer, &root, json!({}));
+    // Removed and made again while the writer runs: the writer holds the old directory, not this one.
+    let old = root.join(".git/wt-old");
+    fs::rename(&entry_dir, &old).unwrap();
+    fs::create_dir(&entry_dir).unwrap();
+    for n in entry_names(&old) {
+        fs::rename(old.join(&n), entry_dir.join(&n)).unwrap();
+    }
+    fs::remove_dir(&old).unwrap();
+    assert!(entry_dir.join("wt").is_dir(), "the remade directory holds the entry again");
+
+    for (why, argv) in [
+        ("prune", vec!["git".into(), "worktree".into(), "prune".into()]),
+        ("remove", vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)]),
+    ] {
+        let f = e.spawn(&argv, &root);
+        let gid = f["id"].as_str().unwrap().to_string();
+        let err =
+            e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
+                .expect_err(&format!("{why}: the earlier writer no longer holds the remade .git/worktrees"));
+        assert_eq!(err.0, "Busy", "{why}: {err:?}");
+        assert!(err.1.contains("worktree-repo"), "{why}: the Busy message names the repository: {}", err.1);
+    }
+    assert!(wt.is_dir() && entry_dir.join("wt").is_dir(), "neither refused grant changed the disk");
+    let _ = e.h.ok("cancel", json!({ "id": wid }));
+    let _ = e.h.done(&wid);
+
+    // Without the writer, remove and prune run.
+    let (_, d) = e.run_grant(&vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)], &root);
+    assert_eq!(d["ok"], json!(true), "{d}");
+    assert!(!wt.exists() && !entry_dir.join("wt").exists(), "remove took its folder and its entry: {d}");
+    grant_matches_disk(&d, &root, None, None);
+    let (_, d2) = e.run_grant(&vec!["git".into(), "worktree".into(), "prune".into()], &root);
+    assert_eq!(d2["ok"], json!(true), "{d2}");
+    assert!(entry_dir.is_dir(), ".git/worktrees itself is not removed");
     e.h.close();
 }
 

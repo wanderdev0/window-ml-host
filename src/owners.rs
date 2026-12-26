@@ -45,13 +45,29 @@ pub struct Entry {
     /// A group a session started itself and declared with `register`, not one this host spawned. The host is not its
     /// parent: it never sees an exit status, and it signals the group only while the group is still the recorded one.
     pub registered: bool,
+    /// The roots the call may write, and the `.git/worktrees` of their repositories that existed when it started: on
+    /// Linux it holds those and no other (src/grant.rs). From a ledger an older host wrote, the roots of `protected`.
+    pub writes: Vec<PathBuf>,
+    pub worktrees: Vec<PathBuf>,
 }
 
 impl Entry {
+    /// Whether the call may make a name in `worktrees`, a repository's `.git/worktrees` that was made at `made_ms`: it
+    /// writes a root that holds it and started before the directory was there. For a root with the repository at its top
+    /// the call's own record says so; for one further up, the two times.
+    pub fn may_fill(&self, worktrees: &Path, made_ms: Option<u64>) -> bool {
+        let earlier = |r: &PathBuf| match worktrees == r.join(".git").join("worktrees") {
+            true => !self.worktrees.iter().any(|w| w == worktrees),
+            false => made_ms.is_none_or(|m| self.started_ms <= m),
+        };
+        self.writes.iter().any(|r| worktrees.starts_with(r) && earlier(r))
+    }
+
     fn to_json(&self) -> Value {
         let mut v = json!({ "id": self.id, "pgid": self.pgid, "start": self.start, "owner": self.owner,
                 "startedMs": self.started_ms, "deadlineMs": self.deadline_ms, "memoryBound": self.memory_bound,
-                "protected": self.protected, "members": self.members });
+                "protected": self.protected, "members": self.members, "writes": self.writes,
+                "worktrees": self.worktrees });
         if self.registered {
             v["kind"] = json!("registered");
         }
@@ -64,6 +80,9 @@ impl Entry {
     }
 
     fn from_json(v: &Value) -> Option<Entry> {
+        let protected: Option<Snapshot> = serde_json::from_value(v["protected"].clone()).ok().flatten();
+        let writes = serde_json::from_value(v["writes"].clone())
+            .unwrap_or_else(|_| protected.as_ref().map(Snapshot::roots).unwrap_or_default());
         Some(Entry {
             id: v["id"].as_str()?.to_string(),
             pgid: u32::try_from(v["pgid"].as_u64()?).ok().filter(|p| *p > 1)?,
@@ -72,9 +91,11 @@ impl Entry {
             started_ms: v["startedMs"].as_u64().unwrap_or(0),
             deadline_ms: v["deadlineMs"].as_u64(),
             memory_bound: v["memoryBound"].as_u64().unwrap_or(0),
-            protected: serde_json::from_value(v["protected"].clone()).ok().flatten(),
+            protected,
             members: serde_json::from_value(v["members"].clone()).unwrap_or_default(),
             registered: v["kind"] == "registered",
+            writes,
+            worktrees: serde_json::from_value(v["worktrees"].clone()).unwrap_or_default(),
         })
     }
 }
@@ -168,6 +189,18 @@ impl Ledger {
         }
     }
 
+    /// Orders the starts of calls against a grant, over every host with this state directory: a call's start takes it
+    /// `alone: false` from before it looks at the roots until its row is written, a grant `alone: true` while it reads
+    /// the rows. `None` where it cannot be taken.
+    pub fn lock_starts(&self, alone: bool) -> Option<StartLock> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(self.path.with_file_name("starts.lock"), flags, Mode::from_raw_mode(0o600)).ok()?;
+        let how = if alone { FlockOperation::LockExclusive } else { FlockOperation::LockShared };
+        rustix::fs::flock(&fd, how).ok()?;
+        Some(StartLock { _fd: fd })
+    }
+
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -195,6 +228,11 @@ impl Ledger {
             Err(e) => eprintln!("wmlhost: the warden did not start: {e}"),
         }
     }
+}
+
+/// What [`Ledger::lock_starts`] holds until it is dropped.
+pub struct StartLock {
+    _fd: std::os::fd::OwnedFd,
 }
 
 /// What a sweep found of hosts that are gone.
@@ -642,6 +680,8 @@ mod tests {
             protected: None,
             members: Vec::new(),
             registered: false,
+            writes: vec![],
+            worktrees: vec![],
         }
     }
 

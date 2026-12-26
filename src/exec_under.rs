@@ -268,12 +268,15 @@ fn access_sets(abi: landlock::ABI) -> AccessSets {
         // A device: open it for writing, and no entry right. No truncate either: measured at ABI 8, WriteFile alone
         // admits an O_TRUNC open of the device.
         node: landlock::BitFlags::from(AccessFs::WriteFile),
+        // What a grant to remove carries. Both since V1.
+        remove_file: landlock::BitFlags::from(AccessFs::RemoveFile),
+        remove_dir: landlock::BitFlags::from(AccessFs::RemoveDir),
         // EXECUTE grants for `program-only`. Execute has been in from_all since V1.
         exec: landlock::BitFlags::from(AccessFs::Execute),
     }
 }
 
-/// The four ruleset access sets, kept together so a test can assert each against the ABI.
+/// The ruleset's access sets, kept together so a test can assert each against the ABI.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 struct AccessSets {
@@ -281,6 +284,8 @@ struct AccessSets {
     file_ops: landlock::BitFlags<landlock::AccessFs>,
     write: landlock::BitFlags<landlock::AccessFs>,
     node: landlock::BitFlags<landlock::AccessFs>,
+    remove_file: landlock::BitFlags<landlock::AccessFs>,
+    remove_dir: landlock::BitFlags<landlock::AccessFs>,
     exec: landlock::BitFlags<landlock::AccessFs>,
 }
 
@@ -318,6 +323,12 @@ fn apply_and_exec(rules: &LandlockRules, program: &std::path::Path, args: &[Stri
             sets.write
         };
         created = add(created, p, acc)?;
+    }
+    for p in rules.remove_trees.iter() {
+        created = add(created, p, sets.remove_dir | sets.remove_file)?;
+    }
+    for p in rules.remove_dirs.iter() {
+        created = add(created, p, sets.remove_dir)?;
     }
     for p in rules.write_nodes.iter() {
         created = add(created, p, sets.node)?;
@@ -372,6 +383,7 @@ mod tests {
             assert!(handled.contains(s.file_ops), "file_ops at {abi:?}: {:?}", s.file_ops);
             assert_eq!(s.node, landlock::BitFlags::from(AccessFs::WriteFile), "node at {abi:?}");
             assert!(handled.contains(s.write), "write at {abi:?}: {:?}", s.write);
+            assert!(handled.contains(s.remove_file | s.remove_dir), "remove at {abi:?}");
             assert!(handled.contains(s.exec), "exec at {abi:?}: {:?}", s.exec);
         }
     }

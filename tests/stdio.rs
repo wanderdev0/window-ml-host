@@ -7022,6 +7022,35 @@ fn a_call_whose_root_lies_above_the_repository_makes_a_grant_busy_on_linux() {
 }
 
 #[test]
+fn a_running_orphan_makes_a_grant_busy_on_linux_as_soon_as_its_host_is_gone() {
+    // Ten times: the grant is asked for while the orphan's row changes hands.
+    for round in 0..10 {
+        let (_d, r) = root();
+        committed(&r, &[("a.txt", "a\n")]);
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("owners");
+        let (mut owner, mut h) = (Host::start_in(&dir, &[]), Host::start_in(&dir, &[]));
+        owner.ok("configure", json!({ "roots": [r] }));
+        h.ok("configure", json!({ "roots": [r] }));
+        if !offers_grant(&mut h) {
+            owner.close();
+            return h.close();
+        }
+        // It runs before its host goes: `marker_call` waits for the file it makes.
+        marker_call(&mut owner, &r, 3, json!({ "onOwnerLoss": "orphan", "orphanTimeoutMs": 60_000 }));
+        owner.close();
+        let got = worktree(&mut h, &r, &["add", "wt"]);
+        let orphans = h.ok("status", json!({}))["orphans"].clone();
+        assert_eq!(orphans.as_array().map(Vec::len), Some(1), "round {round}: it still runs: {orphans}");
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(got.map_err(|e| e.0), Err("Busy".into()), "round {round}: {orphans}"),
+            false => assert_eq!(got.unwrap()["code"], 0),
+        }
+        h.close();
+    }
+}
+
+#[test]
 fn a_worktree_is_removed_from_among_a_thousand_directories() {
     let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
     if !offers_grant(&mut h) {

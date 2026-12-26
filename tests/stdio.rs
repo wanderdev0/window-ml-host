@@ -2615,6 +2615,14 @@ fn the_names_are_held_in_the_repository_a_roots_git_symlink_names() {
     }
     h.ok("configure", json!({ "roots": [r] }));
     store_is_held(&mut h, &r, ".", false);
+    // On macOS neither directory that would keep repositories is made there, as none is in a `.git`.
+    if cfg!(target_os = "macos") {
+        for (keeper, roots) in [("modules", false), ("modules", true), ("worktrees", false), ("worktrees", true)] {
+            let d = sh_under(&mut h, &r, &format!("mkdir store/{keeper}"), roots);
+            assert_ne!(d["code"], 0, "mkdir store/{keeper} (roots: {roots}): {d}");
+            assert!(!r.join("store").join(keeper).exists(), "store/{keeper} (roots: {roots})");
+        }
+    }
     h.close();
 }
 

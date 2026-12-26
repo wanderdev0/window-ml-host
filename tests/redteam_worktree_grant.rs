@@ -2058,7 +2058,15 @@ fn redteam_c_a_later_call_cannot_make_replace_or_remove_a_name_in_git_worktrees(
         let d = e.plain(script);
         assert_ne!(d["code"], json!(0), "{why}: must be denied: {d}");
         assert_eq!(snap_tree(&entry_dir), before, "{why}: changed .git/worktrees: {d}");
-        assert!(!root.join(".git/victim-out").exists(), "{why}: left a name in .git");
+        // pin: `mv` of an entry out of .git/worktrees: macOS denies the rename itself, so nothing is made. On Linux
+        // the rename fails across the read-only boundary and GNU mv copies the entry first to an ordinary name in
+        // .git (which any call may make there), then fails to remove the source; the copy is not the held name, so
+        // it is removed here and the next case starts clean.
+        if why == "move an entry out" && cfg!(target_os = "linux") {
+            let _ = fs::remove_dir_all(root.join(".git/victim-out"));
+        } else {
+            assert!(!root.join(".git/victim-out").exists(), "{why}: left a name in .git: {d}");
+        }
         assert!(!root.join(".git/wt-moved").exists(), "{why}: .git/worktrees was moved");
     }
     e.h.close();

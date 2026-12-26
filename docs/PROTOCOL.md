@@ -1035,20 +1035,21 @@ envelope without it ran under the ordinary profile. `write: "today"` is the host
 envelope means, and what `done` reports for one — never `"roots"`. A worker may not SEND `"today"`; that is
 malformed. An ABSENT `envelope` on `done` means an older host; the extension treats that as unknown, never as narrow.
 
-`protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each
-`{ "root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The
-host records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
+`protectedChanged` lists what changed among the roots' protected names while the call ran, `[]` when nothing: each `{
+"root", "name", "change" }`, `change` one of `"created"`, `"modified"`, `"removed"`, sorted by root and name. The host
+records, at `start` (once for a whole `pipe`, before its first stage), every protected top-level name of every root
 (`.envrc`, `.mcp.json`, `.vscode`, … as in docs/SANDBOX.md), `.git/config`, `.git/commondir`, `.git/config.worktree`,
 `.git` where it is not a directory, `.config/git`, `.git/hooks` and each entry of `.git/hooks`, by type, inode, size,
 mode, `mtime` and `ctime`, and compares at `done`. A new hook is `.git/hooks/<name>` `created` (and `.git/hooks`
 `modified`). `config`, `commondir`, `config.worktree` and `hooks` of each repository the root's own keeps under
 `.git/modules` and `.git/worktrees`, and of the directory a root's `.git` file points at, are recorded and compared the
-same way, by those names alone: a new hook there shows as its `hooks` `modified`. It is reported for every call, sandboxed or not, and never reverted. It says what changed DURING the call,
-not BY it: two calls in one root both see either's change. A repository in a subfolder of a root is not read. ABSENT means an
-older host: unknown, never "nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook
-is not named, but `.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512
-KiB of JSON, with `"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback
-below, is what keeps a `done` under the native limit (docs/SANDBOX.md).
+same way, by those names alone: a new hook there shows as its `hooks` `modified`. It is reported for every call,
+sandboxed or not, and never reverted. It says what changed DURING the call, not BY it: two calls in one root both see
+either's change. A repository in a subfolder of a root is not read. ABSENT means an older host: unknown, never
+"nothing". It is bounded: at most 256 hooks per root are read (by name; past that a new hook is not named, but
+`.git/hooks` itself is reported `modified`), and the list holds at most 256 changes and at most 512 KiB of JSON, with
+`"protectedChangedTruncated": true` when it was cut (absent: complete). The bound, not the fallback below, is what keeps
+a `done` under the native limit (docs/SANDBOX.md).
 
 `diff` is what changed in the call's repository during the call (window-ml's FILE_ATTACHMENTS.md, H13). The
 repository is the cwd's, or the one `repoArg` names. A `pipe` snapshots only its first stage's repository: a later

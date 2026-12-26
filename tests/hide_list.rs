@@ -386,6 +386,19 @@ fn a_show_does_not_make_a_protected_name_writable() {
 
 /// A `show` the group rule leaves unapplied releases no write: moving a linked template to a plain name, which needs
 /// no read, would let the same call read it there. Showing every held member releases the move.
+/// Nor one that is protected as a file.
+#[test]
+fn a_show_does_not_make_a_git_that_is_a_file_writable() {
+    let (_d, r) = root();
+    std::fs::write(r.join(".git"), "gitdir: kept\n").unwrap();
+    let Some(mut h) = sandboxed(&r) else { return };
+    let hide = json!([entry("s1", "show", r.join(".git"))]);
+    let (_f, d) = h.run(json!({ "argv": ["sh", "-c", "echo x >> .git"], "cwd": r, "hideList": hide }));
+    assert_ne!(d["code"], 0, "{d}");
+    assert_eq!(std::fs::read_to_string(r.join(".git")).unwrap(), "gitdir: kept\n");
+    h.close();
+}
+
 #[test]
 fn an_unapplied_show_does_not_let_a_linked_template_be_moved_out_of_its_hold() {
     let (_d, r) = root();

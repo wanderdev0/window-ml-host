@@ -2400,8 +2400,8 @@ fn a_git_file_is_not_made_on_macos_and_is_reported_on_linux_and_a_directory_is_w
     }
     // A directory of that name is no such file: its own files are written. macOS makes neither (the row above).
     std::fs::create_dir(r.join(".git")).unwrap();
-    let d = run("echo x > .git/index");
-    assert_eq!(d["code"], 0, "a directory is written in: {d}");
+    let d = run("echo x > .git/index && touch .git && chmod 755 .git");
+    assert_eq!(d["code"], 0, "a directory is written in, and is itself git's to change: {d}");
     assert_eq!(d["protectedChanged"], json!([]));
     h.close();
 }

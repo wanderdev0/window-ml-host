@@ -2720,11 +2720,10 @@ fn a_mount_changes_nothing_while_a_remove_with_the_grant_runs_on_its_root_on_mac
     let staged = e.begin(&m, "new.txt", &Value::Null, b"new").unwrap();
     let f = e.h.ok("spawn", json!({ "argv": ["git", "worktree", "remove", "wt"], "cwd": r }));
     let pid = e.h.ok("start", json!({ "id": f["id"], "grant": { "kind": "git-worktree" } }))["pid"].clone();
-    let signal = |sig: &str| {
-        let group = format!("-{pid}");
-        assert!(std::process::Command::new("kill").args([sig, "--", &group]).status().unwrap().success());
-    };
-    signal("-STOP");
+    // By the syscall: procps 4.0.2's `kill` reads a group id that starts with 1 as every process.
+    let group = pid.as_i64().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw).unwrap();
+    let signal = |sig| rustix::process::kill_process_group(group, sig).unwrap();
+    signal(rustix::process::Signal::STOP);
     let remove = json!({ "mount": m, "session": "s1", "path": "f1", "basis": basis });
     let store = json!({ "mount": m, "session": "s1", "path": "more.txt", "size": 1 });
     for (name, args) in
@@ -2738,7 +2737,7 @@ fn a_mount_changes_nothing_while_a_remove_with_the_grant_runs_on_its_root_on_mac
         );
     }
     assert!(r.join("f1").exists() && r.join("f2").exists() && !r.join("new.txt").exists());
-    signal("-CONT");
+    signal(rustix::process::Signal::CONT);
     let d = e.h.done(f["id"].as_str().unwrap());
     assert_eq!(d["code"], 0, "{d}");
     e.h.ok("remove", remove);

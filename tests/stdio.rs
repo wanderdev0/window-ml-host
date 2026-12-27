@@ -7154,10 +7154,10 @@ fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     h.close();
 }
 
-/// Sends `sig` to the process group `pid` leads.
-fn signal_group(pid: &Value, sig: &str) {
-    let group = format!("-{pid}");
-    assert!(Command::new("kill").args([sig, "--", &group]).status().unwrap().success());
+/// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason.
+fn signal_group(pid: &Value, sig: rustix::process::Signal) {
+    let group = pid.as_i64().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw).unwrap();
+    rustix::process::kill_process_group(group, sig).unwrap();
 }
 
 /// A `git worktree` command with the grant, stopped as soon as it runs: its id and its process group.
@@ -7166,7 +7166,7 @@ fn stopped_grant(h: &mut Host, r: &Path, args: &[&str]) -> (String, Value) {
     let f = h.ok("spawn", json!({ "argv": argv, "cwd": r }));
     let id = f["id"].as_str().unwrap().to_string();
     let pid = h.ok("start", json!({ "id": id, "grant": { "kind": "git-worktree" } }))["pid"].clone();
-    signal_group(&pid, "-STOP");
+    signal_group(&pid, rustix::process::Signal::STOP);
     (id, pid)
 }
 
@@ -7234,7 +7234,7 @@ fn nothing_that_may_write_the_root_starts_while_a_remove_with_the_grant_runs_on_
     let (_, d) = far.run(json!({ "argv": ["touch", "x"], "cwd": elsewhere }));
     assert_eq!(d["code"], 0, "a call on another root: {d}");
     assert!(r.join("wt/f1").exists() && !r.join("w3").exists() && !r.join("x").exists() && !r.join("new.txt").exists());
-    signal_group(&pid, "-CONT");
+    signal_group(&pid, rustix::process::Signal::CONT);
     let d = h.done(&id);
     assert_eq!(d["code"], 0, "{d}");
     assert!(!r.join("wt").exists() && r.join("w2/f1").exists());
@@ -7277,7 +7277,7 @@ fn a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos()
     // An `add` with the grant writes in the root too.
     let (id, pid) = stopped_grant(&mut peer, &r, &["add", "w2"]);
     remove(&mut h, "an add");
-    signal_group(&pid, "-CONT");
+    signal_group(&pid, rustix::process::Signal::CONT);
     assert_eq!(peer.done(&id)["code"], 0);
     // A call of this host, of another one, and one whose host is gone.
     let id = marker_call(&mut h, &r, 30, json!({}));
@@ -7359,7 +7359,7 @@ fn an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_on
     std::fs::rename(r.join("wt"), r.join("aside")).unwrap();
     std::fs::create_dir(r.join("wt")).unwrap();
     std::fs::write(r.join("wt/mine"), "x").unwrap();
-    signal_group(&pid, "-CONT");
+    signal_group(&pid, rustix::process::Signal::CONT);
     let d = h.done(&id);
     let want = json!({ "kind": "git-worktree", "entry": null, "folder": null, "unexpected": [], "replaced": true });
     assert_eq!(d["grant"], want, "{d}");

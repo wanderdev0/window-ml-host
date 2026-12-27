@@ -30,8 +30,8 @@ pub fn landlock_abi_main() -> i32 {
     }
 }
 
-/// `wmlhost exec-under <ruleset-json> -- <prog> <args…>` — apply the host's Landlock ruleset, then
-/// exec. Exits non-zero when the ruleset cannot be fully enforced (never falls back to unrestricted).
+/// `wmlhost exec-under <ruleset-json> [<read-only-json>…] -- <prog> <args…>` — compare the directories a grant was
+/// decided on, each of the `read-only` ones being so here too, apply the host's Landlock ruleset, then exec. Exits non-zero when the ruleset cannot be fully enforced (never falls back to unrestricted).
 pub fn exec_under_main(args: &[String]) -> i32 {
     let Some(json) = args.first() else {
         eprintln!("wmlhost exec-under: missing <ruleset-json>");
@@ -56,6 +56,10 @@ pub fn exec_under_main(args: &[String]) -> i32 {
     };
     #[cfg(target_os = "linux")]
     {
+        if let Err(e) = rest[..sep].iter().try_for_each(|some| read_only(some)) {
+            eprintln!("wmlhost exec-under: {e}");
+            return 2;
+        }
         if let Some(f) = &rules.forward
             && let Err(e) = start_forwarder(f, rules.abi)
         {
@@ -290,6 +294,21 @@ struct AccessSets {
 }
 
 #[cfg(target_os = "linux")]
+const REPLACED: &str = "a directory the command works in was replaced while the call was starting";
+
+/// Each directory in `json` is the one the host saw, on a mount that is read-only here.
+#[cfg(target_os = "linux")]
+fn read_only(json: &str) -> Result<(), String> {
+    use rustix::fs::StatVfsMountFlags;
+    let some: Vec<crate::grant::Same> = serde_json::from_str(json).map_err(|e| format!("bad directories: {e}"))?;
+    let held = |s: &crate::grant::Same| {
+        let on = s.open().ok().and_then(|fd| rustix::fs::fstatvfs(fd).ok());
+        on.is_some_and(|v| v.f_flag.contains(StatVfsMountFlags::RDONLY))
+    };
+    if some.iter().all(held) { Ok(()) } else { Err(REPLACED.into()) }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_and_exec(rules: &LandlockRules, program: &std::path::Path, args: &[String]) -> Result<(), String> {
     use landlock::{ABI, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetStatus};
     use std::os::unix::process::CommandExt;
@@ -298,6 +317,12 @@ fn apply_and_exec(rules: &LandlockRules, program: &std::path::Path, args: &[Stri
     let abi = ABI::from(rules.abi);
     if abi == ABI::Unsupported {
         return Err(format!("unsupported Landlock ABI {}", rules.abi));
+    }
+    // Each directory a grant was decided on, opened here once: its rule is made from this descriptor.
+    let mut same = std::collections::HashMap::new();
+    for s in rules.same.iter() {
+        let fd = s.open().map_err(|_| REPLACED)?;
+        same.insert(s.path.as_path(), fd);
     }
     let sets = access_sets(abi);
     let handle = if rules.exec.is_empty() { sets.write } else { sets.write | sets.exec };
@@ -308,6 +333,10 @@ fn apply_and_exec(rules: &LandlockRules, program: &std::path::Path, args: &[Stri
         .create()
         .map_err(|e| format!("create: {e}"))?;
     let mut created = ruleset;
+    let add = |created, p: &std::path::Path, access| match same.get(p) {
+        Some(fd) => add_fd(created, p, fd, access),
+        None => add(created, p, access),
+    };
     for p in rules.write_edit.iter() {
         created = add(created, p, sets.edit)?;
     }
@@ -361,6 +390,18 @@ fn add(
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
     let fd = PathFd::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    created.add_rule(PathBeneath::new(fd, access)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// [`add`] for a directory that is open.
+#[cfg(target_os = "linux")]
+fn add_fd(
+    created: landlock::RulesetCreated,
+    path: &std::path::Path,
+    fd: &std::os::fd::OwnedFd,
+    access: landlock::BitFlags<landlock::AccessFs>,
+) -> Result<landlock::RulesetCreated, String> {
+    use landlock::{PathBeneath, RulesetCreatedAttr};
     created.add_rule(PathBeneath::new(fd, access)).map_err(|e| format!("{}: {e}", path.display()))
 }
 

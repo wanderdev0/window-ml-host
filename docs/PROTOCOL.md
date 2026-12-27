@@ -456,8 +456,11 @@ with the reason, starting nothing, unless all of these hold:
   regular files that name each other. It holds no other root, no `.git` but its own, no `window-ml-files`, nothing the
   person's hide list holds, and at most 1,000,000 names.
 
-What changes on the disk between `spawn` and `start` can only turn the grant into a refusal. After the check the names
-are held by their resolved paths, so a directory swapped later is not reached.
+What changes on the disk between `spawn` and `start` can only turn the grant into a refusal. The folder is made in the
+directory that was checked. When a directory the command works in is replaced while the call starts, the answer is
+`GrantRefused`, or on Linux the call ends with exit 2 before git runs. Once git runs, Linux holds the directories
+themselves. macOS holds their paths, so there a `remove` with the grant runs alone on its root: beside any other call
+that may write the root, one of the two is `Busy`.
 
 Before an `add` the host makes `.git/worktrees` when it is absent, and `<path>` as an empty directory. The call then
 runs with exec limited to git and the `git` in its exec path, each by its resolved file, with `core.hooksPath` set to an
@@ -478,17 +481,24 @@ with a number after it when that is taken. The host works it out at `start`, and
 Where another `add` of this session is still to make the entry of that name, the `start` waits for it, at most 10
 seconds, and is then `GrantRefused`. No other call may write these names, and the grant ends with the call.
 
-`Busy`, on Linux only and for all three commands: an `add` makes `.git/worktrees` first, and the grant is then refused
-while a call of any session or connection is running that may write a root the directory is in and does not hold it. A
-call holds the `.git/worktrees` at the top of its roots that existed when it started: bound read-only for it, with only
-the directories of the worktrees that exist by then writable in it, so it cannot make, replace or remove a name there.
-The hold is on that directory and the protected names: under today's floor a call may make any other name in `.git` and
+On Linux, `Busy` for all three commands: an `add` makes `.git/worktrees` first, and the grant is then refused while a
+call of any session or connection is running that may write a root the directory is in and does not hold it. A call
+holds the `.git/worktrees` at the top of its roots that existed when it started: bound read-only for it, with only the
+directories of the worktrees that exist by then writable in it, so it cannot make, replace or remove a name there. The
+hold is on that directory and the protected names: under today's floor a call may make any other name in `.git` and
 write the other files of a worktree that exists by then, so a program that copies what it may not move and then deletes
 it can leave the copy there and take those files out of the worktree's directory. This reaches a worktree whose working
 files lie outside the call's roots: its entry is in this `.git`. A call that started before the directory was made, or
 before it was removed and made again, does not hold it, nor does one whose root lies further up than the repository. On
 macOS every call holds the name whether it exists or not. The message names the repository, so it is told apart from the
 other `Busy` answers. A refused call's `id` is used up.
+
+On macOS, `Busy` around a `remove`: it is refused while any call that may write its root is running, in any session or
+connection, another call with a grant and an orphan included. A group a session registered says nothing of what it
+writes, so it counts for every root. While the `remove` runs, a `start` or a `pipe` that may write the root is `Busy`,
+and so are `store`, `commit`, `rename` and `remove` of a file in it; the staged bytes of a refused `commit` are kept. A
+call that may write no root starts at any time. A host that cannot see the calls of other hosts answers a `remove` with
+`GrantRefused`.
 
 `done.grant`: `{ kind, entry, folder, unexpected }`, with `unexpectedTruncated: true` in the same object when that list
 was cut. `entry` and `folder` are `{ root, name }` as in `protectedChanged`, with the deepest root that holds each, and
@@ -499,6 +509,10 @@ never started has no `grant`. The names of the command's own entry are left out 
 A `start` with a `grant` ignores the `envelope` it carries. When an `add` ends in any way but exit 0 (an error, a kill,
 its time limit), the host removes the `<path>` it made if that is still empty, and then reads the disk for `done.grant`.
 What else is left is named and stays.
+
+`replaced: true` is in `done.grant` when an `add` ended with another directory at `<path>` than the one the host made
+for it. `folder` and `entry` are then `null`: what is at `<path>` stays as it is, and the host removes the new entry
+that names it.
 
 **A hashed path argument that changed since `spawn`** (its `sha256` is not the one the facts reported) refuses the call
 with `PinChanged`, and the call is gone: it is a different program than the one judged, and nothing of it ran. The same
@@ -1229,7 +1243,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `SandboxFailed` | the sandbox program itself could not be started (a refusal by the sandbox shows in `done`); a `start`/`pipe` with an `envelope` on a call that is not sandboxed (an envelope is a request for a bound; an unsandboxed call holds none); a `write: "roots"` or `exec: "program-only"` on Linux without Landlock; a `credential` on a session or platform that cannot hold the credentialed profile (unsandboxed, Linux without Landlock) |
 | `SpawnFailed` | the OS refused to start the program |
 | `PinChanged` | `start`/`pipe` of a call whose hashed path argument changed since its facts were read |
-| `Busy` | 256 calls already wait for a verdict, or 32 are running (a `pipe` counts its stages); 64 mounts are held; `start` with a `grant` on Linux while a call that does not hold the repository's `.git/worktrees` runs |
+| `Busy` | 256 calls already wait for a verdict, or 32 are running (a `pipe` counts its stages); 64 mounts are held; `start` with a `grant` on Linux while a call that does not hold the repository's `.git/worktrees` runs; on macOS, a `git worktree remove` with a `grant` beside anything else that may write its root |
 | `Failed` | reading held output failed on disk |
 | `Refused` | over the hub only: the host's own checks refused the caller before the call was looked at; `reason` is `scope`, `revoked`, `stale` or `notACaller` (`docs/HUB.md`) |
 | `TooLarge` | the answer would exceed 1 MiB (an `argv` that large, echoed back in the facts); a `put` whose `size` is over `hello.put.max` |

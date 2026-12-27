@@ -6726,7 +6726,8 @@ fn under_lift(r: &Path, lift: &window_ml_host::grant::Lift, script: &str) -> Vec
     let sh = Path::new("/bin/sh").canonicalize().unwrap();
     let none = sandbox::Hides::default();
     let args = ["-c".to_string(), format!("{body}echo end")];
-    let (prog, args) = sandbox::wrap_granted(&av, &plan, &none, Some(lift), &sh, &args, r).unwrap();
+    let (prog, args) =
+        sandbox::wrap_granted(&av, &plan, &none, Some(lift), &Default::default(), &sh, &args, r).unwrap();
     // The library names its own binary for `exec-under`; here that is this test's.
     let me = std::env::current_exe().unwrap();
     let args = args.into_iter().map(|a| if Path::new(&a) == me { wml.into() } else { a });
@@ -6936,10 +6937,13 @@ fn a_grant_waits_for_no_call_that_holds_git_worktrees_and_is_busy_beside_one_tha
     if linux {
         assert_eq!(remove, Err(("Busy".into(), busy)));
         assert!(r.join("w3/a.txt").exists());
+        end(&mut h, late);
     } else {
-        assert_eq!(remove.unwrap()["code"], 0);
+        // There a `remove` runs beside no call that may write the root.
+        assert_eq!(remove, Err(("Busy".into(), runs_beside(&r))));
+        end(&mut h, late);
+        assert_eq!(worktree(&mut h, &r, &["remove", "w3"]).unwrap()["code"], 0);
     }
-    end(&mut h, late);
     let left = worktree(&mut h, &r, &["prune"]).unwrap();
     assert_eq!(left["code"], 0, "{left}");
     h.close();
@@ -7087,6 +7091,326 @@ fn a_call_whose_root_lies_above_the_repository_makes_a_grant_busy_on_linux() {
     }
     above.close();
     h.close();
+}
+
+#[test]
+fn the_folder_is_made_in_the_directory_that_was_checked() {
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    // With `.git/worktrees` there, the call below holds it, and no grant is Busy beside it.
+    std::fs::create_dir(r.join(".git/worktrees")).unwrap();
+    std::fs::create_dir(r.join("sub")).unwrap();
+    let (_o, other) = root();
+    // Every second name exists there already, empty.
+    let names: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+    let there: Vec<&String> = names.iter().step_by(2).collect();
+    there.iter().for_each(|n| std::fs::create_dir(other.join(n)).unwrap());
+    let script = r#"my ($to, $n) = @ARGV; open(my $f, ">", "started"); close $f;
+        until (-e "stop") { rename("sub", "real"); symlink($to, "sub"); unlink("sub"); rename("real", "sub"); $n++ }
+        print "$n\n";"#;
+    let f = h.ok("spawn", json!({ "argv": ["perl", "-e", script, other.to_str().unwrap(), "0"], "cwd": r }));
+    let id = f["id"].as_str().unwrap().to_string();
+    h.ok("start", json!({ "id": id }));
+    assert!(appears(&r.join("started"), 5000));
+    for n in &names {
+        match worktree(
+            &mut h,
+            &r,
+            &["add", "--no-track", "-b", &format!("b-{n}"), r.join("sub").join(n).to_str().unwrap()],
+        ) {
+            Err((code, why)) => assert_eq!(code, "GrantRefused", "{n}: {why}"),
+            Ok(d) => assert!(d["grant"]["kind"] == "git-worktree", "{n}: {d}"),
+        }
+    }
+    std::fs::write(r.join("stop"), "").unwrap();
+    let d = h.done(&id);
+    let swaps: u64 = text(&h.read_all(&d["stdout"])).trim().parse().unwrap();
+    assert!(swaps > 100, "it was replaced all along: {swaps}");
+    let left = tree(&other);
+    assert_eq!(left.len(), there.len() + 1, "nothing was made outside the root: {left:?}");
+    // The control: with the directory at rest the same command works.
+    assert_eq!(worktree(&mut h, &r, &["add", "sub/last"]).unwrap()["code"], 0);
+    h.close();
+}
+
+#[test]
+fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let hook = r.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = worktree(&mut h, &r, &["add", "wt"]).unwrap();
+    // guards: git run without `core.hooksPath` tries to start the hook, fails under the program limit, and says so.
+    let said = text(&h.read_all(&d["stderr"]));
+    assert_eq!(d["code"], 0, "{d}: {said}");
+    assert!(!said.contains("post-checkout"), "{said}");
+    h.close();
+}
+
+/// Sends `sig` to the process group `pid` leads.
+fn signal_group(pid: &Value, sig: &str) {
+    let group = format!("-{pid}");
+    assert!(Command::new("kill").args([sig, "--", &group]).status().unwrap().success());
+}
+
+/// A `git worktree` command with the grant, stopped as soon as it runs: its id and its process group.
+fn stopped_grant(h: &mut Host, r: &Path, args: &[&str]) -> (String, Value) {
+    let argv: Vec<&str> = ["git", "worktree"].iter().chain(args).copied().collect();
+    let f = h.ok("spawn", json!({ "argv": argv, "cwd": r }));
+    let id = f["id"].as_str().unwrap().to_string();
+    let pid = h.ok("start", json!({ "id": id, "grant": { "kind": "git-worktree" } }))["pid"].clone();
+    signal_group(&pid, "-STOP");
+    (id, pid)
+}
+
+/// Enough files that a `git worktree` command is still at work when [`stopped_grant`] stops it.
+fn many_files(r: &Path) {
+    for i in 0..3000 {
+        std::fs::write(r.join(format!("f{i}")), "x").unwrap();
+    }
+    for args in [vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "many"]] {
+        assert!(Command::new("git").args(args).current_dir(r).status().unwrap().success());
+    }
+}
+
+const ALONE: &str = "a git worktree remove is running in this folder: try again when it has ended";
+
+fn runs_beside(r: &Path) -> String {
+    format!(
+        "another command is still running that may write in {}: run this command again when that one has ended",
+        r.display()
+    )
+}
+
+#[test]
+fn nothing_that_may_write_the_root_starts_while_a_remove_with_the_grant_runs_on_macos() {
+    if !cfg!(target_os = "macos") {
+        return; // Linux holds the directories themselves.
+    }
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    many_files(&r);
+    worktrees_of(&r, &["wt", "w2"]);
+    let (_e, elsewhere) = root();
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("owners");
+    // The host that runs the `remove`, another one on the same root, and one on another root.
+    let mut hosts = [Host::start_in(&dir, &[]), Host::start_in(&dir, &[]), Host::start_in(&dir, &[])];
+    for (h, on) in hosts.iter_mut().zip([&r, &r, &elsewhere]) {
+        h.ok("configure", json!({ "roots": [on] }));
+    }
+    let [h, peer, far] = &mut hosts;
+    if !offers_grant(h) {
+        return hosts.into_iter().for_each(|h| h.close());
+    }
+    let puts: Vec<Value> = [&mut *h, &mut *peer]
+        .into_iter()
+        .map(|h| h.ok("put", json!({ "path": "new.txt", "cwd": r, "size": 0 }))["id"].clone())
+        .collect();
+    let (id, pid) = stopped_grant(h, &r, &["remove", "wt"]);
+    let busy = |got: Result<Value, (String, String)>, what: &str| {
+        assert_eq!(got, Err(("Busy".into(), ALONE.into())), "{what}");
+    };
+    for (h, put) in [&mut *h, &mut *peer].into_iter().zip(&puts) {
+        let mut spawn = |a: &[&str]| h.ok("spawn", json!({ "argv": a, "cwd": r }))["id"].clone();
+        let (one, a, b, reader) = (spawn(&["touch", "x"]), spawn(&["echo"]), spawn(&["cat"]), spawn(&["cat", "a.txt"]));
+        busy(h.call("start", json!({ "id": one })), "a call");
+        busy(h.call("pipe", json!({ "ids": [a, b] })), "a pipe");
+        busy(h.call("commit", json!({ "id": put })), "a put");
+        busy(worktree(h, &r, &["add", "w3"]), "an add");
+        busy(worktree(h, &r, &["prune"]), "a prune");
+        assert_eq!(worktree(h, &r, &["remove", "w2"]), Err(("Busy".into(), runs_beside(&r))), "another remove");
+        // The controls: a call that may write no root starts.
+        h.ok("start", json!({ "id": reader, "envelope": { "write": "none", "exec": "any" } }));
+        assert_eq!(h.done(reader.as_str().unwrap())["code"], 0);
+    }
+    let (_, d) = far.run(json!({ "argv": ["touch", "x"], "cwd": elsewhere }));
+    assert_eq!(d["code"], 0, "a call on another root: {d}");
+    assert!(r.join("wt/f1").exists() && !r.join("w3").exists() && !r.join("x").exists() && !r.join("new.txt").exists());
+    signal_group(&pid, "-CONT");
+    let d = h.done(&id);
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(!r.join("wt").exists() && r.join("w2/f1").exists());
+    for (h, put) in [h, peer].into_iter().zip(&puts) {
+        let (_, d) = h.run(json!({ "argv": ["touch", "x"], "cwd": r }));
+        assert_eq!(d["code"], 0, "{d}");
+        // A put answered with Busy is kept, and goes in now: the second finds the first's file.
+        let put = h.call("commit", json!({ "id": put }));
+        assert!(put.is_ok() || put.unwrap_err().0 == "Exists");
+    }
+    hosts.into_iter().for_each(|h| h.close());
+}
+
+#[test]
+fn a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos() {
+    let macos = cfg!(target_os = "macos");
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    many_files(&r);
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("owners");
+    let (mut h, mut peer) = (Host::start_in(&dir, &[]), Host::start_in(&dir, &[]));
+    h.ok("configure", json!({ "roots": [r] }));
+    peer.ok("configure", json!({ "roots": [r] }));
+    if !macos || !offers_grant(&mut h) {
+        peer.close();
+        return h.close();
+    }
+    worktrees_of(&r, &["wt"]);
+    let remove = |h: &mut Host, what: &str| {
+        assert_eq!(worktree(h, &r, &["remove", "wt"]), Err(("Busy".into(), runs_beside(&r))), "{what}");
+        assert!(r.join("wt/a.txt").exists(), "{what}");
+    };
+    // A group a session registered says nothing of what it writes.
+    let g = own_group("sleep 30 & wait");
+    peer.ok("register", json!({ "pgid": g.id(), "owner": { "session": "s" } }));
+    remove(&mut h, "a registered group of another host");
+    remove(&mut peer, "a registered group of this host");
+    kill_group(g);
+    // An `add` with the grant writes in the root too.
+    let (id, pid) = stopped_grant(&mut peer, &r, &["add", "w2"]);
+    remove(&mut h, "an add");
+    signal_group(&pid, "-CONT");
+    assert_eq!(peer.done(&id)["code"], 0);
+    // A call of this host, of another one, and one whose host is gone.
+    let id = marker_call(&mut h, &r, 30, json!({}));
+    remove(&mut h, "a call of this host");
+    remove(&mut peer, "a call of another host");
+    h.ok("cancel", json!({ "id": id }));
+    h.done(&id);
+    std::fs::remove_file(r.join("started")).unwrap();
+    marker_call(&mut peer, &r, 3, json!({ "onOwnerLoss": "orphan", "orphanTimeoutMs": 60_000 }));
+    peer.close();
+    remove(&mut h, "an orphan");
+    assert!(appears(&r.join("late"), 10_000));
+    // The orphan makes its last file just before it ends.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let last = loop {
+        match worktree(&mut h, &r, &["remove", "wt"]) {
+            Err((c, _)) if c == "Busy" && std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            got => break got.unwrap(),
+        }
+    };
+    assert_eq!(last["code"], 0, "{last}");
+    h.close();
+}
+
+#[test]
+fn the_root_a_busy_answer_names_is_escaped_and_bounded() {
+    let (_d, above) = root();
+    let r = above.join(format!("a\nb{}", "x".repeat(200))).join("y".repeat(200));
+    std::fs::create_dir_all(&r).unwrap();
+    committed(&r, &[("a.txt", "a\n")]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
+    if !cfg!(target_os = "macos") || !offers_grant(&mut h) {
+        return h.close();
+    }
+    worktrees_of(&r, &["wt"]);
+    // A registered group, since macOS starts no sandboxed call in a root with so long a path.
+    let g = own_group("sleep 30 & wait");
+    h.ok("register", json!({ "pgid": g.id(), "owner": { "session": "s" } }));
+    let shown: String = r.to_str().unwrap().replace('\n', "?").chars().take(256).collect();
+    let why = format!(
+        "another command is still running that may write in {shown}…: run this command again when that one has ended"
+    );
+    assert_eq!(worktree(&mut h, &r, &["remove", "wt"]), Err(("Busy".into(), why)));
+    kill_group(g);
+    h.close();
+}
+
+#[test]
+fn a_remove_with_the_grant_is_refused_on_macos_where_the_host_cannot_see_other_hosts() {
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("owners");
+    std::fs::create_dir_all(dir.join("starts.lock")).unwrap();
+    let mut h = Host::start_in(&dir, &[]);
+    h.ok("configure", json!({ "roots": [r] }));
+    if !cfg!(target_os = "macos") || !offers_grant(&mut h) {
+        return h.close();
+    }
+    assert_eq!(worktree(&mut h, &r, &["add", "wt"]).unwrap()["code"], 0, "an add does not run alone");
+    let why =
+        "this host cannot see the commands of other hosts, so it cannot keep them out while it removes a worktree";
+    assert_eq!(worktree(&mut h, &r, &["remove", "wt"]), Err(("GrantRefused".into(), why.into())));
+    assert!(r.join("wt/a.txt").exists());
+    h.close();
+}
+
+#[test]
+fn an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_one() {
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    many_files(&r);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let (id, pid) = stopped_grant(&mut h, &r, &["add", "wt"]);
+    std::fs::rename(r.join("wt"), r.join("aside")).unwrap();
+    std::fs::create_dir(r.join("wt")).unwrap();
+    std::fs::write(r.join("wt/mine"), "x").unwrap();
+    signal_group(&pid, "-CONT");
+    let d = h.done(&id);
+    let want = json!({ "kind": "git-worktree", "entry": null, "folder": null, "unexpected": [], "replaced": true });
+    assert_eq!(d["grant"], want, "{d}");
+    assert_eq!(std::fs::read_dir(r.join(".git/worktrees")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_to_string(r.join("wt/mine")).unwrap(), "x", "what is there is left");
+    h.close();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn exec_under_starts_nothing_when_one_directory_it_compares_is_another_or_may_be_written() {
+    let abi = Command::new(env!("CARGO_BIN_EXE_wmlhost")).arg("landlock-abi").output().unwrap();
+    let Ok(abi) = text(&abi.stdout).trim().parse::<i32>() else { return };
+    if abi < 1 {
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let (_d, r) = root();
+    let same = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        json!({ "path": p, "dev": m.dev(), "ino": m.ino() })
+    };
+    let dirs: Vec<PathBuf> = (0..3).map(|i| r.join(format!("d{i}"))).collect();
+    dirs.iter().for_each(|d| std::fs::create_dir(d).unwrap());
+    let run = |rules: &Value, more: &[String]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_wmlhost"));
+        let out = c.arg("exec-under").arg(rules.to_string()).args(more).args(["--", "echo", "RAN"]).output().unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let mut rules =
+        json!({ "abi": abi, "exec": [], "writeEdit": [], "writeFiles": [], "writeTrees": [], "writeNodes": [] });
+    rules["same"] = dirs.iter().map(|d| same(d)).collect();
+    // The control: each is the one it was.
+    assert_eq!(run(&rules, &[]), (Some(0), "RAN\n".into(), String::new()));
+    let refused = "wmlhost exec-under: a directory the command works in was replaced while the call was starting\n";
+    // guards: a compare of the first directory alone, or of none.
+    for d in &dirs {
+        let aside = r.join("aside");
+        std::fs::rename(d, &aside).unwrap();
+        std::fs::create_dir(d).unwrap();
+        assert_eq!(run(&rules, &[]), (Some(2), String::new(), refused.into()), "{d:?}");
+        std::fs::remove_dir(d).unwrap();
+        std::os::unix::fs::symlink("aside", d).unwrap();
+        assert_eq!(run(&rules, &[]), (Some(2), String::new(), refused.into()), "{d:?}, a link to it");
+        std::fs::remove_file(d).unwrap();
+        std::fs::rename(&aside, d).unwrap();
+    }
+    // One that is to be read-only here, and is not.
+    let more = [json!([same(Path::new("/proc"))]).to_string(), json!([same(&dirs[0])]).to_string()];
+    assert_eq!(run(&rules, &more[1..]), (Some(2), String::new(), refused.into()));
+    assert_eq!(run(&rules, &more), (Some(2), String::new(), refused.into()));
 }
 
 #[test]

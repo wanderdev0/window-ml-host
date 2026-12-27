@@ -2691,3 +2691,59 @@ fn a_remount_by_bytes_the_volume_shows_differently_is_name_rewritten_and_writes_
     assert_eq!(std::fs::read(sessions.join("Notes-1.session")).unwrap(), digest_line("s1"));
     e.h.close();
 }
+
+// --- beside a `git worktree remove` that runs alone (src/grant.rs) ---
+
+#[test]
+fn a_mount_changes_nothing_while_a_remove_with_the_grant_runs_on_its_root_on_macos() {
+    let mut e = Env::new();
+    let hello = e.h.ok("hello", json!({}));
+    if !cfg!(target_os = "macos") || hello["grants"] != json!(["git-worktree"]) {
+        return;
+    }
+    e.h.ok("configure", json!({ "roots": [e.proj] }));
+    // A repository at the mount's folder with enough files that git is still at work when it is stopped.
+    let r = e.proj.clone();
+    for i in 0..3000 {
+        std::fs::write(r.join(format!("f{i}")), "x").unwrap();
+    }
+    let git =
+        |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "many"]);
+    git(&["worktree", "add", "-q", "wt"]);
+    let m = e.mount("s1");
+    let basis = e.basis(&m, "f1");
+    let second = e.basis(&m, "f2");
+    let rename = json!({ "mount": m, "session": "s1", "from": "f2", "to": "g2", "basis": second });
+    let staged = e.begin(&m, "new.txt", &Value::Null, b"new").unwrap();
+    let f = e.h.ok("spawn", json!({ "argv": ["git", "worktree", "remove", "wt"], "cwd": r }));
+    let pid = e.h.ok("start", json!({ "id": f["id"], "grant": { "kind": "git-worktree" } }))["pid"].clone();
+    let signal = |sig: &str| {
+        let group = format!("-{pid}");
+        assert!(std::process::Command::new("kill").args([sig, "--", &group]).status().unwrap().success());
+    };
+    signal("-STOP");
+    let remove = json!({ "mount": m, "session": "s1", "path": "f1", "basis": basis });
+    let store = json!({ "mount": m, "session": "s1", "path": "more.txt", "size": 1 });
+    for (name, args) in
+        [("remove", &remove), ("rename", &rename), ("store", &store), ("commit", &json!({ "id": staged }))]
+    {
+        let why = e.h.raw(name, args.clone()).unwrap_err();
+        assert_eq!(
+            (code_of(&why), why["message"].as_str()),
+            ("Busy", Some("a git worktree remove is running in this folder: try again when it has ended")),
+            "{name}"
+        );
+    }
+    assert!(r.join("f1").exists() && r.join("f2").exists() && !r.join("new.txt").exists());
+    signal("-CONT");
+    let d = e.h.done(f["id"].as_str().unwrap());
+    assert_eq!(d["code"], 0, "{d}");
+    e.h.ok("remove", remove);
+    e.h.ok("rename", rename);
+    e.h.ok("store", store);
+    e.h.ok("commit", json!({ "id": staged }));
+    assert_eq!(std::fs::read(r.join("new.txt")).unwrap(), b"new", "a commit answered with Busy is kept");
+}

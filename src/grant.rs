@@ -4,12 +4,16 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use rustix::fs::{AtFlags, Mode, OFlags};
 use serde_json::{Value, json};
 
 use crate::facts;
+use crate::fsx;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::hide_list::{self, Effect};
@@ -27,6 +31,7 @@ pub const MAX_IN_FOLDER: usize = 1_000_000;
 /// The most names `done.grant.unexpected` lists, and the most bytes they take as JSON.
 pub const MAX_UNEXPECTED: usize = 256;
 const MAX_UNEXPECTED_BYTES: usize = 128 * 1024;
+const MOVED: &str = "a directory the command works in was replaced while it was starting: run the command again";
 /// A `gitdir` file holds one path; a longer file is not read.
 const MAX_GITDIR: u64 = 8192;
 
@@ -41,6 +46,120 @@ pub enum Lift {
     Remove { folder: PathBuf, beside: Vec<PathBuf>, entry: PathBuf, others: Vec<PathBuf> },
     /// Removal only: what is in `worktrees`.
     Prune { worktrees: PathBuf },
+}
+
+/// Which directory a path led to: its device and inode.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Same {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Same {
+    fn of(path: PathBuf, fd: &OwnedFd) -> std::io::Result<Same> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::File::from(fd.try_clone()?).metadata()?;
+        Ok(Same { path, dev: m.dev(), ino: m.ino() })
+    }
+
+    /// The directory itself, opened through no symlink; an error when the path leads to another one by now.
+    pub fn open(&self) -> std::io::Result<OwnedFd> {
+        let fd = fsx::open_dir_no_links(&self.path)?;
+        if Same::of(self.path.clone(), &fd)? != *self {
+            return Err(std::io::Error::other("another directory is there now"));
+        }
+        Ok(fd)
+    }
+}
+
+/// A directory that was checked, held open from then on: what the host makes and removes in it goes through the
+/// descriptor, and its inode number names no other directory meanwhile.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub same: Same,
+    fd: Arc<OwnedFd>,
+}
+
+impl PartialEq for Held {
+    fn eq(&self, o: &Held) -> bool {
+        self.same == o.same
+    }
+}
+impl Eq for Held {}
+
+impl Held {
+    pub fn open(path: &Path) -> std::io::Result<Held> {
+        let fd = fsx::open_dir_no_links(path)?;
+        Ok(Held { same: Same::of(path.to_path_buf(), &fd)?, fd: Arc::new(fd) })
+    }
+
+    /// The directory `name` in this one, itself.
+    fn at(&self, name: &OsStr) -> std::io::Result<Held> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(&*self.fd, name, flags, Mode::empty())?;
+        Ok(Held { same: Same::of(self.same.path.join(name), &fd)?, fd: Arc::new(fd) })
+    }
+
+    /// Makes the directory `name` in this one.
+    pub fn make(&self, name: &OsStr) -> std::io::Result<Held> {
+        rustix::fs::mkdirat(&*self.fd, name, Mode::from_raw_mode(0o777))?;
+        self.at(name)
+    }
+
+    /// Removes `child`, made here, if it is still the one in its place and empty.
+    fn unmake(&self, child: &Held) {
+        let name = child.same.path.file_name().unwrap_or_default();
+        if self.at(name).is_ok_and(|c| c == *child) {
+            let _ = rustix::fs::unlinkat(&*self.fd, name, AtFlags::REMOVEDIR);
+        }
+    }
+
+    /// Removes the directory `name` in this one with what is in it. git's entry is a few levels deep.
+    fn unmake_all(&self, name: &OsStr) {
+        if self.at(name).is_ok_and(|c| clear(&c.fd, 16).is_ok()) {
+            let _ = rustix::fs::unlinkat(&*self.fd, name, AtFlags::REMOVEDIR);
+        }
+    }
+}
+
+/// Removes everything in `dir`, through descriptors only: no symlink is followed.
+fn clear(dir: &OwnedFd, depth: usize) -> std::io::Result<()> {
+    for e in rustix::fs::Dir::read_from(dir)?.filter_map(Result::ok) {
+        let name = e.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") || rustix::fs::unlinkat(dir, name, AtFlags::empty()).is_ok() {
+            continue;
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sub = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+        if depth > 0 {
+            clear(&sub, depth - 1)?;
+        }
+        rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    }
+    Ok(())
+}
+
+/// What the shim in a Linux sandbox compares before the program runs: the directories the call was checked against, and
+/// those that are to be read-only there.
+#[derive(Debug, Clone, Default)]
+pub struct Checks {
+    pub same: Vec<Same>,
+    pub read_only: Vec<Same>,
+}
+
+/// Which directory each of `paths` is now.
+fn sames(paths: &[PathBuf]) -> Result<Vec<Same>, String> {
+    let same = |p: &PathBuf| Same::of(p.clone(), &fsx::open_dir_no_links(p)?);
+    paths.iter().map(same).collect::<std::io::Result<_>>().map_err(|_| MOVED.to_string())
+}
+
+/// Whether every path still leads to the directory that was checked.
+pub fn unmoved(held: &[Held]) -> Result<(), String> {
+    match held.iter().all(|h| h.same.open().is_ok()) {
+        true => Ok(()),
+        false => Err(MOVED.into()),
+    }
 }
 
 /// The command of a call that asks for the grant, as argv names it.
@@ -104,6 +223,9 @@ pub struct Checked {
     /// The repository's root, which is a root of the call.
     pub repo: PathBuf,
     pub what: What,
+    /// Every directory the decision rests on, from before it was looked at: the call's folder, the repository's git
+    /// directory, and the one `<path>` is in; for a `remove` the folder and its entry too.
+    pub held: Vec<Held>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +239,16 @@ pub enum What {
 
 impl Checked {
     pub fn worktrees(&self) -> PathBuf {
-        self.repo.join(".git").join("worktrees")
+        self.git().join("worktrees")
+    }
+
+    pub fn git(&self) -> PathBuf {
+        self.repo.join(".git")
+    }
+
+    /// The directory at `path`, one of those the decision rests on.
+    pub fn held(&self, path: Option<&Path>) -> Result<&Held, String> {
+        self.held.iter().find(|h| Some(h.same.path.as_path()) == path).ok_or_else(|| MOVED.to_string())
     }
 }
 
@@ -130,24 +261,33 @@ pub fn check(ask: &Ask) -> Result<Checked, String> {
     if facts::in_roots(&ask.program, &ask.roots) || own_git(&ask.path).as_deref() != Some(&ask.program) {
         return Err("the program is not the git this host uses itself".into());
     }
+    let hold = |p: &Path| Held::open(p).map_err(|_| MOVED.to_string());
+    let mut held = vec![hold(&ask.cwd)?];
     let repo = repository(&ask.cwd, &ask.roots)?;
+    held.push(hold(&repo.join(".git"))?);
     let worktrees = repo.join(".git").join("worktrees");
     entries(&worktrees)?;
     let what = match command {
         Command::Prune => What::Prune,
         Command::Add(given) => {
             let folder = place(&given, &ask.cwd, ask)?;
+            held.push(hold(folder.parent().unwrap_or(&folder))?);
             absent(&folder)?;
             What::Add(folder)
         }
         Command::Remove(given) => {
             let folder = place(&given, &ask.cwd, ask)?;
+            let not = |_| "the path is not a linked worktree of this repository".to_string();
+            held.push(hold(folder.parent().unwrap_or(&folder))?);
+            held.push(Held::open(&folder).map_err(not)?);
             let entry = entry_of(&folder, &worktrees)?;
+            held.extend([hold(&worktrees)?, hold(&entry)?]);
             is_all_its_own(&folder, ask, MAX_IN_FOLDER)?;
             What::Remove(folder, entry)
         }
     };
-    Ok(Checked { repo, what })
+    unmoved(&held)?;
+    Ok(Checked { repo, what, held })
 }
 
 /// The git the host's own queries run, by the file that runs.
@@ -293,21 +433,33 @@ fn entry_of(folder: &Path, worktrees: &Path) -> Result<PathBuf, String> {
 
 /// Whether the `gitdir` file of `entry` names the `.git` in `folder`.
 fn leads_to(entry: &Path, folder: &Path) -> bool {
+    named_by(entry).and_then(|p| p.canonicalize().ok()).as_deref() == Some(folder)
+}
+
+/// Whether `entry` names the path `folder`, whatever is there.
+fn names(entry: &Path, folder: &Path) -> bool {
+    named_by(entry).is_some_and(|p| {
+        p.file_name() == folder.file_name()
+            && p.parent().and_then(|d| d.canonicalize().ok()).as_deref() == folder.parent()
+    })
+}
+
+/// The worktree folder that git's `entry` names.
+fn named_by(entry: &Path) -> Option<PathBuf> {
     use std::io::Read;
     let file = entry.join("gitdir");
     if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= MAX_GITDIR) {
-        return false;
+        return None;
     }
     let mut text = Vec::new();
     if !std::fs::File::open(&file).is_ok_and(|f| f.take(MAX_GITDIR).read_to_end(&mut text).is_ok()) {
-        return false;
+        return None;
     }
     while matches!(text.last(), Some(b'\n' | b'\r')) {
         text.pop();
     }
     let named = entry.join(OsStr::from_bytes(&text));
-    named.file_name() == Some(OsStr::new(".git"))
-        && named.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(folder)
+    named.parent().filter(|_| named.file_name() == Some(OsStr::new(".git"))).map(Path::to_path_buf)
 }
 
 /// Nothing in `folder` belongs to anything but the worktree itself: no root, no other repository, nothing the person's
@@ -420,9 +572,52 @@ pub struct Run {
     /// The names in `worktrees` before the call.
     pub before: BTreeSet<OsString>,
     pub roots: Vec<PathBuf>,
+    /// The directories the call was checked against, with what the host made for it: each is compared again before the
+    /// sandbox is built and, on Linux, in it.
+    pub held: Vec<Held>,
+    /// On Linux, the directories bound read-only beside what the call may write.
+    pub read_only: Vec<Same>,
+    /// On macOS, the roots a `remove` runs alone on: its profile names paths, and no other call may move a directory to
+    /// one of them.
+    pub alone: Vec<PathBuf>,
+}
+
+impl Lift {
+    /// Which directories bubblewrap binds read-only beside what this lifts.
+    pub fn read_only(&self) -> Result<Vec<Same>, String> {
+        match self {
+            Lift::Add { existing, .. } => sames(existing),
+            Lift::Remove { beside, others, .. } => sames(&[beside.as_slice(), others].concat()),
+            Lift::Prune { .. } => Ok(vec![]),
+        }
+    }
 }
 
 impl Run {
+    pub fn checks(&self) -> Checks {
+        Checks { same: self.held.iter().map(|h| h.same.clone()).collect(), read_only: self.read_only.clone() }
+    }
+
+    fn at(&self, p: Option<&Path>) -> Option<&Held> {
+        self.held.iter().find(|h| Some(h.same.path.as_path()) == p)
+    }
+
+    /// Whether an `add` ended with another directory at `<path>` than the one the host made for it. The entry git made
+    /// then goes: it would name a directory this call was not for.
+    pub fn undo_replaced(&self) -> bool {
+        let Lift::Add { folder, .. } = &self.lift else { return false };
+        if folder.symlink_metadata().is_err() || self.at(Some(folder)).is_some_and(|h| h.same.open().is_ok()) {
+            return false;
+        }
+        if let Some(trees) = self.at(Some(&self.worktrees)) {
+            let new = entries(&self.worktrees).unwrap_or_default();
+            for n in new.difference(&self.before).filter(|n| names(&self.worktrees.join(n), folder)) {
+                trees.unmake_all(n);
+            }
+        }
+        true
+    }
+
     /// The subtree whose protected names the command itself makes or removes, and which of the two.
     pub fn expected(&self) -> (&Path, &'static str) {
         match &self.lift {
@@ -434,8 +629,10 @@ impl Run {
 
     /// After an `add` that failed: the folder the host made goes, if nothing is in it.
     pub fn undo_folder(&self) {
-        if let Lift::Add { folder, .. } = &self.lift {
-            let _ = std::fs::remove_dir(folder);
+        if let Lift::Add { folder, .. } = &self.lift
+            && let (Some(parent), Some(made)) = (self.at(folder.parent()), self.at(Some(folder)))
+        {
+            parent.unmake(made);
         }
     }
 
@@ -682,6 +879,43 @@ mod tests {
         assert_eq!(e, "the path holds more than 3 files, more than one call looks through");
     }
 
+    // --- the directory that was checked ---
+
+    #[test]
+    fn a_folder_is_made_and_removed_in_the_directory_that_was_checked() {
+        let (_d, r) = real();
+        let (sub, aside) = (r.join("sub"), r.join("aside"));
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(r.join("other")).unwrap();
+        let held = Held::open(&sub).unwrap();
+        unmoved(std::slice::from_ref(&held)).unwrap();
+        std::fs::rename(&sub, &aside).unwrap();
+        std::os::unix::fs::symlink("other", &sub).unwrap();
+        assert_eq!(unmoved(std::slice::from_ref(&held)), Err(MOVED.to_string()));
+        let made = held.make(OsStr::new("wt")).unwrap();
+        assert!(aside.join("wt").is_dir() && !r.join("other/wt").exists());
+        // Another directory of that name is no match, and is left; nor is one that is not empty.
+        std::fs::rename(aside.join("wt"), aside.join("kept")).unwrap();
+        std::fs::create_dir(aside.join("wt")).unwrap();
+        held.unmake(&made);
+        assert!(aside.join("wt").exists());
+        std::fs::remove_dir(aside.join("wt")).unwrap();
+        std::fs::rename(aside.join("kept"), aside.join("wt")).unwrap();
+        std::fs::write(aside.join("wt/f"), "x").unwrap();
+        held.unmake(&made);
+        assert!(aside.join("wt").exists());
+        std::fs::remove_file(aside.join("wt/f")).unwrap();
+        held.unmake(&made);
+        assert!(!aside.join("wt").exists());
+        // A real directory in its place is no match either, and it is one again once it is back.
+        std::fs::remove_file(&sub).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        assert!(unmoved(std::slice::from_ref(&held)).is_err());
+        std::fs::remove_dir(&sub).unwrap();
+        std::fs::rename(&aside, &sub).unwrap();
+        unmoved(&[held]).unwrap();
+    }
+
     // --- what `done.grant` says ---
 
     #[test]
@@ -691,8 +925,17 @@ mod tests {
         let (folder, entry) = (r.join("wt"), worktrees.join("wt"));
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::create_dir(&folder).unwrap();
+        let held = vec![Held::open(&r).unwrap(), Held::open(&folder).unwrap()];
         let lift = Lift::Add { git: r.join(".git"), existing: vec![], folder, entry: entry.clone() };
-        let run = Run { lift, worktrees: worktrees.clone(), before: BTreeSet::new(), roots: vec![r.clone()] };
+        let run = Run {
+            lift,
+            worktrees: worktrees.clone(),
+            before: BTreeSet::new(),
+            roots: vec![r.clone()],
+            held,
+            read_only: vec![],
+            alone: vec![],
+        };
         let named = |n: &str| json!({ "root": r.to_string_lossy(), "name": n });
         let v = run.report(&[]);
         assert_eq!(

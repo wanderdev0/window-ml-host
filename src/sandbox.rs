@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::grant::Lift;
+use crate::grant::{Checks, Lift, Same};
 use crate::hide_list::{self, Effect, Entry};
 
 /// Which sandbox this platform uses.
@@ -284,16 +284,20 @@ pub fn wrap_with(
     args: &[String],
     cwd: &Path,
 ) -> Option<(PathBuf, Vec<OsString>)> {
-    wrap_granted(av, plan, hides, None, program, args, cwd)
+    wrap_granted(av, plan, hides, None, &Checks::default(), program, args, cwd)
 }
 
 /// [`wrap_with`] for a call that has a grant: `plan` writes no root and execs git alone, and `lift` is what the call may
-/// write besides.
+/// write besides. `checks` names the directories it was decided on: on Linux the shim in the sandbox compares each, and
+/// takes the rights in it from the descriptor it compared. On macOS the profile names what is lifted by the path a
+/// write ends at, whatever leads there.
+#[allow(clippy::too_many_arguments)]
 pub fn wrap_granted(
     av: &Availability,
     plan: &Plan,
     hides: &Hides,
     lift: Option<&Lift>,
+    checks: &Checks,
     program: &Path,
     args: &[String],
     cwd: &Path,
@@ -318,11 +322,15 @@ pub fn wrap_granted(
             if narrow {
                 let abi = av.landlock_abi?;
                 let exe = std::env::current_exe().ok()?;
-                let rules = landlock_rules_granted(plan, lift, abi);
+                let rules = LandlockRules { same: checks.same.clone(), ..landlock_rules_granted(plan, lift, abi) };
                 let json = serde_json::to_string(&rules).ok()?;
                 a.push(exe.into());
                 a.push("exec-under".into());
                 a.push(json.into());
+                // One argument holds 128 KiB at most: each of these names 16 paths.
+                for some in checks.read_only.chunks(16) {
+                    a.push(serde_json::to_string(some).ok()?.into());
+                }
                 a.push("--".into());
             }
             a.push(program.into());
@@ -401,6 +409,9 @@ pub struct LandlockRules {
     pub remove_dirs: Vec<PathBuf>,
     /// Nodes opened for writing and nothing else: `/dev/null`. Never the directory, whose rights reach all beneath it.
     pub write_nodes: Vec<PathBuf>,
+    /// The directories a grant was decided on: a path that leads to another one in the sandbox ends the call unstarted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same: Vec<Same>,
     /// A credentialed call's forwarder, started before the ruleset applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<Forward>,
@@ -495,7 +506,19 @@ pub fn landlock_rules(plan: &Plan, abi: i32) -> LandlockRules {
     // to open the device there whatever Landlock grants.
     let write_nodes = vec![PathBuf::from("/dev/null")];
     let (remove_trees, remove_dirs) = (vec![], vec![]);
-    LandlockRules { abi, exec, write_edit, write_files, write_trees, remove_trees, remove_dirs, write_nodes, forward }
+    let same = vec![];
+    LandlockRules {
+        abi,
+        exec,
+        write_edit,
+        write_files,
+        write_trees,
+        remove_trees,
+        remove_dirs,
+        write_nodes,
+        same,
+        forward,
+    }
 }
 
 /// [`landlock_rules`] with what a grant lifts. The read-only binds hold what lies in these trees and is not lifted.

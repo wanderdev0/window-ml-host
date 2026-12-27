@@ -166,7 +166,8 @@ export class HostClient {
    * no snapshot could be taken (`"not a git repository"`); absent from an older host.
    * `grant` asks for what one `git worktree add`, `prune` or `remove` needs beyond the sandbox: `{ kind: "git-worktree" }`,
    * where `hello().grants` lists the kind (absent from an older host). The host decides, and answers `GrantRefused` with
-   * its reason; `done.grant` says which entry and folder there are after the call.
+   * its reason; `done.grant` says which entry and folder there are after the call, and `replaced: true` that another
+   * directory than the one the host made is at the path of an `add`.
    * @param {string} id
    * @param {{ write: "roots"|"none", exec: "any"|"program-only" }} [envelope]
    * @param {{ kind: "git-worktree" }} [grant]

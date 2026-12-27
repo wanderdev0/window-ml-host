@@ -479,12 +479,12 @@ fn scan_file(f: &Path, trusted: &[PathBuf], chain: &mut Vec<PathBuf>, reads: &mu
     }
 }
 
-/// The most characters of a path from a gitfile or a `commondir` file that a reason shows.
+/// The most characters of a path that a reason shows.
 const MAX_SHOWN_PATH: usize = 256;
 
-/// A path a repository's own file names, as a reason may show it: at most [`MAX_SHOWN_PATH`] characters, a cut one
+/// A path as a reason may show it, one a repository's own file names or a root: at most [`MAX_SHOWN_PATH`] characters, a cut one
 /// ending in `…`, and a control character (a newline) as `?`.
-fn shown_path(p: &Path) -> String {
+pub(crate) fn shown_path(p: &Path) -> String {
     let text = p.display().to_string();
     let mut out: String = text.chars().take(MAX_SHOWN_PATH).map(|c| if c.is_control() { '?' } else { c }).collect();
     if text.chars().nth(MAX_SHOWN_PATH).is_some() {

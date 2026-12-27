@@ -41,6 +41,14 @@ test("waitDone resolves for a done event that arrived first", async () => {
   assert.equal((await client.waitDone("c1")).code, 0);
 });
 
+test("waitDone hands on a done whose grant holds a field this client does not know", async () => {
+  let cb;
+  const client = new HostClient({ send() {}, onMessage: (c) => { cb = c; } });
+  const grant = { kind: "git-worktree", entry: null, folder: null, unexpected: [], replaced: true, later: { a: 1 } };
+  cb({ event: "done", id: "c1", code: 0, grant });
+  assert.deepEqual((await client.waitDone("c1")).grant, grant);
+});
+
 test("call rejects with the host's code", async () => {
   let cb, sent;
   const client = new HostClient({ send: (o) => { sent = o; }, onMessage: (c) => { cb = c; } });

@@ -50,6 +50,8 @@ pub struct Entry {
     /// roots of `protected`.
     pub writes: Vec<PathBuf>,
     pub worktrees: Vec<(PathBuf, String)>,
+    /// The roots this call runs alone on (src/grant.rs): while it does, no call starts that may write one of them.
+    pub alone: Vec<PathBuf>,
 }
 
 impl Entry {
@@ -62,11 +64,16 @@ impl Entry {
         self.writes.iter().any(|r| worktrees.starts_with(r)) && !self.worktrees.iter().any(holds)
     }
 
+    /// Whether the call may write in one of `roots`. A group a session registered names no roots, so it may.
+    pub fn may_write(&self, roots: &[PathBuf]) -> bool {
+        self.registered || overlap(&self.writes, roots)
+    }
+
     fn to_json(&self) -> Value {
         let mut v = json!({ "id": self.id, "pgid": self.pgid, "start": self.start, "owner": self.owner,
                 "startedMs": self.started_ms, "deadlineMs": self.deadline_ms, "memoryBound": self.memory_bound,
                 "protected": self.protected, "members": self.members, "writes": self.writes,
-                "worktrees": self.worktrees });
+                "worktrees": self.worktrees, "alone": self.alone });
         if self.registered {
             v["kind"] = json!("registered");
         }
@@ -80,8 +87,9 @@ impl Entry {
 
     fn from_json(v: &Value) -> Option<Entry> {
         let protected: Option<Snapshot> = serde_json::from_value(v["protected"].clone()).ok().flatten();
+        // A row that says neither what it writes nor what was recorded for it may write anywhere.
         let writes = serde_json::from_value(v["writes"].clone())
-            .unwrap_or_else(|_| protected.as_ref().map(Snapshot::roots).unwrap_or_default());
+            .unwrap_or_else(|_| protected.as_ref().map_or_else(|| vec!["/".into()], Snapshot::roots));
         Some(Entry {
             id: v["id"].as_str()?.to_string(),
             pgid: u32::try_from(v["pgid"].as_u64()?).ok().filter(|p| *p > 1)?,
@@ -95,8 +103,14 @@ impl Entry {
             registered: v["kind"] == "registered",
             writes,
             worktrees: serde_json::from_value(v["worktrees"].clone()).unwrap_or_default(),
+            alone: serde_json::from_value(v["alone"].clone()).unwrap_or_default(),
         })
     }
+}
+
+/// Whether a directory of `a` is, holds or lies in one of `b`.
+pub fn overlap(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.iter().any(|x| b.iter().any(|y| x.starts_with(y) || y.starts_with(x)))
 }
 
 /// Whether the recorded group id still names the call's group: its leader is the same process, or the leader is gone
@@ -690,6 +704,7 @@ mod tests {
             registered: false,
             writes: vec![],
             worktrees: vec![],
+            alone: vec![],
         }
     }
 
@@ -736,6 +751,27 @@ mod tests {
         std::fs::remove_dir(&w).unwrap();
         std::fs::rename(&older, &w).unwrap();
         assert!(call(&r, &held).may_fill(&w), "another one moved into its place");
+        c.kill().unwrap();
+        let _ = c.wait();
+    }
+
+    #[test]
+    fn a_call_may_write_where_its_roots_meet_and_a_row_that_names_none_may_write_anywhere() {
+        let mut c = sleeper();
+        let at = |w: &[&str]| Entry { writes: w.iter().map(PathBuf::from).collect(), ..entry(&c, None) };
+        let root = [PathBuf::from("/r/a")];
+        for (writes, want) in
+            [(&["/r/a"][..], true), (&["/r"], true), (&["/r/a/b"], true), (&["/r/ab"], false), (&[], false)]
+        {
+            assert_eq!(at(writes).may_write(&root), want, "{writes:?}");
+        }
+        assert!(Entry { registered: true, ..at(&[]) }.may_write(&root));
+        let mut row = at(&[]).to_json();
+        assert!(!Entry::from_json(&row).unwrap().may_write(&root), "it says that it writes no root");
+        row.as_object_mut().unwrap().remove("writes");
+        assert!(Entry::from_json(&row).unwrap().may_write(&root), "it says nothing");
+        let alone = Entry { alone: root.to_vec(), ..at(&[]) };
+        assert_eq!(Entry::from_json(&alone.to_json()), Some(alone));
         c.kill().unwrap();
         let _ = c.wait();
     }

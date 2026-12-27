@@ -60,6 +60,14 @@ What Linux cannot name beforehand is the new entry: for `add`, `.git/worktrees` 
 entries read-only. For `remove`, a directory that another process makes beside `<path>` while the call runs is not
 read-only for it, so the call could remove it if it is empty. Git is the only program in the call.
 
+The folder is made in the directory that was checked, and every directory the command works in is compared again before
+git runs. On macOS a `remove` runs alone on its root (PROTOCOL.md, `start`). That holds between calls of this version of
+the host and its successors. It does not hold for:
+
+- a call the person let run outside the sandbox with another root, which may write anywhere;
+- a call of a host of version 0.14.1 or older;
+- the person's own programs.
+
 What such a call does not do:
 
 - run a hook: a `post-checkout` in the repository, or one that `core.hooksPath` of the repository or of the person's own
@@ -143,6 +151,11 @@ sandbox that does not start fails the job instead of taking the fail-closed path
 | `what_a_remove_with_the_grant_may_do_is_remove_its_folder_and_its_entry` | under a `remove`'s sandbox: any write; removing a neighbour, another worktree's file or entry, or anything else in `.git` | removing the folder and its entry |
 | `a_remove_reads_no_content_of_a_default_secret_name_on_macos` | `cat`, `cp`, `ln` and `mv` of `.env` in the folder | `ls -l` of it |
 | `what_a_prune_with_the_grant_may_do_is_remove_what_is_in_git_worktrees` | under a `prune`'s sandbox: any write, any removal outside `.git/worktrees`, that directory itself | removing the entries |
+| `the_folder_is_made_in_the_directory_that_was_checked` | an `add` while the directories on its path change | the same `add` with them at rest |
+| `nothing_that_may_write_the_root_starts_while_a_remove_with_the_grant_runs_on_macos` | a call, a pipe, a put and each command with the grant, from the same host and another one | a call that may write no root; a call on another root |
+| `a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos` | a registered group, an `add`, a call of either host, an orphan | the same `remove` once they have ended |
+| `an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_one` | | what is at the path stays |
+| `exec_under_starts_nothing_when_one_directory_it_compares_is_another_or_may_be_written` | Linux: each compared directory replaced in turn; one that is not read-only | each at rest |
 | `exec_unders_failure_is_spoken_in_the_shape_sandbox_failed_listens_for` | `wmlhost exec-under` with an unenforceable ruleset exits 2, stderr head `wmlhost exec-under:` | |
 
 Each enforcement test was checked to FAIL against a weakened profile (writes and network allowed; the hooks deny

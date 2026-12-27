@@ -3822,6 +3822,64 @@ fn a_host_killed_outright_still_takes_its_calls_with_it() {
 }
 
 #[test]
+fn an_orphan_keeps_its_temp_directory_until_it_ends() {
+    let (_d, r) = root();
+    // The ledger outlives the host here: the warden reads it.
+    let state = tempfile::tempdir().unwrap();
+    let mut h = Host::start_in(&state.path().join("owners"), &[]);
+    h.ok("configure", json!({ "roots": [r] }));
+    let orphan = json!({ "onOwnerLoss": "orphan", "orphanTimeoutMs": 60_000 });
+    let mut begin = |script: &str, extra: &Value| {
+        let mut a = json!({ "argv": ["sh", "-c", script], "cwd": r });
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let f = h.ok("spawn", a);
+        h.ok("start", json!({ "id": f["id"] }));
+    };
+    let script = |n: u32, secs: u32| {
+        format!("echo $TMPDIR > w{n}; mv w{n} at{n}; sleep {secs}; echo x > $TMPDIR/f && cat $TMPDIR/f > kept{n}")
+    };
+    begin(&script(1, 1), &orphan);
+    begin(&script(2, 3), &orphan);
+    begin(&script(3, 30), &json!({}));
+    let at = |n: u32| {
+        assert!(appears(&r.join(format!("at{n}")), 5000));
+        PathBuf::from(std::fs::read_to_string(r.join(format!("at{n}"))).unwrap().trim())
+    };
+    let (one, two, killed) = (at(1), at(2), at(3));
+    let session = one.parent().unwrap().parent().unwrap().to_path_buf();
+    h.close();
+    let goes = |p: &Path| {
+        (0..100).any(|_| {
+            !p.exists() || {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        })
+    };
+    assert!(one.is_dir() && two.is_dir() && !killed.exists(), "an orphan's alone is left");
+    assert_eq!(std::fs::read_dir(session.join("out")).unwrap().count(), 0, "no held output is left");
+    assert!(goes(&one), "it goes with its orphan");
+    assert_eq!(std::fs::read_to_string(r.join("kept1")).unwrap(), "x\n", "the orphan wrote in it with its host gone");
+    assert!(two.is_dir(), "the other orphan still runs");
+    assert!(goes(&session), "the session's directory goes with the last one");
+    assert_eq!(std::fs::read_to_string(r.join("kept2")).unwrap(), "x\n");
+}
+
+#[test]
+fn an_orphan_whose_host_goes_at_once_still_starts() {
+    for round in 0..10 {
+        let (_d, r) = root();
+        let state = tempfile::tempdir().unwrap();
+        let mut h = Host::start_in(&state.path().join("owners"), &[]);
+        h.ok("configure", json!({ "roots": [r] }));
+        let f = h.ok("spawn", json!({ "argv": ["touch", "started"], "cwd": r, "onOwnerLoss": "orphan" }));
+        h.ok("start", json!({ "id": f["id"] }));
+        h.close();
+        assert!(appears(&r.join("started"), 5000), "round {round}");
+    }
+}
+
+#[test]
 fn an_orphan_outlives_its_port_is_listed_with_its_owner_and_dies_at_its_deadline() {
     let (_d, r) = root();
     let state = tempfile::tempdir().unwrap();

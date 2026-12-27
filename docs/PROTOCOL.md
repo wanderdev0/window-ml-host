@@ -1208,7 +1208,9 @@ into a session of its own is followed through its descendants, never through `ps
 
 - **The port closing is the owner going.** With `onOwnerLoss: "kill"` (the default) the call's group and descendants are
   killed at once. With `"orphan"` the call keeps running until `orphanTimeoutMs` after the port closed, listed in the
-  `orphans` of any later host's `status`, then is killed.
+  `orphans` of any later host's `status`, then is killed. It keeps its `$TMPDIR` for as long as it runs. The held output
+  and the other calls' temp directories go with the session; an orphan's temp directory is removed once the orphan is
+  gone, by the warden or by the next host's start or `status`.
 - **A host killed outright** (SIGKILL, Jetsam, the OOM killer) gets no EOF. Each host mirrors its table to a ledger file
   (`$WMLHOST_STATE_DIR`, else `wmlhost-owners-<uid>` in the temp directory, private) and starts a warden (`wmlhost warden
   <ledger>`, its own process group, no stdio) with its first call. The warden kills the dead host's calls, keeping orphans

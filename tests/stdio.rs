@@ -4308,10 +4308,10 @@ fn a_spawned_call_s_done_carries_its_cpu_time() {
     let (_d, r) = root();
     let mut h = Host::start();
     h.ok("configure", json!({ "roots": [r], "sandbox": false }));
-    let (_, d) = h.run(json!({ "argv": ["perl", "-e", "my $t = time + 2; while (time < $t) {}"], "cwd": r }));
+    let (_, d) = h.run(json!({ "argv": ["perl", "-e", "while ((times)[0] < 1) {}"], "cwd": r }));
     assert_eq!(d["ok"], true, "{d}");
     let cpu = d["cpuMs"].as_u64().unwrap();
-    assert!(cpu >= 500, "about a second of spinning, sampled every 100 ms: {cpu} ms");
+    assert!(cpu >= 500, "a second of processor time, sampled every 100 ms: {cpu} ms");
     h.close();
 }
 

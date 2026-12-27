@@ -3,6 +3,7 @@
 //! host never decides.
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use crate::credential::{self, Grant};
 use crate::env::{self, CallEnv, EnvError, NoSecrets, SecretStore};
 use crate::facts;
 use crate::framing::{self, FrameError, MAX_OUT};
+use crate::fsx;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::glob;
@@ -214,7 +216,11 @@ struct Footing {
     worktrees: Vec<(PathBuf, String)>,
     /// The roots it runs alone on ([`owners::Entry::alone`]).
     alone: Vec<PathBuf>,
+    /// The folder it removes ([`owners::Entry::removing`]).
+    removing: Option<fsx::DirId>,
 }
+
+const REMOVE_RUNS: &str = "a git worktree remove is running in this folder: try again when it has ended";
 
 /// Whether the call may write in its roots.
 fn writes(p: &Pending) -> bool {
@@ -1219,24 +1225,23 @@ impl Session {
         } else {
             self.not_alone(roots)?
         };
-        if !alone.is_empty() {
-            if lock.is_none() {
-                return Err(refuse(
-                    "this host cannot see the commands of other hosts, so it cannot keep them out while it removes a \
-                     worktree"
-                        .into(),
-                ));
-            }
-            if self.any_row(|e| e.may_write(&alone)) {
-                return fail(
-                    "Busy",
-                    format!(
-                        "another command is still running that may write in {}: run this command again when that one has \
+        let removes = matches!(c.what, grant::What::Remove(..));
+        if removes && lock.is_none() {
+            return Err(refuse(
+                "this host cannot see the commands of other hosts, so it cannot keep them out while it removes a \
+                 worktree"
+                    .into(),
+            ));
+        }
+        if !alone.is_empty() && self.any_row(|e| e.may_write(&alone)) {
+            return fail(
+                "Busy",
+                format!(
+                    "another command is still running that may write in {}: run this command again when that one has \
                          ended",
-                        gitconfig::shown_path(&alone[0])
-                    ),
-                );
-            }
+                    gitconfig::shown_path(&alone[0])
+                ),
+            );
         }
         grant::unmoved(&c.held).map_err(refuse)?;
         let mut held = c.held.clone();
@@ -1298,8 +1303,16 @@ impl Session {
             }
         };
         let read_only = if linux { lift.read_only().map_err(refuse)? } else { vec![] };
-        let lock = lock.filter(|_| !linux);
-        Ok(Some((grant::Run { lift, worktrees, before, roots: roots.to_vec(), held, read_only, alone }, lock)))
+        // A `remove` keeps the lock until its row is there: a file call then either ended before it, or sees the row.
+        let lock = lock.filter(|_| !linux || removes);
+        let removing = match &c.what {
+            grant::What::Remove(folder, _) => Some(c.held(Some(folder)).map_err(refuse)?.same.id()),
+            _ => None,
+        };
+        Ok(Some((
+            grant::Run { lift, worktrees, before, roots: roots.to_vec(), held, read_only, alone, removing },
+            lock,
+        )))
     }
 
     /// Whether `is` holds for a running call: of this host, of another one, or an orphan.
@@ -1328,9 +1341,27 @@ impl Session {
     fn not_alone(&self, roots: &[PathBuf]) -> Result<Option<owners::StartLock>, Fail> {
         let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
         if self.any_row(|e| owners::overlap(&e.alone, roots)) {
-            return fail("Busy", "a git worktree remove is running in this folder: try again when it has ended");
+            return fail("Busy", REMOVE_RUNS);
         }
         Ok(lock)
+    }
+
+    /// Whether a file may be put into `dir` or taken out of it: `Busy` while a call removes a folder that is, or holds,
+    /// this very directory. Asked with the lock of [`Self::not_alone`] held.
+    fn not_removed(&self, dir: &OwnedFd) -> Result<(), Fail> {
+        // A directory whose place cannot be read (it is gone, say) counts as inside.
+        let above = fsx::lies_in(dir).ok();
+        if self.any_row(|e| e.removing.is_some_and(|d| above.as_ref().is_none_or(|a| a.contains(&d)))) {
+            return fail("Busy", REMOVE_RUNS);
+        }
+        Ok(())
+    }
+
+    /// The directory a put or a store holds, while there is one.
+    fn staged_dir(&self, id: &str) -> Result<Option<OwnedFd>, Fail> {
+        let st = self.state.lock().unwrap();
+        let staged = st.puts.get(id).or_else(|| st.stores.get(id).map(|s| &s.staged));
+        staged.map(|s| s.dir().try_clone()).transpose().map_err(|e| Fail("Failed", e.to_string()))
     }
 
     /// What is left to do when a call with a grant has ended, or did not start: `ok` is exit 0. Returns `done.grant`.
@@ -1599,6 +1630,7 @@ impl Session {
             footing.worktrees = all.filter_map(|w| owners::which_dir(&w).map(|which| (w, which))).collect();
         }
         footing.alone = run.map(|r| r.alone.clone()).unwrap_or_default();
+        footing.removing = run.and_then(|r| r.removing);
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
             let exec = if env.program_only {
@@ -1761,6 +1793,7 @@ impl Session {
             writes: footing.writes.clone(),
             worktrees: footing.worktrees.clone(),
             alone: footing.alone.clone(),
+            removing: footing.removing,
         };
         let mut st = self.state.lock().unwrap();
         if st.closed {
@@ -1845,6 +1878,7 @@ impl Session {
             writes: vec![],
             worktrees: vec![],
             alone: vec![],
+            removing: None,
         };
         let cancel = Arc::new(Notify::new());
         let meter = Arc::new(Meter::default());
@@ -2144,6 +2178,15 @@ impl Session {
         let data = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|e| Fail("BadRequest", format!("bytes is not base64: {e}")))?;
+        // The first bytes make the temp file, beside the target.
+        let _lock = match self.staged_dir(id)?.filter(|_| offset == 0) {
+            Some(dir) => {
+                let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
+                self.not_removed(&dir)?;
+                lock
+            }
+            None => None,
+        };
         let mut st = self.state.lock().unwrap();
         st.sweep();
         let p = match st.puts.get_mut(id) {
@@ -2179,6 +2222,9 @@ impl Session {
             }
         };
         let _lock = self.not_alone(std::slice::from_ref(&path))?;
+        if let Some(dir) = self.staged_dir(id)? {
+            self.not_removed(&dir)?;
+        }
         let mut staged = {
             let mut st = self.state.lock().unwrap();
             st.puts.remove(id).ok_or_else(|| Fail("UnknownId", format!("no put or store {id:?}")))?
@@ -2233,6 +2279,15 @@ impl Session {
                 .chain(self.host.held_dir.iter().flat_map(|d| [Some(d.clone()), d.canonicalize().ok()]).flatten())
                 .collect(),
             roots: &config.roots,
+        };
+        // A create makes the session's folder in `path`.
+        let _lock = match create.then(|| std::fs::File::open(path).ok()).flatten() {
+            Some(dir) => {
+                let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
+                self.not_removed(&dir.into())?;
+                lock
+            }
+            None => None,
         };
         let other_paths: Vec<&Path> = others.iter().map(|m| m.path.as_path()).collect();
         let (m, made) = Mount::open(id.clone(), session, path, writable, uploads, create, &limits, &other_paths)?;
@@ -2338,7 +2393,11 @@ impl Session {
             id
         };
         let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
-        let stored = m.store(rel, size, basis, cap, &id, attach)?;
+        let stored = m.store(
+            rel,
+            mounts::Storing { size, judged: basis, cap, id: &id, gate: &|d| self.not_removed(d) },
+            attach,
+        )?;
         self.state.lock().unwrap().stores.insert(id.clone(), stored);
         Ok(json!({ "id": id, "mount": m.id, "path": rel, "size": size, "expiresInMs": PENDING_TTL.as_millis() as u64 }))
     }
@@ -2353,6 +2412,9 @@ impl Session {
             st.stores.get(id).and_then(|s| st.mounts.get(&s.mount)).map(|m| m.path.clone()).into_iter().collect()
         };
         let _lock = self.not_alone(&into)?;
+        if let Some(dir) = self.staged_dir(id)? {
+            self.not_removed(&dir)?;
+        }
         let mut stored = {
             let mut st = self.state.lock().unwrap();
             match st.stores.get(id) {
@@ -2380,13 +2442,15 @@ impl Session {
     fn remove(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
         let m = self.mount_of(a)?;
         let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
-        m.remove(req_str(a, "path")?, Basis::parse(a.get("basis"))?.as_ref())
+        m.remove(req_str(a, "path")?, Basis::parse(a.get("basis"))?.as_ref(), &|d| self.not_removed(d))
     }
 
     fn rename(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
         let m = self.mount_of(a)?;
         let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
-        m.rename(req_str(a, "from")?, req_str(a, "to")?, Basis::parse(a.get("basis"))?.as_ref())
+        m.rename(req_str(a, "from")?, req_str(a, "to")?, Basis::parse(a.get("basis"))?.as_ref(), &|d| {
+            self.not_removed(d)
+        })
     }
 
     fn cancel(&self, a: &Map<String, Value>) -> Result<Value, Fail> {

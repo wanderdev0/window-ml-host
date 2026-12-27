@@ -63,6 +63,10 @@ impl Same {
         Ok(Same { path, dev: m.dev(), ino: m.ino() })
     }
 
+    pub fn id(&self) -> fsx::DirId {
+        (self.dev, self.ino)
+    }
+
     /// The directory itself, opened through no symlink; an error when the path leads to another one by now.
     pub fn open(&self) -> std::io::Result<OwnedFd> {
         let fd = fsx::open_dir_no_links(&self.path)?;
@@ -308,11 +312,10 @@ fn repository(cwd: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
                     linked worktree, a submodule or a repository further down"
             .into());
     }
-    let mut reasons = r.reasons;
-    reasons.extend(listed::find(std::slice::from_ref(&r.root)).reasons(&r.root));
-    if r.runs_code || !reasons.is_empty() {
-        let why = reasons.first().map(|w| format!(": {w}")).unwrap_or_default();
-        return Err(format!("the repository's own configuration can make git run a program{why}"));
+    // Which key it is, `repo.reasons` says: a reason may name a path the repository's own files name, wherever it is.
+    let listed = || listed::find(std::slice::from_ref(&r.root)).reasons(&r.root);
+    if r.runs_code || !r.reasons.is_empty() || !listed().is_empty() {
+        return Err("the repository's own configuration can make git run a program".into());
     }
     Ok(r.root)
 }
@@ -354,6 +357,7 @@ fn place(given: &str, cwd: &Path, ask: &Ask) -> Result<PathBuf, String> {
         match std::fs::symlink_metadata(a) {
             Ok(m) if m.is_dir() => {}
             Ok(m) if m.is_symlink() => return Err("a part of the path is a symlink".into()),
+            Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Err(unseen(&e)),
             _ => return Err("the directory the path is in does not exist".into()),
         }
     }
@@ -407,11 +411,18 @@ fn spelled(given: &str, cwd: &Path) -> Option<PathBuf> {
     Some(base)
 }
 
+/// Why a path could not be looked at, in fixed words: neither the path nor the system's text.
+fn unseen(e: &std::io::Error) -> String {
+    let long = e.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error());
+    if long { "a name in the path is too long" } else { "the path cannot be looked at" }.into()
+}
+
 /// Nothing is at `folder`, not even a symlink that leads nowhere. (Its parent is a directory: [`place`].)
 fn absent(folder: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(folder) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        _ => Err("something is at the path already".into()),
+        Err(e) => Err(unseen(&e)),
+        Ok(_) => Err("something is at the path already".into()),
     }
 }
 
@@ -512,7 +523,7 @@ pub fn beside(folder: &Path) -> Result<Vec<PathBuf>, String> {
         return Err(format!(
             "{} has more than {MAX_BESIDE} other directories, more than this sandbox protects one by one while it \
              removes one of them",
-            parent.display()
+            gitconfig::shown_path(parent)
         ));
     }
     out.sort();
@@ -580,6 +591,8 @@ pub struct Run {
     /// On macOS, the roots a `remove` runs alone on: its profile names paths, and no other call may move a directory to
     /// one of them.
     pub alone: Vec<PathBuf>,
+    /// The folder a `remove` takes away: no file goes into it or out of it meanwhile.
+    pub removing: Option<fsx::DirId>,
 }
 
 impl Lift {
@@ -971,6 +984,7 @@ mod tests {
             held,
             read_only: vec![],
             alone: vec![],
+            removing: None,
         };
         let named = |n: &str| json!({ "root": r.to_string_lossy(), "name": n });
         let v = run.report(&[]);

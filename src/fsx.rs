@@ -97,6 +97,33 @@ fn open_beneath_walk(dir: &Path, parts: &[&std::ffi::OsStr]) -> io::Result<File>
     Ok(f)
 }
 
+/// The device and inode of a directory.
+pub type DirId = (u64, u64);
+
+/// Opens a directory only to ask what it is: on Linux without the right to read it.
+#[cfg(target_os = "linux")]
+const LOOK: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+#[cfg(not(target_os = "linux"))]
+const LOOK: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
+
+/// `dir` and every directory it lies in, up to `/`, as they are now: read from the descriptor, so it does not matter how
+/// `dir` was reached or spelled.
+pub fn lies_in(dir: &OwnedFd) -> io::Result<Vec<DirId>> {
+    const DEEPEST: usize = 4096;
+    let id = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| (s.st_dev as u64, s.st_ino));
+    let mut cur = dir.try_clone()?;
+    let mut out = vec![id(&cur)?];
+    while out.len() < DEEPEST {
+        cur = rustix::fs::openat(&cur, "..", LOOK, Mode::empty())?;
+        let up = id(&cur)?;
+        if out.last() == Some(&up) {
+            return Ok(out);
+        }
+        out.push(up);
+    }
+    Err(io::Error::other("the directory lies too deep"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

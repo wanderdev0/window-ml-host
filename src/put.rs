@@ -171,6 +171,11 @@ fn io_fail(e: impl Into<io::Error>) -> Fail {
 }
 
 impl Staged {
+    /// The directory the file goes into, as held.
+    pub fn dir(&self) -> &OwnedFd {
+        &self.parent
+    }
+
     pub fn new(parent: OwnedFd, name: &str, id: &str, size: u64, path: PathBuf, root: PathBuf, rel: String) -> Staged {
         Staged {
             created: Instant::now(),

@@ -52,6 +52,8 @@ pub struct Entry {
     pub worktrees: Vec<(PathBuf, String)>,
     /// The roots this call runs alone on (src/grant.rs): while it does, no call starts that may write one of them.
     pub alone: Vec<PathBuf>,
+    /// The folder this call removes (src/grant.rs): while it does, no file is put into it or taken out of it.
+    pub removing: Option<crate::fsx::DirId>,
 }
 
 impl Entry {
@@ -73,7 +75,7 @@ impl Entry {
         let mut v = json!({ "id": self.id, "pgid": self.pgid, "start": self.start, "owner": self.owner,
                 "startedMs": self.started_ms, "deadlineMs": self.deadline_ms, "memoryBound": self.memory_bound,
                 "protected": self.protected, "members": self.members, "writes": self.writes,
-                "worktrees": self.worktrees, "alone": self.alone });
+                "worktrees": self.worktrees, "alone": self.alone, "removing": self.removing });
         if self.registered {
             v["kind"] = json!("registered");
         }
@@ -104,6 +106,7 @@ impl Entry {
             writes,
             worktrees: serde_json::from_value(v["worktrees"].clone()).unwrap_or_default(),
             alone: serde_json::from_value(v["alone"].clone()).unwrap_or_default(),
+            removing: serde_json::from_value(v["removing"].clone()).unwrap_or_default(),
         })
     }
 }
@@ -705,6 +708,7 @@ mod tests {
             writes: vec![],
             worktrees: vec![],
             alone: vec![],
+            removing: None,
         }
     }
 
@@ -770,7 +774,7 @@ mod tests {
         assert!(!Entry::from_json(&row).unwrap().may_write(&root), "it says that it writes no root");
         row.as_object_mut().unwrap().remove("writes");
         assert!(Entry::from_json(&row).unwrap().may_write(&root), "it says nothing");
-        let alone = Entry { alone: root.to_vec(), ..at(&[]) };
+        let alone = Entry { alone: root.to_vec(), removing: Some((1, 2)), ..at(&[]) };
         assert_eq!(Entry::from_json(&alone.to_json()), Some(alone));
         c.kill().unwrap();
         let _ = c.wait();

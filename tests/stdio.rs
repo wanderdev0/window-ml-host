@@ -107,6 +107,19 @@ impl Host {
         }
     }
 
+    /// The `done` of call `id`, whose `start` was sent as `seq` and not waited for.
+    fn done_after(&mut self, seq: u64, id: &str) -> Value {
+        loop {
+            let m = self.recv();
+            if m.get("event").is_some() {
+                self.events.push(m);
+                continue;
+            }
+            assert_eq!((m["seq"].as_u64(), m.get("error")), (Some(seq), None), "{m}");
+            return self.done(id);
+        }
+    }
+
     fn read_all(&mut self, stream: &Value) -> Vec<u8> {
         let ptr = stream["ptr"].as_str().expect("a pointer").to_string();
         let (mut out, mut off) = (Vec::new(), 0u64);
@@ -7249,6 +7262,167 @@ fn nothing_that_may_write_the_root_starts_while_a_remove_with_the_grant_runs_on_
 }
 
 #[test]
+fn a_file_put_into_a_folder_is_seen_by_its_removal_or_refused_and_never_accepted_and_gone() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    many_files(&r);
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join("owners");
+    let (mut h, mut peer) = (Host::start_in(&dir, &[]), Host::start_in(&dir, &[]));
+    h.ok("configure", json!({ "roots": [r] }));
+    peer.ok("configure", json!({ "roots": [r] }));
+    if !offers_grant(&mut h) {
+        peer.close();
+        return h.close();
+    }
+    let lock = |how: FlockOperation| {
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(dir.join("starts.lock"), flags, Mode::from_raw_mode(0o600)).unwrap();
+        rustix::fs::flock(&fd, how).unwrap();
+        fd
+    };
+    // An empty put makes no temp file before its commit, so what git sees is the commit's own.
+    let put = |h: &mut Host| h.ok("put", json!({ "path": "wt/new.txt", "cwd": r, "size": 0 }))["id"].clone();
+    let spawn =
+        |h: &mut Host| h.ok("spawn", json!({ "argv": ["git", "worktree", "remove", "wt"], "cwd": r }))["id"].clone();
+    let grant = json!({ "kind": "git-worktree" });
+    let into = r.join("wt/new.txt");
+
+    // The commit first: while a file call holds the order of starts the removal waits, and git then finds the file.
+    worktrees_of(&r, &["wt"]);
+    let (file, id) = (put(&mut peer), spawn(&mut h));
+    let held = lock(FlockOperation::LockShared);
+    h.send(&json!({ "seq": 9001, "call": "start", "args": { "id": id, "grant": grant } }));
+    peer.ok("commit", json!({ "id": file }));
+    assert!(into.exists(), "the removal began before the file call ended");
+    drop(held);
+    let d = h.done_after(9001, id.as_str().unwrap());
+    assert_eq!((d["ok"].clone(), into.exists()), (json!(false), true), "git takes away no file it does not track: {d}");
+
+    // Both waiting, and let go at once: whichever is first, a file that was accepted is there.
+    std::fs::remove_file(&into).unwrap();
+    for turn in 0..6 {
+        let (file, id) = (put(&mut peer), spawn(&mut h));
+        let held = lock(FlockOperation::LockExclusive);
+        let start = json!({ "seq": 9100 + turn, "call": "start", "args": { "id": id, "grant": grant } });
+        let commit = json!({ "seq": 9200 + turn, "call": "commit", "args": { "id": file } });
+        if turn % 2 == 0 {
+            h.send(&start);
+            peer.send(&commit);
+        } else {
+            peer.send(&commit);
+            h.send(&start);
+        }
+        drop(held);
+        let answer = peer.recv();
+        let d = h.done_after(9100 + turn, id.as_str().unwrap());
+        if answer.get("error").is_none() {
+            assert_eq!((d["ok"].clone(), into.exists()), (json!(false), true), "accepted: {answer} {d}");
+            std::fs::remove_file(&into).unwrap();
+        } else {
+            // Busy while the removal ran, or its folder was gone by then.
+            assert_eq!((d["ok"].clone(), r.join("wt").exists()), (json!(true), false), "refused: {answer} {d}");
+            worktrees_of(&r, &["wt"]);
+            let _ = peer.call("discard", json!({ "id": file }));
+        }
+    }
+    peer.close();
+    h.close();
+}
+
+#[test]
+fn a_spelling_outside_the_grants_one_form_is_refused_with_the_form_and_makes_nothing() {
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let form = "a grant is for `git worktree add [--no-track] [-b <branch>] <path> [<commit>]`, `git worktree prune` and \
+                `git worktree remove <path>`, with no other option; with -b, a <commit> needs --no-track";
+    let branches = || {
+        let out = Command::new("git").args(["branch", "--list", "topic"]).current_dir(&r).output().unwrap();
+        text(&out.stdout)
+    };
+    for args in [&["add", "-btopic", "wt"][..], &["add", "-b", "topic", "wt", "HEAD"]] {
+        assert_eq!(worktree(&mut h, &r, args), Err(("GrantRefused".into(), form.into())), "{args:?}");
+        assert!(!r.join("wt").exists() && !r.join(".git/worktrees").exists() && branches().is_empty(), "{args:?}");
+    }
+    // The control: the host's own form of the second.
+    let d = worktree(&mut h, &r, &["add", "--no-track", "-b", "topic", "wt", "HEAD"]).unwrap();
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(r.join("wt/a.txt").exists() && !branches().is_empty());
+    h.close();
+}
+
+#[test]
+fn a_folder_that_cannot_be_made_is_refused_in_the_systems_words_with_no_path_in_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let denied = std::io::Error::from_raw_os_error(13);
+    let refused = |h: &mut Host, path: &str, why: String| {
+        assert_eq!(worktree(h, &r, &["add", path]), Err(("GrantRefused".into(), why)), "{path}");
+    };
+    mode(&r.join(".git"), 0o555);
+    refused(&mut h, "wt", format!("the repository's .git/worktrees cannot be made: {denied}"));
+    mode(&r.join(".git"), 0o755);
+    std::fs::create_dir(r.join("locked")).unwrap();
+    mode(&r.join("locked"), 0o555);
+    refused(&mut h, "locked/wt", format!("the folder cannot be made: {denied}"));
+    mode(&r.join("locked"), 0o755);
+    let long = "n".repeat(256);
+    refused(&mut h, &long, "a name in the path is too long".into());
+    refused(&mut h, &format!("{long}/wt"), "a name in the path is too long".into());
+    refused(&mut h, "none/wt", "the directory the path is in does not exist".into());
+    refused(&mut h, "a.txt/sub/wt", "the directory the path is in does not exist".into());
+    mode(&r.join("locked"), 0o600);
+    refused(&mut h, "locked/wt", "the path cannot be looked at".into());
+    refused(&mut h, "locked/sub/wt", "the path cannot be looked at".into());
+    mode(&r.join("locked"), 0o755);
+    assert!(!r.join("wt").exists() && std::fs::read_dir(r.join("locked")).unwrap().next().is_none());
+    // The longest name a file system here takes is not refused for its length. (With `HEAD` git makes no branch of it.)
+    let longest = &long[..255];
+    let d = worktree(&mut h, &r, &["add", longest, "HEAD"]).unwrap();
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(r.join(longest).join("a.txt").exists());
+    h.close();
+}
+
+#[test]
+fn a_command_already_running_may_write_in_a_folder_that_is_removed_and_the_report_is_what_is_there() {
+    // pin: on Linux a call started before a `remove` runs on beside it. git says how the removal ended; `done.grant` says
+    // what is there; nothing beside the folder goes.
+    if !cfg!(target_os = "linux") {
+        return; // macOS runs the `remove` alone.
+    }
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    many_files(&r);
+    worktrees_of(&r, &["wt", "w2"]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let writes =
+        "touch began; i=0; while [ -d wt ] && [ $i -lt 20000 ]; do i=$((i+1)); : > wt/w$i; done 2>/dev/null; echo end";
+    let writer = h.begin(&["sh", "-c", writes], &r);
+    let t0 = std::time::Instant::now();
+    while !r.join("began").exists() {
+        assert!(t0.elapsed().as_secs() < 20, "the writer never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let d = worktree(&mut h, &r, &["remove", "wt"]).unwrap();
+    let there = r.join("wt").exists();
+    assert_eq!(d["grant"]["folder"].is_null(), !there, "{d}");
+    assert!(d["ok"] == json!(false) || !there, "git's own answer: {d}");
+    assert!(r.join("w2/f1").exists() && r.join("f1").exists() && r.join(".git/worktrees/w2").exists());
+    h.ok("cancel", json!({ "id": writer }));
+    h.done(&writer);
+    h.close();
+}
+
+#[test]
 fn a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos() {
     let macos = cfg!(target_os = "macos");
     let (_d, r) = root();
@@ -7329,7 +7503,7 @@ fn the_root_a_busy_answer_names_is_escaped_and_bounded() {
 }
 
 #[test]
-fn a_remove_with_the_grant_is_refused_on_macos_where_the_host_cannot_see_other_hosts() {
+fn a_remove_with_the_grant_is_refused_where_the_host_cannot_see_other_hosts() {
     let (_d, r) = root();
     committed(&r, &[("a.txt", "a\n")]);
     let state = tempfile::tempdir().unwrap();
@@ -7337,7 +7511,7 @@ fn a_remove_with_the_grant_is_refused_on_macos_where_the_host_cannot_see_other_h
     std::fs::create_dir_all(dir.join("starts.lock")).unwrap();
     let mut h = Host::start_in(&dir, &[]);
     h.ok("configure", json!({ "roots": [r] }));
-    if !cfg!(target_os = "macos") || !offers_grant(&mut h) {
+    if !offers_grant(&mut h) {
         return h.close();
     }
     assert_eq!(worktree(&mut h, &r, &["add", "wt"]).unwrap()["code"], 0, "an add does not run alone");

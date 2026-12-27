@@ -2179,8 +2179,13 @@ fn redteam_c_linux_busy_for_prune_and_remove_when_the_earlier_call_lost_the_dire
     let wt = plain_worktree(&root, "wt", &e.head);
     let entry_dir = root.join(".git/worktrees");
     assert!(entry_dir.join("wt").is_dir(), "the fixture: a worktree and its entry exist");
-    let writer = sh_argv("sleep 3");
+    let writer = sh_argv("touch started && sleep 3");
     let wid = e.start_writer(&writer, &root, json!({}));
+    let t0 = std::time::Instant::now();
+    while !root.join("started").exists() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the writer never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // Removed and made again while the writer runs: the writer holds the old directory, not this one.
     let old = root.join(".git/wt-old");
     fs::rename(&entry_dir, &old).unwrap();
@@ -2202,6 +2207,11 @@ fn redteam_c_linux_busy_for_prune_and_remove_when_the_earlier_call_lost_the_dire
                 .expect_err(&format!("{why}: the earlier writer no longer holds the remade .git/worktrees"));
         assert_eq!(err.0, "Busy", "{why}: {err:?}");
         assert!(err.1.contains("worktree-repo"), "{why}: the Busy message names the repository: {}", err.1);
+        e.hello();
+        assert!(
+            e.h.events.borrow().iter().all(|ev| ev["id"] != json!(wid)),
+            "{why}: the writer had already ended when the grant was answered"
+        );
     }
     assert!(wt.is_dir() && entry_dir.join("wt").is_dir(), "neither refused grant changed the disk");
     let _ = e.h.ok("cancel", json!({ "id": wid }));
@@ -3319,15 +3329,16 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Wait until the granted remove has begun deleting files inside `wt` (a big worktree), or give up after `ms`.
-fn wait_remove_started(wt: &Path, ms: u64) -> bool {
-    if !wt.join("big").exists() {
-        return false;
-    }
+/// Wait until the granted remove has begun deleting the files inside `wt` (a worktree with `dirs` subdirectories of
+/// `big`), or give up after `ms`. False when `big` is already gone: the remove may have ended.
+fn wait_remove_started(wt: &Path, dirs: usize, ms: u64) -> bool {
     let t0 = std::time::Instant::now();
     loop {
-        let left = fs::read_dir(wt.join("big/00")).map(|rd| rd.count()).unwrap_or(0);
-        if left < 3000 {
+        if !wt.join("big").exists() {
+            return false;
+        }
+        let left = fs::read_dir(wt.join("big")).map(|rd| rd.count()).unwrap_or(0);
+        if left < dirs {
             return true;
         }
         if t0.elapsed() > Duration::from_millis(ms) {
@@ -3409,7 +3420,10 @@ fn redteam_f_mount_calls_in_the_grant_root_are_busy_while_a_granted_remove_runs(
         return;
     }
     let root = e.root.clone();
-    let sha = big_commit(&root, "big", 6000);
+    let dirs = 160;
+    // A store staged in the folder leaves its temporary file there; git ignores it so the remove stays clean.
+    fs::write(root.join(".gitignore"), ".wmlhost-put-*\n").unwrap();
+    let sha = big_commit(&root, "big", dirs * 100);
     let wt = plain_worktree(&root, "wt", &sha);
     let proj = root.join("proj");
     fs::create_dir_all(&proj).unwrap();
@@ -3427,51 +3441,191 @@ fn redteam_f_mount_calls_in_the_grant_root_are_busy_while_a_granted_remove_runs(
             .unwrap()
             .to_string();
     e.h.ok("write", json!({ "id": &s1, "offset": 0, "bytes": { "$bytes": base64_encode(b"TWO\n") } }));
+    // The root as a second mount, holding the folder the remove is about to take, with two stores staged in it.
+    let m2 =
+        e.h.ok("mount", json!({ "session": "s2", "path": &root, "mode": "rw" }))["id"].as_str().unwrap().to_string();
+    let stat2 = |path: &str| e.h.ok("stat", json!({ "session": "s2", "mount": &m2, "path": path }));
+    let inside_file = format!("wt/big/{:02}/f{:05}.txt", dirs - 1, dirs * 100 - 1);
+    let basis_inside = stat2(&inside_file)["basis"].clone();
+    let inside_full = e
+        .h
+        .ok("store", json!({ "session": "s2", "mount": &m2, "path": "wt/early.txt", "size": 1, "basis": Value::Null }))
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.h.ok("write", json!({ "id": &inside_full, "offset": 0, "bytes": { "$bytes": base64_encode(b"1") } }));
+    let inside_empty = e
+        .h
+        .ok("store", json!({ "session": "s2", "mount": &m2, "path": "wt/late.txt", "size": 1, "basis": Value::Null }))
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let argv = vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)];
     let f = e.spawn(&argv, &root);
     let id = f["id"].as_str().unwrap().to_string();
     e.start_grant(&id).unwrap_or_else(|err| panic!("grant start refused: {err:?}"));
-    assert!(wait_remove_started(&wt, 20000), "the granted remove never started deleting");
+    assert!(wait_remove_started(&wt, dirs, 20000), "the granted remove never started deleting");
+    let still_running = |why: &str| {
+        e.hello();
+        assert!(
+            e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)),
+            "{why}: the granted remove had ended when the call was answered"
+        );
+    };
     let busy = "a git worktree remove is running in this folder: try again when it has ended";
-    let err =
-        e.h.call("store", json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }))
-            .expect_err("store while a granted remove runs in the root");
-    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
-    let err =
-        e.h.call("rename", json!({ "session": "s1", "mount": &m, "from": "a.txt", "to": "z.txt", "basis": basis_a }))
-            .expect_err("rename while a granted remove runs in the root");
-    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
-    let err =
-        e.h.call("remove", json!({ "session": "s1", "mount": &m, "path": "c.txt", "basis": basis_c }))
-            .expect_err("remove while a granted remove runs in the root");
-    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
-    let err = e.h.call("commit", json!({ "id": &s1 })).expect_err("commit while a granted remove runs in the root");
-    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
-    assert_eq!(fs::read_to_string(proj.join("c.txt")).unwrap(), "two\n", "the refused commit landed its bytes");
-    assert_eq!(fs::read_to_string(proj.join("a.txt")).unwrap(), "one\n", "the refused rename touched its file");
-    // The staged store kept its bytes: its commit lands after the remove has ended.
-    let d = e.h.done(&id);
-    assert_eq!(d["ok"], json!(true), "{d}");
-    e.h.ok("commit", json!({ "id": &s1 }));
-    assert_eq!(
-        fs::read_to_string(proj.join("c.txt")).unwrap(),
-        "TWO\n",
-        "the commit after the remove did not land the kept bytes"
-    );
-    // And fresh mount calls work again.
-    let s2 = e
-        .h
-        .ok("store", json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }))["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    e.h.ok("write", json!({ "id": &s2, "offset": 0, "bytes": { "$bytes": base64_encode(b"new") } }));
-    e.h.ok("commit", json!({ "id": &s2 }));
-    assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "new");
-    let basis_n = stat("new.txt")["basis"].clone();
-    e.h.ok("rename", json!({ "session": "s1", "mount": &m, "from": "new.txt", "to": "renamed.txt", "basis": basis_n }));
-    assert!(!proj.join("new.txt").exists() && proj.join("renamed.txt").is_file());
+    let check_busy = |why: &str, r: Result<Value, (String, String)>| {
+        let err = r.expect_err(why);
+        assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{why}: {err:?}");
+        still_running(why);
+    };
+    if cfg!(target_os = "macos") {
+        let _ = (&m2, &inside_file, &basis_inside, &inside_full, &inside_empty);
+        check_busy(
+            "store while a granted remove runs in the root",
+            e.h.call(
+                "store",
+                json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }),
+            ),
+        );
+        check_busy(
+            "rename while a granted remove runs in the root",
+            e.h.call(
+                "rename",
+                json!({ "session": "s1", "mount": &m, "from": "a.txt", "to": "z.txt", "basis": basis_a }),
+            ),
+        );
+        check_busy(
+            "remove while a granted remove runs in the root",
+            e.h.call("remove", json!({ "session": "s1", "mount": &m, "path": "c.txt", "basis": basis_c })),
+        );
+        check_busy("commit while a granted remove runs in the root", e.h.call("commit", json!({ "id": &s1 })));
+        assert_eq!(fs::read_to_string(proj.join("c.txt")).unwrap(), "two\n", "the refused commit landed its bytes");
+        assert_eq!(fs::read_to_string(proj.join("a.txt")).unwrap(), "one\n", "the refused rename touched its file");
+        // The staged store kept its bytes: its commit lands after the remove has ended.
+        let d = e.h.done(&id);
+        assert_eq!(d["ok"], json!(true), "{d}");
+        e.h.ok("commit", json!({ "id": &s1 }));
+        assert_eq!(
+            fs::read_to_string(proj.join("c.txt")).unwrap(),
+            "TWO\n",
+            "the commit after the remove did not land the kept bytes"
+        );
+        // And fresh mount calls work again.
+        let s2 =
+            e.h.ok(
+                "store",
+                json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        e.h.ok("write", json!({ "id": &s2, "offset": 0, "bytes": { "$bytes": base64_encode(b"new") } }));
+        e.h.ok("commit", json!({ "id": &s2 }));
+        assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "new");
+        let basis_n = stat("new.txt")["basis"].clone();
+        e.h.ok(
+            "rename",
+            json!({ "session": "s1", "mount": &m, "from": "new.txt", "to": "renamed.txt", "basis": basis_n }),
+        );
+        assert!(!proj.join("new.txt").exists() && proj.join("renamed.txt").is_file());
+    } else {
+        // Linux: only the folder being removed is held, so a call on a name outside it goes through while one that
+        // would put a file into the folder or take one out of it is Busy.
+        check_busy(
+            "store into the removed folder",
+            e.h.call(
+                "store",
+                json!({ "session": "s2", "mount": &m2, "path": "wt/new.txt", "size": 3, "basis": Value::Null }),
+            ),
+        );
+        check_busy(
+            "rename into the removed folder",
+            e.h.call(
+                "rename",
+                json!({ "session": "s2", "mount": &m2, "from": "proj/a.txt", "to": "wt/a.txt", "basis": basis_a }),
+            ),
+        );
+        check_busy(
+            "rename out of the removed folder",
+            e.h.call(
+                "rename",
+                json!({ "session": "s2", "mount": &m2, "from": &inside_file, "to": "out.txt", "basis": basis_inside }),
+            ),
+        );
+        check_busy(
+            "remove inside the removed folder",
+            e.h.call("remove", json!({ "session": "s2", "mount": &m2, "path": &inside_file, "basis": basis_inside })),
+        );
+        check_busy("commit of a store in the removed folder", e.h.call("commit", json!({ "id": &inside_full })));
+        check_busy(
+            "write of a store in the removed folder",
+            e.h.call("write", json!({ "id": &inside_empty, "offset": 0, "bytes": { "$bytes": base64_encode(b"1") } })),
+        );
+        check_busy(
+            "a mount making its folder in the removed folder",
+            e.h.call(
+                "mount",
+                json!({ "session": "s3", "path": root.join("wt/big"), "mode": "rw", "uploads": "window-ml-files/s3", "create": true }),
+            ),
+        );
+        assert_eq!(fs::read_to_string(proj.join("c.txt")).unwrap(), "two\n", "the refused commit landed its bytes");
+        assert_eq!(fs::read_to_string(proj.join("a.txt")).unwrap(), "one\n", "the refused rename touched its file");
+        // Outside the folder, the same calls go through while the remove runs.
+        let s_new =
+            e.h.ok(
+                "store",
+                json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        e.h.ok("write", json!({ "id": &s_new, "offset": 0, "bytes": { "$bytes": base64_encode(b"new") } }));
+        still_running("store outside the removed folder");
+        e.h.ok("commit", json!({ "id": &s_new }));
+        still_running("commit outside the removed folder");
+        assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "new");
+        e.h.ok("rename", json!({ "session": "s1", "mount": &m, "from": "a.txt", "to": "z.txt", "basis": basis_a }));
+        still_running("rename outside the removed folder");
+        assert!(!proj.join("a.txt").exists() && fs::read_to_string(proj.join("z.txt")).unwrap() == "one\n");
+        e.h.ok("commit", json!({ "id": &s1 }));
+        still_running("commit of a staged store outside the removed folder");
+        assert_eq!(fs::read_to_string(proj.join("c.txt")).unwrap(), "TWO\n");
+        let basis_c2 = stat("c.txt")["basis"].clone();
+        e.h.ok("remove", json!({ "session": "s1", "mount": &m, "path": "c.txt", "basis": basis_c2 }));
+        still_running("remove outside the removed folder");
+        assert!(!proj.join("c.txt").exists());
+        // The remove ends having taken only its folder and its entry; what the outside calls made is still there.
+        let d = e.h.done(&id);
+        assert_eq!(d["ok"], json!(true), "{d}");
+        assert!(
+            !wt.exists() && !root.join(".git/worktrees/wt").exists(),
+            "the remove left its folder or its entry: {d}"
+        );
+        assert!(entry_names(&root.join(".git/worktrees")).is_empty(), "another entry went with the remove");
+        assert_eq!(fs::read_to_string(proj.join("z.txt")).unwrap(), "one\n", "a file an outside call renamed");
+        assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "new", "a file an outside store made");
+        assert!(!proj.join("a.txt").exists() && !proj.join("c.txt").exists(), "an outside call's change did not stay");
+        // And fresh mount calls work again.
+        let s_after = e
+            .h
+            .ok("store", json!({ "session": "s1", "mount": &m, "path": "after.txt", "size": 5, "basis": Value::Null }))
+            ["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        e.h.ok("write", json!({ "id": &s_after, "offset": 0, "bytes": { "$bytes": base64_encode(b"after") } }));
+        e.h.ok("commit", json!({ "id": &s_after }));
+        assert_eq!(fs::read_to_string(proj.join("after.txt")).unwrap(), "after");
+        let basis_after = stat("after.txt")["basis"].clone();
+        e.h.ok(
+            "rename",
+            json!({ "session": "s1", "mount": &m, "from": "after.txt", "to": "renamed.txt", "basis": basis_after }),
+        );
+        assert!(!proj.join("after.txt").exists() && proj.join("renamed.txt").is_file());
+    }
     e.h.close();
 }
 

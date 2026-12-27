@@ -882,6 +882,42 @@ mod tests {
     // --- the directory that was checked ---
 
     #[test]
+    fn every_directory_a_decision_rests_on_is_compared_again() {
+        let (_d, r) = real();
+        repo(&r);
+        std::fs::create_dir_all(r.join("in/deep")).unwrap();
+        git_words(&r, &["worktree", "add", "-q", "in/wt"]);
+        let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+        let held_by = |args: &[&str]| {
+            let argv = ["git", "worktree"].iter().chain(args).map(|s| s.to_string()).collect();
+            let program = own_git(&path).unwrap();
+            let roots = vec![r.clone()];
+            let ask = Ask { argv, program, cwd: r.join("in"), roots, path: path.clone(), hides: vec![] };
+            check(&ask).unwrap().held
+        };
+        let git = r.join(".git");
+        let (cwd, trees) = (r.join("in"), git.join("worktrees"));
+        // guards: a directory left out of this list would be used as it was at the check.
+        for (args, want) in [
+            (&["prune"][..], vec![cwd.clone(), git.clone()]),
+            (&["add", "deep/new"], vec![cwd.clone(), git.clone(), r.join("in/deep")]),
+            (&["remove", "wt"], vec![cwd.clone(), git, cwd.clone(), r.join("in/wt"), trees.clone(), trees.join("wt")]),
+        ] {
+            let held = held_by(args);
+            assert_eq!(held.iter().map(|h| h.same.path.clone()).collect::<Vec<_>>(), want, "{args:?}");
+            for dir in &want {
+                let aside = r.join("aside");
+                std::fs::rename(dir, &aside).unwrap();
+                std::fs::create_dir(dir).unwrap();
+                assert_eq!(unmoved(&held), Err(MOVED.to_string()), "{args:?}: {dir:?}");
+                std::fs::remove_dir(dir).unwrap();
+                std::fs::rename(&aside, dir).unwrap();
+            }
+            unmoved(&held).unwrap();
+        }
+    }
+
+    #[test]
     fn a_folder_is_made_and_removed_in_the_directory_that_was_checked() {
         let (_d, r) = real();
         let (sub, aside) = (r.join("sub"), r.join("aside"));

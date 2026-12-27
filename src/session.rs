@@ -1228,8 +1228,8 @@ impl Session {
         let removes = matches!(c.what, grant::What::Remove(..));
         if removes && lock.is_none() {
             return Err(refuse(
-                "this host cannot see the commands of other hosts, so it cannot keep them out while it removes a \
-                 worktree"
+                "this host cannot lock its state directory, so it cannot keep other calls out while it removes \
+                 a worktree"
                     .into(),
             ));
         }

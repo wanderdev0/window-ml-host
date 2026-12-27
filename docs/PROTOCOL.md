@@ -500,8 +500,8 @@ and so are `store`, `commit`, `rename` and `remove` of a file in it; the staged 
 call that may write no root starts at any time.
 
 While a folder is being removed, a `store`, `write`, `commit`, `rename`, `remove` or creating `mount` that would put a
-file into it or take one out of it is `Busy`, on Linux as on macOS. On both, a host that cannot see the calls of other
-hosts answers a `remove` with `GrantRefused`.
+file into it or take one out of it is `Busy`, on Linux as on macOS. On both, a host that cannot lock its state
+directory answers a `git worktree remove` that has a `grant` with `GrantRefused`.
 
 `done.grant`: `{ kind, entry, folder, unexpected }`, with `unexpectedTruncated: true` in the same object when that list
 was cut. `entry` and `folder` are `{ root, name }` as in `protectedChanged`, with the deepest root that holds each, and

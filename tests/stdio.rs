@@ -7503,7 +7503,7 @@ fn the_root_a_busy_answer_names_is_escaped_and_bounded() {
 }
 
 #[test]
-fn a_remove_with_the_grant_is_refused_where_the_host_cannot_see_other_hosts() {
+fn a_remove_with_the_grant_is_refused_only_where_the_hosts_state_directory_cannot_be_locked() {
     let (_d, r) = root();
     committed(&r, &[("a.txt", "a\n")]);
     let state = tempfile::tempdir().unwrap();
@@ -7516,9 +7516,14 @@ fn a_remove_with_the_grant_is_refused_where_the_host_cannot_see_other_hosts() {
     }
     assert_eq!(worktree(&mut h, &r, &["add", "wt"]).unwrap()["code"], 0, "an add does not run alone");
     let why =
-        "this host cannot see the commands of other hosts, so it cannot keep them out while it removes a worktree";
+        "this host cannot lock its state directory, so it cannot keep other calls out while it removes a worktree";
     assert_eq!(worktree(&mut h, &r, &["remove", "wt"]), Err(("GrantRefused".into(), why.into())));
     assert!(r.join("wt/a.txt").exists());
+    // The control: the same steps once the lock can be taken.
+    std::fs::remove_dir(dir.join("starts.lock")).unwrap();
+    let d = worktree(&mut h, &r, &["remove", "wt"]).unwrap();
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(!r.join("wt").exists() && !r.join(".git/worktrees/wt").exists());
     h.close();
 }
 

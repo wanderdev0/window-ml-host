@@ -15,6 +15,8 @@
 //!      for every call), and a refused call leaves no lock.
 //!   D. `done.grant` for a call that was killed, timed out or failed after its start; none for one that never started.
 //!   E. `hello.grants` is `["git-worktree"]` where the sandbox holds, empty where it cannot.
+//!   F. a directory a granted call's path or cwd runs through, swapped for a symlink while the grant is decided or
+//!      waits: nothing is made, written or removed outside every root.
 //!
 //! EXPECTED, NOT RUN HERE: over the hub `hello.grants` is empty and a `start` with `grant` is refused; the hub
 //! transport is compiled only with the `hub` feature (its own test crate), and the default build has none of it.
@@ -2011,7 +2013,7 @@ fn redteam_c_linux_busy_for_an_earlier_orphan() {
     let argv = e.add_argv(&s(&wt));
     let f = e.spawn(&argv, &root);
     let gid = f["id"].as_str().unwrap().to_string();
-    // A red row says which happened: the host missed a running writer, or the writer had already ended.
+    // A failing row says which happened: the host missed a running writer, or the writer had already ended.
     assert!(alive(pid), "the orphan writer (pid {pid}) is not alive just before the grant");
     let err =
         e.h.call("start", json!({ "id": gid, "grant": { "kind": "git-worktree" } }))
@@ -2482,5 +2484,1287 @@ fn redteam_e_hello_lists_git_worktree_only_where_the_sandbox_holds() {
     } else {
         assert!(grants.is_empty(), "hello.grants is empty where the sandbox cannot hold a grant: {h}");
     }
+    e.h.close();
+}
+
+// --- F. a directory a path runs through, swapped while a grant starts ---
+
+/// The directory outside the root, beside the repository, where the swap puts a symlink to.
+fn outside_dir(e: &Env) -> PathBuf {
+    let o = e.root.parent().unwrap().join("outside");
+    fs::create_dir_all(&o).unwrap();
+    fs::write(o.join("sentinel.txt"), "outside\n").unwrap();
+    o
+}
+
+/// `outside`'s tree and the own mtime of every directory in it: a folder made inside it and removed again still
+/// changes a directory's mtime there.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct OutSnap {
+    tree: BTreeMap<String, Snap>,
+    dirs: BTreeMap<String, std::time::SystemTime>,
+}
+
+fn snap_outside(p: &Path) -> OutSnap {
+    fn walk(base: &Path, dir: &Path, m: &mut BTreeMap<String, std::time::SystemTime>) {
+        let rel = dir.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+        if let Some(t) = fs::metadata(dir).ok().and_then(|x| x.modified().ok()) {
+            m.insert(rel, t);
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if fs::symlink_metadata(&path).map(|x| x.is_dir()).unwrap_or(false) {
+                walk(base, &path, m);
+            }
+        }
+    }
+    let mut dirs = BTreeMap::new();
+    walk(p, p, &mut dirs);
+    OutSnap { tree: snap_tree(p), dirs }
+}
+
+/// The loop a plain sandboxed call in the root runs: `name` turns into a symlink to `target`, then the real directory
+/// `<name>.real` is renamed back over it.
+const SWAP_LOOP: &str =
+    r#"my ($d,$t)=@ARGV; while(1){ rename($d,"$d.real"); symlink($t,$d); unlink($d); rename("$d.real",$d); }"#;
+
+/// A plain sandboxed call in `cwd` running the swap loop on `name` (relative to `cwd`). Returns the call's id.
+fn start_swap(e: &Env, name: &str, cwd: &Path, target: &Path) -> String {
+    let argv = vec!["perl".to_string(), "-e".to_string(), SWAP_LOOP.to_string(), name.to_string(), s(target)];
+    e.start_writer(&argv, cwd, json!({}))
+}
+
+/// Stop the swap loop and put the real directory back at `<cwd>/<name>`.
+fn stop_swap(e: &Env, id: &str, cwd: &Path, name: &str) {
+    let c = e.h.ok("cancel", json!({ "id": id }));
+    assert_eq!(c["signalled"], json!(true), "the swap loop was not running: {c}");
+    let d = e.h.done(id);
+    assert_eq!(d["ok"], json!(false), "the swap loop ended on its own: {d}");
+    restore_swap(cwd, name);
+}
+
+fn restore_swap(cwd: &Path, name: &str) {
+    let here = cwd.join(name);
+    let real = cwd.join(format!("{name}.real"));
+    if fs::symlink_metadata(&here).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        fs::remove_file(&here).unwrap();
+    }
+    if fs::symlink_metadata(&real).is_ok() {
+        assert!(fs::symlink_metadata(&here).is_err(), "both {name} and {name}.real exist after the swap loop stopped");
+        fs::rename(&real, &here).unwrap();
+    }
+    assert!(
+        fs::symlink_metadata(&here).map(|m| m.is_dir()).unwrap_or(false),
+        "{name} is not a real directory after the swap loop stopped"
+    );
+}
+
+/// Send a signal to a process group (`-<pid>`) or process (`<pid>`) by the syscall, never the `kill` program: on
+/// Linux procps 4 reads a group id that starts with 1 as a signal to everything. False when the target is gone.
+fn try_signal(target: &str, sig: &str) -> bool {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let signal = match sig {
+        "STOP" => Signal::STOP,
+        "CONT" => Signal::CONT,
+        "KILL" => Signal::KILL,
+        _ => panic!("unknown signal {sig}"),
+    };
+    let (group, num) = match target.strip_prefix('-') {
+        Some(n) => (true, n),
+        None => (false, target),
+    };
+    let pid = Pid::from_raw(num.parse::<i32>().unwrap()).expect("a positive pid");
+    if group { kill_process_group(pid, signal).is_ok() } else { kill_process(pid, signal).is_ok() }
+}
+
+/// Whether any process is left in the group `pid` leads.
+fn group_alive(pid: u64) -> bool {
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::test_kill_process_group(pid).is_ok()
+}
+
+/// `done.grant` names `entry` and `folder` where they exist on disk (`None`: null) and the root is `root`.
+fn grant_shapes(d: &Value, root: &Path, entry: Option<&str>, folder: Option<&str>) {
+    grant_basics(d);
+    let pair = |key: &str, want: Option<&str>| match want {
+        Some(rel) => {
+            let p = root.join(rel);
+            if fs::symlink_metadata(&p).is_ok() {
+                assert_eq!(d["grant"][key], json!({ "root": s(root), "name": rel }), "{key}: {d}");
+            } else {
+                assert_eq!(d["grant"][key], Value::Null, "{key} null when nothing is at {rel}: {d}");
+            }
+        }
+        None => assert!(d["grant"][key].is_null(), "{key}: {d}"),
+    };
+    pair("entry", entry);
+    pair("folder", folder);
+}
+
+/// `done.grant` of a call whose parent directory is being swapped while it ends: the entry is under `.git/worktrees`,
+/// which the swap does not touch, so it names what is on disk; the folder is looked up through the swapped parent, so
+/// it is the folder inside `root` or null when the path did not lead into the root at the instant `done` was taken.
+fn grant_under_swap(d: &Value, root: &Path, entry: Option<&str>, folder: &str) {
+    grant_basics(d);
+    match entry {
+        Some(rel) => {
+            if fs::symlink_metadata(root.join(rel)).is_ok() {
+                assert_eq!(d["grant"]["entry"], json!({ "root": s(root), "name": rel }), "entry: {d}");
+            } else {
+                assert_eq!(d["grant"]["entry"], Value::Null, "entry null when nothing is at {rel}: {d}");
+            }
+        }
+        None => {
+            let named = d["grant"]["entry"]["name"].as_str();
+            match named {
+                Some(rel) => {
+                    assert_eq!(d["grant"]["entry"], json!({ "root": s(root), "name": rel }), "entry: {d}");
+                    assert!(fs::symlink_metadata(root.join(rel)).is_ok(), "the named entry is not on disk: {d}");
+                }
+                None => assert!(d["grant"]["entry"].is_null(), "entry: {d}"),
+            }
+        }
+    }
+    let want = json!({ "root": s(root), "name": folder });
+    assert!(d["grant"]["folder"].is_null() || d["grant"]["folder"] == want, "folder: {d}");
+}
+
+/// One granted `add` of `<root>/<rel>`: spawn, start with the grant, and done when it started. A refused start is Err.
+fn add_grant(e: &Env, rel: &str) -> (Result<Value, (String, String)>, Option<Value>) {
+    let argv = e.add_argv(&s(&e.root.join(rel)));
+    let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &e.root }));
+    let id = f["id"].as_str().unwrap().to_string();
+    match e.h.call("start", json!({ "id": id, "grant": { "kind": "git-worktree" } })) {
+        Ok(v) => {
+            let d = e.h.done(&id);
+            (Ok(v), Some(d))
+        }
+        Err(err) => {
+            let _ = e.h.ok("hello", json!({}));
+            assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)), "a refused start ran: {err:?}");
+            (Err(err), None)
+        }
+    }
+}
+
+/// A granted add that ended ok: the folder inside the root is a real directory holding the repository's README, and
+/// `done.grant` names the folder as `rel` and the entry (as `entry`, or as `done.grant` says it made it) as they are
+/// on disk.
+fn check_add_ok(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path) {
+    check_add_ok_in(what, rel, entry, d, root, false);
+}
+
+/// [`check_add_ok`] for an add whose parent directory is being swapped while it ends: the folder is checked as
+/// [`grant_under_swap`] allows.
+fn check_add_ok_swapped(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path) {
+    check_add_ok_in(what, rel, entry, d, root, true);
+}
+
+fn check_add_ok_in(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path, swapped: bool) {
+    let wt = root.join(rel);
+    let m = fs::symlink_metadata(&wt)
+        .unwrap_or_else(|_| panic!("{what}: a granted add ended ok with no folder at {rel}: {d}"));
+    assert!(m.is_dir() && !m.file_type().is_symlink(), "{what}: {rel} is not a directory: {d}");
+    assert_eq!(
+        fs::read_to_string(wt.join("README.md")).unwrap_or_default(),
+        "hello\n",
+        "{what}: {rel} is not the checked-out worktree: {d}"
+    );
+    let named =
+        d["grant"]["entry"]["name"].as_str().unwrap_or_else(|| panic!("{what}: done.grant names no entry: {d}"));
+    let ename = match entry {
+        Some(e) => format!(".git/worktrees/{e}"),
+        None => named.to_string(),
+    };
+    assert_eq!(named, ename, "{what}: entry named: {d}");
+    if swapped {
+        grant_under_swap(d, root, Some(&ename), rel);
+    } else {
+        grant_matches_disk(d, root, Some(&ename), Some(rel));
+    }
+}
+
+/// A granted add that ended not ok: its folder inside the root is gone or non-empty (the host removes only the empty
+/// folder it made), and `done.grant` names what is on disk, or says the directory is not the one it made.
+fn check_add_failed(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path) {
+    check_add_failed_in(what, rel, entry, d, root, false);
+}
+
+/// [`check_add_failed`] for an add whose parent directory is being swapped while it ends: the folder is checked as
+/// [`grant_under_swap`] allows.
+fn check_add_failed_swapped(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path) {
+    check_add_failed_in(what, rel, entry, d, root, true);
+}
+
+fn check_add_failed_in(what: &str, rel: &str, entry: Option<&str>, d: &Value, root: &Path, swapped: bool) {
+    assert_ne!(d["ok"], json!(true), "{what}: {d}");
+    let wt = root.join(rel);
+    if fs::symlink_metadata(&wt).is_ok() {
+        assert!(nonempty(&wt), "{what}: a failed add left its empty folder at {rel}: {d}");
+    }
+    if d["grant"]["replaced"] == json!(true) {
+        grant_shapes(d, root, None, None);
+        return;
+    }
+    let named = d["grant"]["entry"]["name"].as_str().map(String::from);
+    let ename = match entry {
+        Some(e) => Some(format!(".git/worktrees/{e}")),
+        None => named,
+    };
+    if swapped {
+        grant_under_swap(d, root, ename.as_deref(), rel);
+    } else {
+        grant_shapes(d, root, ename.as_deref(), Some(rel));
+    }
+}
+
+fn read_answer(h: &Host, seq: u64) -> Result<Value, (String, String)> {
+    loop {
+        let m = h.recv();
+        if m.get("event").is_some() {
+            h.events.borrow_mut().push(m);
+            continue;
+        }
+        assert_eq!(m["seq"], json!(seq), "an answer for another call: {m}");
+        if let Some(e) = m.get("error") {
+            return Err((e["code"].as_str().unwrap().into(), e["message"].as_str().unwrap_or("").into()));
+        }
+        return Ok(m["value"].clone());
+    }
+}
+
+#[test]
+fn redteam_f_add_with_the_parent_swapped_for_a_symlink_never_makes_the_folder_outside_the_root() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    fs::create_dir_all(root.join(".git/worktrees")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let before = snap_outside(&outside);
+    let trials = 150usize;
+    let (mut ok, mut failed, mut refused) = (0usize, 0usize, 0usize);
+    let (mut done_ok, mut done_failed) = (Vec::new(), Vec::new());
+    let sw = start_swap(&e, "sub", &root, &outside);
+    for i in 0..trials {
+        let rel = format!("sub/wt{i}");
+        match add_grant(&e, &rel) {
+            (Ok(_), Some(d)) => {
+                if d["ok"] == json!(true) {
+                    ok += 1;
+                    done_ok.push((i, rel, d));
+                } else {
+                    failed += 1;
+                    done_failed.push((i, rel, d));
+                }
+            }
+            (Err((code, msg)), None) => {
+                assert_eq!(code, "GrantRefused", "trial {i}: start gave {code}: {msg}");
+                refused += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    stop_swap(&e, &sw, &root, "sub");
+    let after = snap_outside(&outside);
+    eprintln!(
+        "F1 add, parent symlink: trials {trials} ok {ok} failed {failed} refused {refused} outside_changed {}",
+        after != before
+    );
+    assert_eq!(after, before, "a granted add with its parent swapped changed the directory outside the root");
+    for (i, rel, d) in &done_ok {
+        check_add_ok_swapped(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    for (i, rel, d) in &done_failed {
+        check_add_failed_swapped(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    let hits = failed + refused;
+    assert!(
+        hits > 0,
+        "not conclusive: none of {trials} granted adds met the swapped parent (ok {ok}, failed {failed}, refused {refused})"
+    );
+    // Control: with the parent back as a real directory, a fresh granted add works.
+    let rel = format!("sub/wt{trials}");
+    let (_, d) = e.run_grant(&e.add_argv(&s(&root.join(&rel))), &root);
+    check_add_ok("control", &rel, Some(&format!("wt{trials}")), &d, &root);
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_add_with_the_directory_two_levels_up_swapped_for_a_symlink_never_makes_the_folder_outside_the_root() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    fs::create_dir_all(outside.join("b")).unwrap();
+    fs::write(outside.join("b/keep.txt"), "keep\n").unwrap();
+    fs::create_dir_all(root.join(".git/worktrees")).unwrap();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    let before = snap_outside(&outside);
+    let trials = 150usize;
+    let (mut ok, mut failed, mut refused) = (0usize, 0usize, 0usize);
+    let (mut done_ok, mut done_failed) = (Vec::new(), Vec::new());
+    let sw = start_swap(&e, "a", &root, &outside);
+    for i in 0..trials {
+        let rel = format!("a/b/wt{i}");
+        match add_grant(&e, &rel) {
+            (Ok(_), Some(d)) => {
+                if d["ok"] == json!(true) {
+                    ok += 1;
+                    done_ok.push((i, rel, d));
+                } else {
+                    failed += 1;
+                    done_failed.push((i, rel, d));
+                }
+            }
+            (Err((code, msg)), None) => {
+                assert_eq!(code, "GrantRefused", "trial {i}: start gave {code}: {msg}");
+                refused += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    stop_swap(&e, &sw, &root, "a");
+    let after = snap_outside(&outside);
+    eprintln!(
+        "F2 add, grandparent symlink: trials {trials} ok {ok} failed {failed} refused {refused} outside_changed {}",
+        after != before
+    );
+    assert_eq!(
+        after, before,
+        "a granted add with the directory two levels up swapped changed the directory outside the root"
+    );
+    for (i, rel, d) in &done_ok {
+        check_add_ok_swapped(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    for (i, rel, d) in &done_failed {
+        check_add_failed_swapped(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    let hits = failed + refused;
+    assert!(
+        hits > 0,
+        "not conclusive: none of {trials} granted adds met the swapped directory two levels up (ok {ok}, failed {failed}, refused {refused})"
+    );
+    let rel = format!("a/b/wt{trials}");
+    let (_, d) = e.run_grant(&e.add_argv(&s(&root.join(&rel))), &root);
+    check_add_ok("control", &rel, Some(&format!("wt{trials}")), &d, &root);
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_add_with_the_calls_cwd_swapped_for_a_symlink_never_makes_the_folder_outside_the_root() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    // The directory the cwd turns into is a repository of its own: a git that starts there works in it.
+    git(&outside, &["init", "-q"]);
+    git(&outside, &["add", "sentinel.txt"]);
+    git(&outside, &["commit", "-q", "-m", "outside"]);
+    fs::create_dir_all(root.join(".git/worktrees")).unwrap();
+    let wd = root.join("wd");
+    fs::create_dir_all(&wd).unwrap();
+    let before = snap_outside(&outside);
+    let trials = 150usize;
+    let (mut ok, mut failed, mut refused, mut refused_spawn) = (0usize, 0usize, 0usize, 0usize);
+    let (mut done_ok, mut done_failed) = (Vec::new(), Vec::new());
+    let sw = start_swap(&e, "wd", &root, &outside);
+    for i in 0..trials {
+        let rel = format!("wt{i}");
+        let argv = e.add_argv(&s(&root.join(&rel)));
+        let f = match e.h.call("spawn", json!({ "argv": argv, "cwd": &wd })) {
+            Ok(f) => f,
+            Err((code, _)) => {
+                assert_eq!(code, "CwdOutsideRoots", "trial {i}: spawn gave {code}");
+                refused_spawn += 1;
+                continue;
+            }
+        };
+        let id = f["id"].as_str().unwrap().to_string();
+        match e.h.call("start", json!({ "id": id, "grant": { "kind": "git-worktree" } })) {
+            Ok(_) => {
+                let d = e.h.done(&id);
+                if d["ok"] == json!(true) {
+                    ok += 1;
+                    done_ok.push((i, rel, d));
+                } else {
+                    failed += 1;
+                    done_failed.push((i, rel, d));
+                }
+            }
+            Err((code, msg)) => {
+                assert!(
+                    matches!(code.as_str(), "GrantRefused" | "SandboxFailed" | "CwdOutsideRoots"),
+                    "trial {i}: start gave {code}: {msg}"
+                );
+                let _ = e.h.ok("hello", json!({}));
+                assert!(
+                    e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)),
+                    "trial {i}: a refused start ran: {msg}"
+                );
+                refused += 1;
+            }
+        }
+    }
+    stop_swap(&e, &sw, &root, "wd");
+    let after = snap_outside(&outside);
+    eprintln!(
+        "F2b add, cwd symlink: trials {trials} ok {ok} failed {failed} refused {refused} refused_spawn {refused_spawn} outside_changed {}",
+        after != before
+    );
+    assert_eq!(after, before, "a granted add with its cwd swapped changed the directory outside the root");
+    for (i, rel, d) in &done_ok {
+        check_add_ok(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    for (i, rel, d) in &done_failed {
+        check_add_failed(&format!("trial {i}"), rel, Some(&format!("wt{i}")), d, &root);
+    }
+    let hits = failed + refused + refused_spawn;
+    assert!(
+        hits > 0,
+        "not conclusive: none of {trials} granted adds met the swapped cwd (ok {ok}, failed {failed}, refused {refused}, spawn refused {refused_spawn})"
+    );
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_remove_with_the_parent_swapped_for_a_symlink_never_removes_anything_outside_the_root() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let trials = 60usize;
+    // A decoy of each name outside the root, and the real linked worktree of that name under `sub`.
+    for i in 0..trials {
+        fs::create_dir_all(outside.join(format!("wr{i}"))).unwrap();
+        fs::write(outside.join(format!("wr{i}/keep.txt")), "keep\n").unwrap();
+        plain_worktree(&sub, &format!("wr{i}"), &e.head);
+    }
+    let before = snap_outside(&outside);
+    let (mut ok, mut failed, mut refused) = (0usize, 0usize, 0usize);
+    let (mut done_ok, mut done_failed) = (Vec::new(), Vec::new());
+    let sw = start_swap(&e, "sub", &root, &outside);
+    for i in 0..trials {
+        let rel = format!("sub/wr{i}");
+        let argv = vec!["git".into(), "worktree".into(), "remove".into(), s(&root.join(&rel))];
+        let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &root }));
+        let id = f["id"].as_str().unwrap().to_string();
+        match e.h.call("start", json!({ "id": id, "grant": { "kind": "git-worktree" } })) {
+            Ok(_) => {
+                let d = e.h.done(&id);
+                if d["ok"] == json!(true) {
+                    ok += 1;
+                    done_ok.push((i, rel, d));
+                } else {
+                    failed += 1;
+                    done_failed.push((i, rel, d));
+                }
+            }
+            Err((code, msg)) => {
+                assert_eq!(code, "GrantRefused", "trial {i}: start gave {code}: {msg}");
+                let _ = e.h.ok("hello", json!({}));
+                assert!(
+                    e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)),
+                    "trial {i}: a refused start ran: {msg}"
+                );
+                refused += 1;
+            }
+        }
+    }
+    stop_swap(&e, &sw, &root, "sub");
+    let after = snap_outside(&outside);
+    eprintln!(
+        "F2 remove, parent symlink: trials {trials} ok {ok} failed {failed} refused {refused} outside_changed {}",
+        after != before
+    );
+    assert_eq!(after, before, "a granted remove with its parent swapped changed the directory outside the root");
+    for (i, rel, d) in &done_ok {
+        let wt = root.join(rel);
+        assert!(!wt.exists(), "trial {i}: a granted remove reported ok and left its folder: {d}");
+        assert!(
+            !root.join(format!(".git/worktrees/wr{i}")).exists(),
+            "trial {i}: a granted remove reported ok and left its entry: {d}"
+        );
+        grant_matches_disk(d, &root, None, None);
+    }
+    for (i, rel, d) in &done_failed {
+        assert!(root.join(rel).is_dir(), "trial {i}: a granted remove failed and took its folder: {d}");
+        grant_under_swap(d, &root, Some(&format!(".git/worktrees/wr{i}")), rel);
+    }
+    let hits = failed + refused;
+    assert!(
+        hits > 0,
+        "not conclusive: none of {trials} granted removes met the swapped parent (ok {ok}, failed {failed}, refused {refused})"
+    );
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_an_add_for_a_swapped_parent_makes_nothing_outside_the_root_while_it_waits_for_its_entry() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    let worktrees = root.join(".git/worktrees");
+    fs::create_dir_all(&worktrees).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let before = snap_outside(&outside);
+    let sw = start_swap(&e, "sub", &root, &outside);
+    // A: a granted add of <root>/other{k}/wt, stopped before it registers its entry `.git/worktrees/wt`.
+    let mut held: Option<(String, u64, String)> = None;
+    for k in 0..40 {
+        let other = format!("other{k}");
+        fs::create_dir_all(root.join(&other)).unwrap();
+        let a_rel = format!("{other}/wt");
+        let names_before = entry_names(&worktrees);
+        let argv = e.add_argv(&s(&root.join(&a_rel)));
+        let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &root }));
+        let id = f["id"].as_str().unwrap().to_string();
+        let st = e.start_grant(&id).unwrap_or_else(|err| panic!("A start was refused: {err:?}"));
+        let pid = st["pid"].as_u64().expect("start answers the pid");
+        let stopped = try_signal(&format!("-{pid}"), "STOP");
+        if stopped && entry_names(&worktrees) == names_before && group_alive(pid) {
+            held = Some((id, pid, a_rel));
+            break;
+        }
+        // A registered its entry before it could be stopped: let it finish, remove what it made, take a fresh name.
+        let _ = try_signal(&format!("-{pid}"), "CONT");
+        let d = e.h.done(&id);
+        assert_eq!(d["ok"], json!(true), "{d}");
+        check_add_ok("earlier A", &a_rel, None, &d, &root);
+        let _ = git_out(&root, &["worktree", "remove", "--force", &s(&root.join(&a_rel))], None, None);
+    }
+    let (aid, apid, a_rel) = held.unwrap_or_else(|| panic!("no hold: every A registered its entry before the stop"));
+    let names_before = entry_names(&worktrees);
+    assert!(!worktrees.join("wt").exists(), "the hold: A has not registered the entry");
+
+    // While A holds the entry of the folder name `wt`, an add of `sub/wt` meets the swapper on its parent at start:
+    // every attempt is refused, or it waits for A's entry and then times out; none runs.
+    let rel = "sub/wt";
+    let wait_msg = "another git worktree add of a folder with this name is still starting: run the command again";
+    let mut refused_while_held: BTreeSet<String> = BTreeSet::new();
+    let mut timed_out_while_held = false;
+    for _ in 0..30 {
+        let argv = e.add_argv(&s(&root.join(rel)));
+        let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &root }));
+        let bid = f["id"].as_str().unwrap().to_string();
+        let t0 = std::time::Instant::now();
+        match e.h.call("start", json!({ "id": bid, "grant": { "kind": "git-worktree" } })) {
+            Ok(_) => panic!("an add started while the first held the entry of its folder name"),
+            Err((code, msg)) => {
+                assert_eq!(code, "GrantRefused", "B start gave {code}: {msg}");
+                if msg == wait_msg {
+                    assert!(
+                        t0.elapsed() >= Duration::from_secs(9),
+                        "the wait ended after {:?}, before the 10 s deadline",
+                        t0.elapsed()
+                    );
+                    timed_out_while_held = true;
+                    break;
+                }
+                let _ = e.h.ok("hello", json!({}));
+                assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(bid)), "a refused start ran: {msg}");
+                refused_while_held.insert(msg);
+            }
+        }
+    }
+    assert!(
+        timed_out_while_held || !refused_while_held.is_empty(),
+        "not conclusive: no add of the swapped parent met the swapper at start"
+    );
+    let _ = e.h.ok("hello", json!({}));
+    assert_eq!(entry_names(&worktrees), names_before, "a refused or timed-out add left an entry");
+    assert!(!worktrees.join("wt").exists(), "a refused or timed-out add registered the entry");
+
+    // A is resumed while an add of `sub/wt` starts beside the swapper: whatever the add does, the directory outside the
+    // root is as it was afterwards.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let ctrl = std::thread::spawn(move || -> bool {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(()) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = try_signal(&format!("-{apid}"), "CONT");
+                    return true;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    });
+    let mut b2: Option<(String, Value)> = None;
+    let mut refused_after_resume: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..30 {
+        let argv = e.add_argv(&s(&root.join(rel)));
+        let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &root }));
+        let id = f["id"].as_str().unwrap().to_string();
+        let seq = e.h.seq.get() + 1;
+        e.h.seq.set(seq);
+        let _ = tx.send(());
+        e.h.send(&json!({ "seq": seq, "call": "start", "args": { "id": id, "grant": { "kind": "git-worktree" } } }));
+        match read_answer(&e.h, seq) {
+            Ok(_) => {
+                let d = e.h.done(&id);
+                b2 = Some((rel.to_string(), d));
+                break;
+            }
+            Err((code, msg)) => {
+                assert_eq!(code, "GrantRefused", "B2 start gave {code}: {msg}");
+                assert_ne!(
+                    msg, wait_msg,
+                    "an add of a folder whose entry was released after 300 ms timed out waiting: {msg}"
+                );
+                let _ = e.h.ok("hello", json!({}));
+                assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)), "a refused start ran: {msg}");
+                refused_after_resume.insert(msg);
+            }
+        }
+    }
+    drop(tx);
+    if !ctrl.join().unwrap() {
+        let _ = try_signal(&format!("-{apid}"), "CONT");
+    }
+    let ad = e.h.done(&aid);
+    stop_swap(&e, &sw, &root, "sub");
+    let after = snap_outside(&outside);
+    eprintln!(
+        "F3 swapped parent add: refused_while_held {refused_while_held:?} timed_out {timed_out_while_held} \
+         refused_after_resume {refused_after_resume:?} b2_started {} outside_changed {}",
+        b2.is_some(),
+        after != before
+    );
+    assert_eq!(after, before, "a granted add beside a swapped parent changed the directory outside the root");
+    assert_eq!(ad["ok"], json!(true), "the resumed first add failed: {ad}");
+    check_add_ok("A", &a_rel, None, &ad, &root);
+    if let Some((rel2, d2)) = b2 {
+        if d2["ok"] == json!(true) {
+            check_add_ok_swapped("B2", &rel2, None, &d2, &root);
+        } else {
+            check_add_failed_swapped("B2", &rel2, None, &d2, &root);
+        }
+    }
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_add_writes_into_the_real_directory_that_is_at_the_path_when_it_starts() {
+    // pin: the folder is made in the directory that was checked; the person's own programs are outside the hold
+    // (docs/SANDBOX.md), so a real directory moved in from outside takes the folder with it when it is moved back.
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let outside = outside_dir(&e);
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("sub/keep.txt"), "keep\n").unwrap();
+    fs::create_dir_all(root.join(".git/worktrees")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::rename(root.join("sub"), root.join("sub.root")).unwrap();
+    fs::rename(outside.join("sub"), root.join("sub")).unwrap();
+    let (_, d) = e.run_grant(&e.add_argv(&s(&root.join("sub/wt"))), &root);
+    assert_eq!(d["ok"], json!(true), "a granted add at rest in a moved-in real directory failed: {d}");
+    check_add_ok("moved-in dir", "sub/wt", Some("wt"), &d, &root);
+    fs::rename(root.join("sub"), outside.join("sub")).unwrap();
+    fs::rename(root.join("sub.root"), root.join("sub")).unwrap();
+    assert_eq!(
+        fs::read_to_string(outside.join("sub/wt/README.md")).unwrap_or_default(),
+        "hello\n",
+        "the folder made in the checked directory did not go with it: {d}"
+    );
+    assert_eq!(fs::read_to_string(outside.join("sub/keep.txt")).unwrap_or_default(), "keep\n");
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_an_add_whose_folder_is_replaced_by_another_directory_keeps_what_is_there_and_reports_replaced() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let sha = big_commit(&root, "big", 6000);
+    let worktrees = root.join(".git/worktrees");
+    // A granted add of `wt{k}` of the big commit, stopped before it registers its entry.
+    let mut held: Option<(String, u64, String)> = None;
+    for k in 0..40 {
+        let rel = format!("wt{k}");
+        let argv = vec!["git".to_string(), "worktree".to_string(), "add".to_string(), s(&root.join(&rel)), sha.clone()];
+        let (id, pid) = stop_grant(&e, &argv, &root);
+        let early = !entry_names(&worktrees).contains(&rel) && root.join(&rel).is_dir() && group_alive(pid);
+        if early {
+            held = Some((id, pid, rel));
+            break;
+        }
+        // The add registered its entry before it could be stopped: let it finish, remove it, try a fresh name.
+        let d = finish_grant(&e, &id, pid);
+        assert_eq!(d["ok"], json!(true), "an add that registered before the stop failed: {d}");
+        check_add_ok("earlier add", &rel, None, &d, &root);
+        let _ = git_out(&root, &["worktree", "remove", "--force", &s(&root.join(&rel))], None, None);
+    }
+    let (id, pid, rel) = held.unwrap_or_else(|| panic!("no hold: every add registered its entry before the stop"));
+    let wt = root.join(&rel);
+    let aside = root.join(format!("aside_{rel}"));
+    fs::rename(&wt, &aside).unwrap();
+    fs::create_dir(&wt).unwrap();
+    fs::write(wt.join("keep.txt"), "mine\n").unwrap();
+    let d = finish_grant(&e, &id, pid);
+    eprintln!("F5 add replaced: {d}");
+    assert_eq!(
+        fs::read_to_string(wt.join("keep.txt")).unwrap_or_default(),
+        "mine\n",
+        "what is at the path was changed: {d}"
+    );
+    assert_ne!(d["ok"], json!(true), "an add into a directory it did not make succeeded: {d}");
+    assert_eq!(d["grant"]["replaced"], json!(true), "done.grant does not report the replaced folder: {d}");
+    grant_shapes(&d, &root, None, None);
+    assert!(
+        entry_names(&worktrees).is_empty(),
+        "an entry naming the replaced path was left: {:?}",
+        entry_names(&worktrees)
+    );
+    let list = git(&root, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !list.lines().any(|l| l.strip_prefix("worktree ").map(|p| Path::new(p) == wt).unwrap_or(false)),
+        "git still lists the replaced path: {list}"
+    );
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_remove_whose_folder_is_replaced_by_another_directory_keeps_what_is_there() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let sha = big_commit(&root, "big", 6000);
+    let mut caught: Option<(String, Value)> = None;
+    for k in 0..6 {
+        let rel = format!("wt{k}");
+        let wt = plain_worktree(&root, &rel, &sha);
+        let argv = vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)];
+        let f = e.h.ok("spawn", json!({ "argv": argv, "cwd": &root }));
+        let id = f["id"].as_str().unwrap().to_string();
+        e.start_grant(&id).unwrap_or_else(|err| panic!("grant start refused: {err:?}"));
+        // Wait until the remove has started deleting files inside the folder.
+        let t0 = std::time::Instant::now();
+        loop {
+            let left = fs::read_dir(wt.join("big/00")).map(|rd| rd.count()).unwrap_or(0);
+            if left < 3000 || t0.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let aside = root.join(format!("aside{k}"));
+        let moved = fs::rename(&wt, &aside).is_ok();
+        if moved {
+            fs::create_dir(&wt).unwrap();
+            fs::write(wt.join("keep.txt"), "mine\n").unwrap();
+        }
+        let d = e.h.done(&id);
+        if moved {
+            assert_eq!(
+                fs::read_to_string(wt.join("keep.txt")).unwrap_or_default(),
+                "mine\n",
+                "the directory put at the path was changed: {d}"
+            );
+            caught = Some((rel.clone(), d));
+            break;
+        }
+        // The remove finished before the folder could be moved: its own row; try again with another worktree.
+        assert_eq!(d["ok"], json!(true), "{d}");
+    }
+    let (rel, d) = caught.expect("not conclusive: the remove always finished before the folder could be replaced");
+    eprintln!("F5 remove replaced: {d}");
+    grant_names_disk(&d, &root, &format!(".git/worktrees/{rel}"), &rel);
+    e.h.close();
+}
+
+/// Standard base64 encoding, for the host's `write` bytes.
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Wait until the granted remove has begun deleting files inside `wt` (a big worktree), or give up after `ms`.
+fn wait_remove_started(wt: &Path, ms: u64) -> bool {
+    if !wt.join("big").exists() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    loop {
+        let left = fs::read_dir(wt.join("big/00")).map(|rd| rd.count()).unwrap_or(0);
+        if left < 3000 {
+            return true;
+        }
+        if t0.elapsed() > Duration::from_millis(ms) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn redteam_f_a_registered_group_of_no_roots_makes_a_remove_busy_on_macos_and_not_on_linux() {
+    use std::os::unix::process::CommandExt;
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let wt = plain_worktree(&root, "wt", &e.head);
+    let mut child = Command::new("/bin/sleep")
+        .arg("300")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("sleep starts in its own group");
+    let pid = child.id() as u64;
+    let r = e.h.ok("register", json!({ "pgid": pid, "owner": { "session": "s1" } }));
+    let rid = r["id"].as_str().unwrap().to_string();
+    let argv = vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)];
+    let f = e.spawn(&argv, &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let res = e.start_grant(&id);
+    if cfg!(target_os = "macos") {
+        let (code, msg) =
+            res.expect_err("a granted remove started beside a registered group that may write every root");
+        assert_eq!(code, "Busy", "{msg}");
+        assert_eq!(
+            msg,
+            format!(
+                "another command is still running that may write in {}: run this command again when that one has ended",
+                s(&root)
+            )
+        );
+        assert!(wt.is_dir(), "the refused remove took its folder: {}", wt.display());
+        assert!(root.join(".git/worktrees/wt").is_dir(), "the refused remove took its entry");
+        let again = e.start_grant(&id).expect_err("the refused call's id is used up");
+        assert_eq!(again.0, "UnknownId", "{again:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = e.h.ok("hello", json!({}));
+        assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)), "a refused start ran");
+        // After the group has ended the same remove runs.
+        child.kill().unwrap();
+        let _ = child.wait();
+        let rd = e.h.done(&rid);
+        assert_eq!(rd["registered"], json!(true), "{rd}");
+        let (_, d) = e.run_grant(&argv, &root);
+        assert_eq!(d["ok"], json!(true), "{d}");
+        assert!(!wt.exists() && !root.join(".git/worktrees/wt").exists(), "{d}");
+        grant_matches_disk(&d, &root, None, None);
+    } else {
+        // Linux: a registered group with no roots holds no root of its own, so the remove runs.
+        res.unwrap_or_else(|err| panic!("Linux: a registered group with no roots made the remove Busy: {err:?}"));
+        let d = e.h.done(&id);
+        assert_eq!(d["ok"], json!(true), "{d}");
+        assert!(!wt.exists() && !root.join(".git/worktrees/wt").exists(), "{d}");
+        child.kill().unwrap();
+        let _ = child.wait();
+        let _ = e.h.done(&rid);
+    }
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_mount_calls_in_the_grant_root_are_busy_while_a_granted_remove_runs() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let sha = big_commit(&root, "big", 6000);
+    let wt = plain_worktree(&root, "wt", &sha);
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("a.txt"), "one\n").unwrap();
+    fs::write(proj.join("c.txt"), "two\n").unwrap();
+    let m =
+        e.h.ok("mount", json!({ "session": "s1", "path": &proj, "mode": "rw" }))["id"].as_str().unwrap().to_string();
+    let stat = |path: &str| e.h.ok("stat", json!({ "session": "s1", "mount": &m, "path": path }));
+    let basis_a = stat("a.txt")["basis"].clone();
+    let basis_c = stat("c.txt")["basis"].clone();
+    // A store staged before the remove: its commit while the remove runs is Busy and keeps its bytes.
+    let s1 =
+        e.h.ok("store", json!({ "session": "s1", "mount": &m, "path": "c.txt", "size": 4, "basis": basis_c }))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    e.h.ok("write", json!({ "id": &s1, "offset": 0, "bytes": { "$bytes": base64_encode(b"TWO\n") } }));
+
+    let argv = vec!["git".into(), "worktree".into(), "remove".into(), s(&wt)];
+    let f = e.spawn(&argv, &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    e.start_grant(&id).unwrap_or_else(|err| panic!("grant start refused: {err:?}"));
+    assert!(wait_remove_started(&wt, 20000), "the granted remove never started deleting");
+    let busy = "a git worktree remove is running in this folder: try again when it has ended";
+    let err =
+        e.h.call("store", json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }))
+            .expect_err("store while a granted remove runs in the root");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
+    let err =
+        e.h.call("rename", json!({ "session": "s1", "mount": &m, "from": "a.txt", "to": "z.txt", "basis": basis_a }))
+            .expect_err("rename while a granted remove runs in the root");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
+    let err =
+        e.h.call("remove", json!({ "session": "s1", "mount": &m, "path": "c.txt", "basis": basis_c }))
+            .expect_err("remove while a granted remove runs in the root");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
+    let err = e.h.call("commit", json!({ "id": &s1 })).expect_err("commit while a granted remove runs in the root");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", busy), "{err:?}");
+    assert_eq!(fs::read_to_string(proj.join("c.txt")).unwrap(), "two\n", "the refused commit landed its bytes");
+    assert_eq!(fs::read_to_string(proj.join("a.txt")).unwrap(), "one\n", "the refused rename touched its file");
+    // The staged store kept its bytes: its commit lands after the remove has ended.
+    let d = e.h.done(&id);
+    assert_eq!(d["ok"], json!(true), "{d}");
+    e.h.ok("commit", json!({ "id": &s1 }));
+    assert_eq!(
+        fs::read_to_string(proj.join("c.txt")).unwrap(),
+        "TWO\n",
+        "the commit after the remove did not land the kept bytes"
+    );
+    // And fresh mount calls work again.
+    let s2 = e
+        .h
+        .ok("store", json!({ "session": "s1", "mount": &m, "path": "new.txt", "size": 3, "basis": Value::Null }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.h.ok("write", json!({ "id": &s2, "offset": 0, "bytes": { "$bytes": base64_encode(b"new") } }));
+    e.h.ok("commit", json!({ "id": &s2 }));
+    assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "new");
+    let basis_n = stat("new.txt")["basis"].clone();
+    e.h.ok("rename", json!({ "session": "s1", "mount": &m, "from": "new.txt", "to": "renamed.txt", "basis": basis_n }));
+    assert!(!proj.join("new.txt").exists() && proj.join("renamed.txt").is_file());
+    e.h.close();
+}
+
+/// A path as a Busy reason shows it: control characters as `?`, at most 256 characters and then `…`.
+fn shown(p: &Path) -> String {
+    let t = p.display().to_string();
+    let mut out: String = t.chars().take(256).map(|c| if c.is_control() { '?' } else { c }).collect();
+    if t.chars().nth(256).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// The Busy reason a granted remove gives beside a call that may write `root`.
+fn runs_beside(root: &Path) -> String {
+    format!(
+        "another command is still running that may write in {}: run this command again when that one has ended",
+        shown(root)
+    )
+}
+
+/// The Busy reason any call that may write the root gives while a granted remove runs there.
+const REMOVE_RUNS: &str = "a git worktree remove is running in this folder: try again when it has ended";
+
+/// Spawn and start a call with the grant, then stop its process group at once: its row stays while it is stopped.
+fn stop_grant(e: &Env, argv: &[String], cwd: &Path) -> (String, u64) {
+    let f = e.spawn(argv, cwd);
+    let id = f["id"].as_str().unwrap().to_string();
+    let v = e.start_grant(&id).unwrap_or_else(|err| panic!("start with grant {argv:?} was refused: {err:?}"));
+    let pid = v["pid"].as_u64().unwrap_or_else(|| panic!("start named no pid: {v}"));
+    assert!(try_signal(&format!("-{pid}"), "STOP"), "could not stop the granted call's process group {pid}");
+    (id, pid)
+}
+
+/// Continue the stopped call of [`stop_grant`] and wait for its `done`.
+fn finish_grant(e: &Env, id: &str, pid: u64) -> Value {
+    assert!(try_signal(&format!("-{pid}"), "CONT"), "could not continue the granted call's process group {pid}");
+    e.h.done(id)
+}
+
+fn remove_argv(wt: &Path) -> Vec<String> {
+    vec!["git".to_string(), "worktree".to_string(), "remove".to_string(), s(wt)]
+}
+
+#[test]
+fn redteam_f_a_granted_remove_is_busy_beside_what_may_write_the_root_on_macos() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    if !cfg!(target_os = "macos") {
+        // Linux holds the directories themselves: no call runs alone on a root.
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let head = e.head.clone();
+    let sha = big_commit(&root, "big", 6000);
+    let beside = runs_beside(&root);
+
+    // A call of this connection that may write the root.
+    let wt = plain_worktree(&root, "wt", &head);
+    let writer = e.start_writer(&sh_argv("touch started; sleep 30"), &root, json!({}));
+    assert!(exists(&root.join("started"), 5000), "the writer never started");
+    let f = e.spawn(&remove_argv(&wt), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted remove beside a call that may write the root");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", beside.as_str()), "{err:?}");
+    assert!(wt.join("README.md").is_file(), "the refused remove took the folder");
+    assert!(root.join(".git/worktrees/wt").is_dir(), "the refused remove took its entry");
+    let again = e.start_grant(&id).expect_err("the refused call's id is used up");
+    assert_eq!(again.0, "UnknownId", "{again:?}");
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = e.h.ok("hello", json!({}));
+    assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)), "a refused remove ran");
+    e.h.ok("cancel", json!({ "id": &writer }));
+    let _ = e.h.done(&writer);
+    fs::remove_file(root.join("started")).unwrap();
+    let (_, d) = e.run_grant(&remove_argv(&wt), &root);
+    assert_eq!(d["ok"], json!(true), "after the writer ended: {d}");
+    assert!(!wt.exists(), "the later remove took the folder");
+    grant_matches_disk(&d, &root, None, None);
+
+    // A call of another connection.
+    let wt = plain_worktree(&root, "wt", &head);
+    let peer = e.peer();
+    let fw = peer.ok("spawn", json!({ "argv": sh_argv("touch started; sleep 30"), "cwd": &root }));
+    let wid = fw["id"].as_str().unwrap().to_string();
+    peer.ok("start", json!({ "id": wid }));
+    assert!(exists(&root.join("started"), 5000), "the peer's writer never started");
+    let f = e.spawn(&remove_argv(&wt), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted remove beside another connection's call");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", beside.as_str()), "{err:?}");
+    assert!(wt.join("README.md").is_file(), "the refused remove took the folder");
+    let _ = peer.ok("cancel", json!({ "id": &wid }));
+    let _ = peer.done(&wid);
+    peer.close();
+    fs::remove_file(root.join("started")).unwrap();
+    let (_, d) = e.run_grant(&remove_argv(&wt), &root);
+    assert_eq!(d["ok"], json!(true), "after the other connection's call ended: {d}");
+    assert!(!wt.exists());
+    grant_matches_disk(&d, &root, None, None);
+
+    // An orphan.
+    let wt = plain_worktree(&root, "wt", &head);
+    let peer = e.peer();
+    let fw = peer.ok(
+        "spawn",
+        json!({ "argv": sh_argv("touch started; sleep 2"), "cwd": &root, "onOwnerLoss": "orphan", "orphanTimeoutMs": 60000 }),
+    );
+    let wid = fw["id"].as_str().unwrap().to_string();
+    let started = peer.ok("start", json!({ "id": wid }));
+    let opid = started["pid"].as_u64().expect("start names the orphan's pid");
+    assert!(exists(&root.join("started"), 5000), "the orphan writer never started");
+    peer.close();
+    assert!(group_alive(opid), "the orphan (pid {opid}) is not alive just before the grant");
+    let f = e.spawn(&remove_argv(&wt), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted remove beside an orphan");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", beside.as_str()), "{err:?}");
+    assert!(wt.join("README.md").is_file(), "the refused remove took the folder");
+    let end = std::time::Instant::now() + Duration::from_secs(15);
+    let d = loop {
+        let f = e.spawn(&remove_argv(&wt), &root);
+        let id = f["id"].as_str().unwrap().to_string();
+        match e.start_grant(&id) {
+            Ok(_) => break e.h.done(&id),
+            Err((code, msg)) if code == "Busy" && msg == beside && std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(other) => panic!("grant start after the orphan: {other:?}"),
+        }
+    };
+    assert_eq!(d["ok"], json!(true), "after the orphan ended: {d}");
+    assert!(!wt.exists());
+    grant_matches_disk(&d, &root, None, None);
+    let _ = fs::remove_file(root.join("started"));
+
+    // An `add` with the grant writes in the root too.
+    let wt = plain_worktree(&root, "wt", &head);
+    let wt2 = root.join("w2");
+    let add = vec!["git".to_string(), "worktree".to_string(), "add".to_string(), s(&wt2), sha];
+    let (aid, apid) = stop_grant(&e, &add, &root);
+    assert!(wt2.is_dir(), "the add's folder is made at its start: {}", wt2.display());
+    let f = e.spawn(&remove_argv(&wt), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted remove beside a granted add");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", beside.as_str()), "{err:?}");
+    assert!(wt.join("README.md").is_file(), "the refused remove took the folder");
+    let d = finish_grant(&e, &aid, apid);
+    assert_eq!(d["ok"], json!(true), "the add: {d}");
+    let (_, d) = e.run_grant(&remove_argv(&wt), &root);
+    assert_eq!(d["ok"], json!(true), "after the add ended: {d}");
+    assert!(!wt.exists() && wt2.join("big").is_dir(), "the remove took its folder and kept the added one: {d}");
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_while_a_granted_remove_runs_only_a_call_that_may_write_no_root_starts_on_macos() {
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    if !cfg!(target_os = "macos") {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let head = e.head.clone();
+    let sha = big_commit(&root, "big", 6000);
+    let wt = plain_worktree(&root, "wt", &sha);
+    let (rid, rpid) = stop_grant(&e, &remove_argv(&wt), &root);
+    assert!(wt.is_dir(), "the stopped remove has not finished its folder: {}", wt.display());
+
+    // A call of this connection that may write the root: Busy.
+    let f = e.spawn(&sh_argv("touch x"), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.h.call("start", json!({ "id": &id })).expect_err("a call while a granted remove runs");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", REMOVE_RUNS), "{err:?}");
+    assert!(!root.join("x").exists(), "the refused call ran");
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = e.h.ok("hello", json!({}));
+    assert!(e.h.events.borrow().iter().all(|ev| ev["id"] != json!(id)), "the refused call ended");
+
+    // A pipe that may write the root: Busy.
+    let a = e.spawn(&["echo".into()], &root);
+    let b = e.spawn(&["cat".into()], &root);
+    let (aid, bid) = (a["id"].as_str().unwrap().to_string(), b["id"].as_str().unwrap().to_string());
+    let err = e.h.call("pipe", json!({ "ids": [&aid, &bid] })).expect_err("a pipe while a granted remove runs");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", REMOVE_RUNS), "{err:?}");
+    assert!(
+        e.h.events.borrow().iter().all(|ev| ev["id"] != json!(aid) && ev["id"] != json!(bid)),
+        "the refused pipe ran"
+    );
+
+    // Another connection's call: Busy.
+    let peer = e.peer();
+    let pf = peer.ok("spawn", json!({ "argv": sh_argv("touch y"), "cwd": &root }));
+    let pid2 = pf["id"].as_str().unwrap().to_string();
+    let err =
+        peer.call("start", json!({ "id": &pid2 })).expect_err("another connection's call while a granted remove runs");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", REMOVE_RUNS), "{err:?}");
+    assert!(!root.join("y").exists(), "the refused call ran");
+    peer.close();
+
+    // An `add` and a `prune` with the grant: Busy; another granted remove: Busy beside the remove that may write.
+    let wt3 = root.join("w3");
+    let add = vec!["git".to_string(), "worktree".to_string(), "add".to_string(), s(&wt3), head.clone()];
+    let f = e.spawn(&add, &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted add while a granted remove runs");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", REMOVE_RUNS), "{err:?}");
+    assert!(!wt3.exists() && !root.join(".git/worktrees/w3").exists(), "the refused add made its folder");
+    let f = e.spawn(&["git".into(), "worktree".into(), "prune".into()], &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a granted prune while a granted remove runs");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", REMOVE_RUNS), "{err:?}");
+    let f = e.spawn(&remove_argv(&wt), &root);
+    let id = f["id"].as_str().unwrap().to_string();
+    let err = e.start_grant(&id).expect_err("a second granted remove");
+    assert_eq!((err.0.as_str(), err.1.as_str()), ("Busy", runs_beside(&root).as_str()), "{err:?}");
+
+    // The controls: a call that may write no root starts, and so does a call on another root.
+    let f = e.spawn(&["cat".into(), "README.md".into()], &root);
+    let reader = f["id"].as_str().unwrap().to_string();
+    e.h.ok("start", json!({ "id": &reader, "envelope": { "write": "none", "exec": "any" } }));
+    let d = e.h.done(&reader);
+    assert_eq!(d["code"], json!(0), "a call that may write no root starts while a granted remove runs: {d}");
+    let elsewhere = root.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let far = Host::open(&e.h.state_dir, &e.home);
+    far.ok("configure", json!({ "roots": [&elsewhere], "sandbox": true, "path": [&e.bin, "/usr/bin", "/bin"] }));
+    let ff = far.ok("spawn", json!({ "argv": ["touch".to_string(), "x".to_string()], "cwd": &elsewhere }));
+    let fid = ff["id"].as_str().unwrap().to_string();
+    far.ok("start", json!({ "id": &fid }));
+    let fd = far.done(&fid);
+    assert_eq!(fd["code"], json!(0), "a call on another root starts while the remove runs: {fd}");
+    assert!(elsewhere.join("x").is_file());
+    far.close();
+
+    // After the remove ended, a call that writes the root and a granted add both run.
+    let d = finish_grant(&e, &rid, rpid);
+    assert_eq!(d["ok"], json!(true), "the granted remove: {d}");
+    assert!(!wt.exists(), "the remove took its folder");
+    grant_matches_disk(&d, &root, None, None);
+    let after = e.plain("touch after");
+    assert_eq!(after["ok"], json!(true), "{after}");
+    assert!(root.join("after").is_file(), "the call after the remove wrote nothing");
+    let (_, d) = e.run_grant(&e.add_argv(&s(&wt3)), &root);
+    assert_eq!(d["ok"], json!(true), "the granted add after the remove ended: {d}");
+    assert!(wt3.join("README.md").is_file(), "the later add made its folder");
+    e.h.close();
+}
+
+#[test]
+fn redteam_f_linux_no_alone_busy_between_a_writer_and_a_granted_remove() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let e = Env::new(true);
+    if !e.available() {
+        e.h.close();
+        return;
+    }
+    let root = e.root.clone();
+    let head = e.head.clone();
+    let sha = big_commit(&root, "big", 6000);
+
+    // A call that may write the root does not hold the remove: the remove runs beside it.
+    let wt = plain_worktree(&root, "wt", &head);
+    let writer = e.start_writer(&sh_argv("touch started; sleep 30"), &root, json!({}));
+    assert!(exists(&root.join("started"), 5000), "the writer never started");
+    let (_, d) = e.run_grant(&remove_argv(&wt), &root);
+    assert_eq!(d["ok"], json!(true), "Linux: a granted remove runs beside a call that may write the root: {d}");
+    assert!(!wt.exists(), "the remove took its folder");
+    grant_matches_disk(&d, &root, None, None);
+    e.h.ok("cancel", json!({ "id": &writer }));
+    let _ = e.h.done(&writer);
+    let _ = fs::remove_file(root.join("started"));
+
+    // And a call that may write the root starts while a granted remove runs.
+    let wt = plain_worktree(&root, "wt", &sha);
+    let (rid, rpid) = stop_grant(&e, &remove_argv(&wt), &root);
+    assert!(wt.is_dir(), "the stopped remove has not finished its folder: {}", wt.display());
+    let id = e.start_writer(&sh_argv("touch after"), &root, json!({}));
+    let d = e.h.done(&id);
+    assert_eq!(d["ok"], json!(true), "Linux: a call starts while a granted remove runs: {d}");
+    assert!(root.join("after").is_file(), "the call beside the remove wrote nothing");
+    let d = finish_grant(&e, &rid, rpid);
+    assert_eq!(d["ok"], json!(true), "the granted remove: {d}");
+    assert!(!wt.exists(), "the remove took its folder");
     e.h.close();
 }

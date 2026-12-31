@@ -499,9 +499,14 @@ writes, so it counts for every root. While the `remove` runs, a `start` or a `pi
 and so are `store`, `commit`, `rename` and `remove` of a file in it; the staged bytes of a refused `commit` are kept. A
 call that may write no root starts at any time.
 
-While a folder is being removed, a `store`, `write`, `commit`, `rename`, `remove` or creating `mount` that would put a
-file into it or take one out of it is `Busy`, on Linux as on macOS. On both, a host that cannot lock its state
-directory answers a `git worktree remove` that has a `grant` with `GrantRefused`.
+While a folder is being removed, nothing is put into it or taken out of it through the host. On Linux a `store`,
+`write`, `commit`, `rename`, `remove` or creating `mount` that would do so is `Busy`, and one outside the folder runs.
+On macOS the same calls are `Busy`, and so is every `store`, `commit`, `rename` and `remove` in the root. On both, a
+host that cannot lock its state directory answers a `git worktree remove` that has a `grant` with `GrantRefused`.
+
+A `store` or `put` that has received bytes keeps a temporary file, `.wmlhost-put-…`, beside its target. While one is in
+the folder and the repository does not ignore it, `git worktree remove` ends with git's exit 128 and removes nothing;
+the `store` can still be committed.
 
 `done.grant`: `{ kind, entry, folder, unexpected }`, with `unexpectedTruncated: true` in the same object when that list
 was cut. `entry` and `folder` are `{ root, name }` as in `protectedChanged`, with the deepest root that holds each, and

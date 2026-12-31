@@ -61,8 +61,9 @@ entries read-only. For `remove`, a directory that another process makes beside `
 read-only for it, so the call could remove it if it is empty. Git is the only program in the call.
 
 The folder is made in the directory that was checked, and every directory the command works in is compared again before
-git runs. On macOS a `remove` runs alone on its root (PROTOCOL.md, `start`). That holds between calls of this version of
-the host and its successors. It does not hold for:
+git runs. On Linux a file call into or out of the folder a `remove` takes is `Busy`, and others run. On macOS a `remove`
+runs alone on its root, so `store`, `commit`, `rename` and `remove` anywhere in the root are `Busy` too (PROTOCOL.md,
+`start`). That holds between calls of this version of the host and its successors. It does not hold for:
 
 - a call the person let run outside the sandbox with another root, which may write anywhere;
 - a call of a host of version 0.14.1 or older;
@@ -155,6 +156,7 @@ sandbox that does not start fails the job instead of taking the fail-closed path
 | `nothing_that_may_write_the_root_starts_while_a_remove_with_the_grant_runs_on_macos` | a call, a pipe, a put and each command with the grant, from the same host and another one | a call that may write no root; a call on another root |
 | `a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos` | a registered group, an `add`, a call of either host, an orphan | the same `remove` once they have ended |
 | `an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_one` | | what is at the path stays |
+| `a_folder_with_a_store_in_progress_is_not_removed_and_the_store_ends` | a `remove` of a folder that holds a store's temporary file: git's exit 128, the folder and its entry stay | the same `remove` with none there |
 | `exec_under_starts_nothing_when_one_directory_it_compares_is_another_or_may_be_written` | Linux: each compared directory replaced in turn; one that is not read-only | each at rest |
 | `exec_unders_failure_is_spoken_in_the_shape_sandbox_failed_listens_for` | `wmlhost exec-under` with an unenforceable ruleset exits 2, stderr head `wmlhost exec-under:` | |
 

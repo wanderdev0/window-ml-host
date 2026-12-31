@@ -7167,10 +7167,27 @@ fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     h.close();
 }
 
-/// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason.
+/// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason, and on Linux to each
+/// process below `pid` too: bubblewrap's child is in a session of its own.
 fn signal_group(pid: &Value, sig: rustix::process::Signal) {
-    let group = pid.as_i64().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw).unwrap();
-    rustix::process::kill_process_group(group, sig).unwrap();
+    let raw = pid.as_i64().and_then(|p| i32::try_from(p).ok()).unwrap();
+    rustix::process::kill_process_group(rustix::process::Pid::from_raw(raw).unwrap(), sig).unwrap();
+    let (mut above, mut seen) = (vec![raw], vec![raw]);
+    while cfg!(target_os = "linux") && !above.is_empty() {
+        let all = std::fs::read_dir("/proc").unwrap().flatten();
+        let pids = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        // `<pid> (<name>) <state> <parent> …`: the name may hold anything, so the fields are read after its last `)`.
+        let parent = |p: i32| {
+            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+            stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<i32>().ok()
+        };
+        above = pids.filter(|p| !seen.contains(p) && parent(*p).is_some_and(|up| above.contains(&up))).collect();
+        for p in &above {
+            // One that has ended by now needs no signal.
+            let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(*p).unwrap(), sig);
+        }
+        seen.extend(&above);
+    }
 }
 
 /// A `git worktree` command with the grant, stopped as soon as it runs: its id and its process group.
@@ -7535,6 +7552,34 @@ fn a_remove_with_the_grant_is_refused_only_where_the_hosts_state_directory_canno
 }
 
 #[test]
+fn a_folder_with_a_store_in_progress_is_not_removed_and_the_store_ends() {
+    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    assert_eq!(worktree(&mut h, &r, &["add", "wt", "HEAD"]).unwrap()["code"], 0);
+    let m = h.ok("mount", json!({ "session": "s1", "path": r, "mode": "rw" }))["id"].clone();
+    let store = json!({ "session": "s1", "mount": m, "path": "wt/new.txt", "size": 3, "basis": null });
+    let id = h.ok("store", store)["id"].clone();
+    let bytes = base64::engine::general_purpose::STANDARD.encode("new");
+    h.ok("write", json!({ "id": id, "offset": 0, "bytes": { "$bytes": bytes } }));
+    // pin: the store's temporary file is an untracked file to git, which removes no folder that has one.
+    let d = worktree(&mut h, &r, &["remove", "wt"]).unwrap();
+    assert_eq!(d["code"], 128, "{d}");
+    assert_eq!(d["grant"]["folder"]["name"], "wt", "{d}");
+    assert_eq!(d["grant"]["entry"]["name"], ".git/worktrees/wt", "{d}");
+    assert_eq!(std::fs::read_to_string(r.join("wt/a.txt")).unwrap(), "a\n");
+    h.ok("commit", json!({ "id": id }));
+    assert_eq!(std::fs::read_to_string(r.join("wt/new.txt")).unwrap(), "new");
+    // With no store in progress and no other new file, the same command removes it.
+    std::fs::remove_file(r.join("wt/new.txt")).unwrap();
+    let d = worktree(&mut h, &r, &["remove", "wt"]).unwrap();
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(!r.join("wt").exists() && !r.join(".git/worktrees/wt").exists());
+    h.close();
+}
+
+#[test]
 fn an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_one() {
     let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
     many_files(&r);
@@ -7549,6 +7594,7 @@ fn an_add_whose_folder_was_replaced_says_so_and_leaves_no_entry_for_the_other_on
     let d = h.done(&id);
     let want = json!({ "kind": "git-worktree", "entry": null, "folder": null, "unexpected": [], "replaced": true });
     assert_eq!(d["grant"], want, "{d}");
+    assert_eq!(d["timedOut"], false, "git ended by itself: {d}");
     assert_eq!(std::fs::read_dir(r.join(".git/worktrees")).unwrap().count(), 0);
     assert_eq!(std::fs::read_to_string(r.join("wt/mine")).unwrap(), "x", "what is there is left");
     h.close();

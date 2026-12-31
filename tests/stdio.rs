@@ -7200,7 +7200,8 @@ fn call_tree(pid: i32) -> Vec<(i32, String)> {
 
 /// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason, and on Linux to each
 /// process of the call: the program bubblewrap starts is in a session of its own. After a STOP there it waits until two
-/// looks in a row find the same processes, all stopped: one that is not stopped may still start another.
+/// looks in a row find the same processes, all stopped: a process may stop late, for a cause that is not known, and one
+/// that is not stopped may still start another.
 fn signal_group(pid: &Value, sig: rustix::process::Signal) {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     let raw = pid.as_i64().and_then(|p| i32::try_from(p).ok()).unwrap();

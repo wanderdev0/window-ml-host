@@ -7577,7 +7577,12 @@ fn a_remove_with_the_grant_is_refused_only_where_the_hosts_state_directory_canno
 
 #[test]
 fn a_folder_with_a_store_in_progress_is_not_removed_and_the_store_ends() {
-    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    // In the build's own temp directory: `mount` refuses a folder under /tmp on Linux, where `root` makes one.
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let r = d.path().canonicalize().unwrap();
+    committed(&r, &[("a.txt", "a\n")]);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r] }));
     if !offers_grant(&mut h) {
         return h.close();
     }

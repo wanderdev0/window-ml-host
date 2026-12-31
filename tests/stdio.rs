@@ -2328,6 +2328,53 @@ fn the_protected_names_of_submodules_and_worktrees_are_read_only_and_git_works_i
     h.close();
 }
 
+/// A root hundreds of letters deep has the bounds of a short one: its calls start, and the names that run code later,
+/// the names at its top under `write: "roots"` and what a hide rule names are held at their full paths.
+#[test]
+fn a_root_with_a_long_path_starts_its_calls_and_holds_the_same_names() {
+    for deep in [0, 3, 7] {
+        let (_d, top) = root();
+        let (_l, lib) = root();
+        let r = (0..deep).fold(top, |p, i| p.join("abcdefghij".chars().cycle().skip(i).take(110).collect::<String>()));
+        std::fs::create_dir_all(&r).unwrap();
+        repository_with_a_submodule_and_worktrees(&r, &lib);
+        // A root of its own whose git directory lies under no `.git`.
+        let sep = ["init", "-q", "--separate-git-dir", "gd", "sep"];
+        assert!(Command::new("git").args(sep).current_dir(&r).status().unwrap().success());
+        std::fs::write(r.join("d/secret.txt"), "HIDDEN\n").unwrap();
+        std::fs::write(r.join("d/secret.txx"), "SHOWN\n").unwrap();
+        let mut h = Host::start();
+        if !h.sandbox_available() {
+            return h.close();
+        }
+        h.ok("configure", json!({ "roots": [r, r.join("sep")] }));
+        let landlock = cfg!(target_os = "macos") || landlock_abi(&mut h).is_some();
+        for roots in [false, true] {
+            if roots && !landlock {
+                continue;
+            }
+            let d = sh_under(&mut h, &r, "echo x > d/plain && git status --short && git -C sep status --short", roots);
+            assert_eq!(d["code"], 0, "{deep} (roots: {roots}): {d} {}", text(&h.read_all(&d["stderr"])));
+            for rel in [".git/config", ".git/modules/sub/config", ".git/worktrees/wt/commondir", "gd/config"] {
+                let was = std::fs::read(r.join(rel)).unwrap();
+                let d = sh_under(&mut h, &r, &format!("echo >> {rel}"), roots);
+                assert_ne!(d["code"], 0, "{rel} (roots: {roots}): {d}");
+                assert_eq!(std::fs::read(r.join(rel)).unwrap(), was, "{rel} (roots: {roots})");
+            }
+            let d = sh_under(&mut h, &r, &format!("echo x > new-{roots}"), roots);
+            assert_eq!(d["code"] == 0, !roots, "{deep} (roots: {roots}): {d}");
+        }
+        // A pattern has at most 512 characters, so the deepest root can have none.
+        for pattern in ["d/secret.txt", "*/secret.t*t"].iter().filter(|_| deep < 7) {
+            let hide = json!([{ "id": "h1", "effect": "hide", "pattern": r.join(pattern) }]);
+            let argv = json!(["sh", "-c", "cat d/secret.txt; cat d/secret.txx"]);
+            let (_, d) = h.run(json!({ "argv": argv, "cwd": r, "hideList": hide }));
+            assert_eq!(text(&h.read_all(&d["stdout"])), "SHOWN\n", "{deep}, {pattern}: {d}");
+        }
+        h.close();
+    }
+}
+
 /// The script that renames `from` to `to`, and nothing else: `mv` copies and removes where the rename is refused.
 fn rename(from: &str, to: &str) -> String {
     format!("perl -e 'rename($ARGV[0], $ARGV[1]) or die $!' {from} {to}")
@@ -7438,13 +7485,8 @@ fn a_folder_that_cannot_be_made_is_refused_in_the_systems_words_with_no_path_in_
     // The longest name a file system here takes is not refused for its length. (With `HEAD` git makes no branch of it.)
     let longest = &long[..255];
     let d = worktree(&mut h, &r, &["add", longest, "HEAD"]).unwrap();
-    if cfg!(target_os = "linux") {
-        assert_eq!(d["code"], 0, "{d}");
-        assert!(r.join(longest).join("a.txt").exists());
-    } else {
-        // pin: the sandbox profile does not take a path this long, issue 110
-        assert_eq!(d["code"], 65, "{d}");
-    }
+    assert_eq!(d["code"], 0, "{d}");
+    assert!(r.join(longest).join("a.txt").exists());
     h.close();
 }
 

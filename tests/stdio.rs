@@ -7167,26 +7167,46 @@ fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     h.close();
 }
 
-/// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason, and on Linux to each
-/// process below `pid` too: bubblewrap's child is in a session of its own.
-fn signal_group(pid: &Value, sig: rustix::process::Signal) {
-    let raw = pid.as_i64().and_then(|p| i32::try_from(p).ok()).unwrap();
-    rustix::process::kill_process_group(rustix::process::Pid::from_raw(raw).unwrap(), sig).unwrap();
-    let (mut above, mut seen) = (vec![raw], vec![raw]);
+/// Each process below `pid`, with its state's letter. Linux only: elsewhere none.
+fn below(pid: i32) -> Vec<(i32, String)> {
+    let (mut above, mut found) = (vec![pid], vec![]);
     while cfg!(target_os = "linux") && !above.is_empty() {
         let all = std::fs::read_dir("/proc").unwrap().flatten();
-        let pids = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
-        // `<pid> (<name>) <state> <parent> …`: the name may hold anything, so the fields are read after its last `)`.
-        let parent = |p: i32| {
+        let next = all.filter_map(|e| {
+            let p = e.file_name().to_str()?.parse::<i32>().ok()?;
+            // `<pid> (<name>) <state> <parent> …`: the name may hold anything, so the fields are read after its last `)`.
             let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
-            stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<i32>().ok()
-        };
-        above = pids.filter(|p| !seen.contains(p) && parent(*p).is_some_and(|up| above.contains(&up))).collect();
-        for p in &above {
-            // One that has ended by now needs no signal.
-            let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(*p).unwrap(), sig);
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            let (state, parent) = (fields.next()?.to_string(), fields.next()?.parse::<i32>().ok()?);
+            above.contains(&parent).then_some((p, state))
+        });
+        let next: Vec<_> = next.collect();
+        above = next.iter().map(|(p, _)| *p).collect();
+        found.extend(next);
+    }
+    found
+}
+
+/// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason, and on Linux to each
+/// process below `pid` too: the program bubblewrap starts is in a session of its own. After a STOP there it waits until
+/// each of them is stopped, so that a CONT finds them so.
+fn signal_group(pid: &Value, sig: rustix::process::Signal) {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let raw = pid.as_i64().and_then(|p| i32::try_from(p).ok()).unwrap();
+    kill_process_group(Pid::from_raw(raw).unwrap(), sig).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // One that has ended takes no signal, and one that is stopped takes no second STOP.
+        let left = below(raw).into_iter().filter(|(_, s)| !(s == "Z" || s == "X" || sig == Signal::STOP && s == "T"));
+        let left: Vec<_> = left.collect();
+        for (p, _) in &left {
+            let _ = kill_process(Pid::from_raw(*p).unwrap(), sig);
         }
-        seen.extend(&above);
+        if sig != Signal::STOP || left.is_empty() {
+            return;
+        }
+        assert!(std::time::Instant::now() < until, "not stopped: {left:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

@@ -7151,7 +7151,15 @@ fn the_folder_is_made_in_the_directory_that_was_checked() {
 #[test]
 fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     use std::os::unix::fs::PermissionsExt;
-    let (_d, r, mut h) = grant_repo(&[("a.txt", "a\n")]);
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    // The person's own configuration has git say which value of the setting it was given.
+    // In the build's own temp directory: the sandbox has a /tmp of its own on Linux.
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let told = "[trace2]\n\tnormalTarget = 2\n\tconfigParams = core.hookspath\n";
+    std::fs::write(home.path().join(".gitconfig"), told).unwrap();
+    let mut h = Host::start_with_env(&[("HOME", home.path().to_str().unwrap())]);
+    h.ok("configure", json!({ "roots": [r] }));
     if !offers_grant(&mut h) {
         return h.close();
     }
@@ -7160,10 +7168,12 @@ fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     std::fs::write(&hook, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let d = worktree(&mut h, &r, &["add", "wt"]).unwrap();
-    // guards: git run without `core.hooksPath` tries to start the hook, fails under the program limit, and says so.
     let said = text(&h.read_all(&d["stderr"]));
     assert_eq!(d["code"], 0, "{d}: {said}");
     assert!(!said.contains("post-checkout"), "{said}");
+    // guards: a grant that starts git without `core.hooksPath`: git then names no value at all.
+    let given: Vec<&str> = said.lines().filter_map(|l| l.split_once("core.hookspath=")).map(|(_, v)| v).collect();
+    assert!(!given.is_empty() && given.iter().all(|v| v.ends_with("/no-hooks")), "{given:?}: {said}");
     h.close();
 }
 

@@ -1,2 +1,2 @@
-window-ml main at d77d12c3: src/shell/manifests/*.json -> manifests/, tests/fixtures/program-calls/*.json -> calls/, tests/fixtures/program-calls-flavoured/*.json -> flavoured/, tests/fixtures/program-calls-resolved/*.json -> resolved/, tests/fixtures/sed-scanners/*.json -> scanners/
+window-ml PR 3103: src/shell/manifests/*.json -> manifests/, tests/fixtures/program-calls/*.json -> calls/, tests/fixtures/program-calls-flavoured/*.json -> flavoured/, tests/fixtures/program-calls-resolved/*.json -> resolved/, tests/fixtures/sed-scanners/*.json -> scanners/
 sha256 291d19e38a06d44c2102059b2966875dbc29d790ce5dd4e7d796359afd508b79 (tests/manifest_vectors.rs VECTOR_PIN; window-ml holds the same pin)

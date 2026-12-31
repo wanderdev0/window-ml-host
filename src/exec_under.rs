@@ -31,7 +31,8 @@ pub fn landlock_abi_main() -> i32 {
 }
 
 /// `wmlhost exec-under <ruleset-json> [<read-only-json>…] -- <prog> <args…>` — compare the directories a grant was
-/// decided on, each of the `read-only` ones being so here too, apply the host's Landlock ruleset, then exec. Exits non-zero when the ruleset cannot be fully enforced (never falls back to unrestricted).
+/// decided on, each of the `read-only` ones being so here too, apply the host's Landlock ruleset, then exec. Exits
+/// non-zero when the ruleset cannot be fully enforced (never falls back to unrestricted).
 pub fn exec_under_main(args: &[String]) -> i32 {
     let Some(json) = args.first() else {
         eprintln!("wmlhost exec-under: missing <ruleset-json>");

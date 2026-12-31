@@ -110,7 +110,7 @@ const LOOK: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
 /// `dir` was reached or spelled.
 pub fn lies_in(dir: &OwnedFd) -> io::Result<Vec<DirId>> {
     const DEEPEST: usize = 4096;
-    let id = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| (s.st_dev as u64, s.st_ino));
+    let id = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| crate::mounts::dev_ino(&s));
     let mut cur = dir.try_clone()?;
     let mut out = vec![id(&cur)?];
     while out.len() < DEEPEST {

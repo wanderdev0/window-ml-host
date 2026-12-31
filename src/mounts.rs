@@ -177,11 +177,11 @@ pub fn mount_refusal(real: &Path, limits: &Limits, others: &[&Path]) -> Option<S
 
 // --- a held mount ---
 
-type DevIno = (u64, u64);
+pub(crate) type DevIno = (u64, u64);
 
 // The `stat` fields' types differ by platform (`st_dev` is an `i32` on macOS).
 #[allow(clippy::unnecessary_cast)]
-fn dev_ino(st: &Stat) -> DevIno {
+pub(crate) fn dev_ino(st: &Stat) -> DevIno {
     (st.st_dev as u64, st.st_ino as u64)
 }
 

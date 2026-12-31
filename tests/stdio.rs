@@ -2375,6 +2375,27 @@ fn a_root_with_a_long_path_starts_its_calls_and_holds_the_same_names() {
     }
 }
 
+/// pin: on macOS a hide pattern with hundreds of letters after its first `*` fits no string of a profile, and stops the
+/// call before it runs. The rule is not left out. The same for a path: `sbpl.rs`'s own tests.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_too_long_for_a_profile_stops_the_call() {
+    let (_d, top) = root();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [top] }));
+    for (letters, code) in [(200, 0), (300, 65)] {
+        let pattern = format!("{}/*{}", top.display(), "a".repeat(letters));
+        let hide = json!([{ "id": "h1", "effect": "hide", "pattern": pattern }]);
+        let (_, d) = h.run(json!({ "argv": ["sh", "-c", "echo ran"], "cwd": top, "hideList": hide }));
+        let ran = if code == 0 { "ran\n" } else { "" };
+        assert_eq!((&d["code"], text(&h.read_all(&d["stdout"])).as_str()), (&json!(code), ran), "{letters}: {d}");
+    }
+    h.close();
+}
+
 /// The script that renames `from` to `to`, and nothing else: `mv` copies and removes where the rename is refused.
 fn rename(from: &str, to: &str) -> String {
     format!("perl -e 'rename($ARGV[0], $ARGV[1]) or die $!' {from} {to}")

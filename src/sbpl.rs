@@ -195,9 +195,12 @@ mod tests {
         // guards: no rule is dropped or shortened; the string past the bound is what stops the call.
         let long = format!("/{}", "a".repeat(MAX));
         assert_eq!(at(&long, "$"), re(&format!("^{}$", ci(&long))));
-        // The longest path macOS takes, 1023 bytes, less the few that `^`, `(/|$)` and a last letter need.
-        assert!(at(&format!("/{}", "a".repeat(1016)), "(/|$)").starts_with("(require-all "));
-        assert!(at(&format!("/{}", "a".repeat(1017)), "(/|$)").starts_with("(regex "));
+        // Names that skipping makes no shorter: up to what `^`, `$` and a last letter need, the longest path has 1023.
+        let short = |n: usize| "/a".repeat(512)[..n].to_string();
+        assert!(at(&short(1018), "$").starts_with("(require-all "));
+        assert!(at(&short(1020), "$").starts_with("(regex "));
+        // With one longer name in it, a path of the longest length fits.
+        assert!(at(&format!("/{}{}", "a".repeat(100), short(922)), "$").starts_with("(require-all "));
     }
 
     #[test]

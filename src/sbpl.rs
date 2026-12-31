@@ -56,65 +56,83 @@ pub fn re(r: &str) -> String {
 /// The filter for paths that are `head` in any case, then `tail` (a regex fragment, `$` or `(/|$)` at its end where the
 /// match must stop): `^head` `tail` as one regex where that fits, else [`pieces`].
 pub fn at(head: &str, tail: &str) -> String {
-    let one = format!("^{}{tail}", ci(head));
-    if one.len() <= MAX {
-        return re(&one);
-    }
-    match pieces(head, tail, MAX) {
-        Some(all) => format!("(require-all {})", all.iter().map(|r| re(r)).collect::<Vec<_>>().join(" ")),
-        None => re(&one),
-    }
+    held_at(head, tail).unwrap_or_else(|| re(&format!("^{}{tail}", ci(head))))
 }
 
-/// [`at`] for a directory's names: `dir`, a `/`, one of `names`, then `tail`. One regex where it fits, else one filter
-/// a name.
+/// [`at`], or `None` when no way of writing it fits.
+fn held_at(head: &str, tail: &str) -> Option<String> {
+    let all: Vec<String> = pieces(head, tail, MAX)?.iter().map(|r| re(r)).collect();
+    Some(if all.len() == 1 { all.concat() } else { format!("(require-all {})", all.join(" ")) })
+}
+
+/// [`at`] for a directory's names: `dir`, a `/`, one of `names`, then `tail`. One filter a name where the names together
+/// do not fit after so long a `dir`.
 pub fn names_in(dir: &Path, names: &[&str], tail: &str) -> String {
     let dir = dir.to_string_lossy();
     let any = format!("/({}){tail}", names.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
-    if 1 + ci(&dir).len() + any.len() <= MAX {
-        return at(&dir, &any);
-    }
-    let each: Vec<String> = names.iter().map(|n| at(&format!("{dir}/{n}"), tail)).collect();
-    format!("(require-any {})", each.join(" "))
+    held_at(&dir, &any).unwrap_or_else(|| {
+        let each: Vec<String> = names.iter().map(|n| at(&format!("{dir}/{n}"), tail)).collect();
+        format!("(require-any {})", each.join(" "))
+    })
 }
 
-/// Regexes of at most `max` bytes that together match what `^head` `tail` does. Each starts at the path's start, writes
-/// the characters before its own part one for one (`skip`), and its own part as [`ci`] does; the parts follow each
-/// other, so every character of `head` is in exactly one, and the last regex carries `tail`. `None` when some part cannot
-/// fit even one character, or the last one cannot fit `tail`.
+/// Regexes of at most `max` bytes that together match what `^head` `tail` does: that one where it fits. Each starts at
+/// the path's start with something for what comes before its own part ([`skip`]), and writes its own part as [`ci`] does;
+/// the parts follow each other, so every character of `head` is in exactly one, and the last regex carries `tail`. `None`
+/// when a part cannot fit even one character, or the last one cannot fit `tail`.
 fn pieces(head: &str, tail: &str, max: usize) -> Option<Vec<String>> {
-    let (mut out, mut before) = (Vec::new(), String::from("^"));
-    let mut chars = head.chars().peekable();
+    let (mut out, mut from) = (Vec::new(), 0);
     loop {
-        let mut one = before.clone();
-        let mut took = false;
-        while let Some(&c) = chars.peek() {
+        let mut one = format!("^{}", skip(&head[..from]));
+        let mut to = from;
+        for c in head[from..].chars() {
             let mut next = String::new();
             ci_char(c, &mut next);
             if one.len() + next.len() > max {
                 break;
             }
             one.push_str(&next);
-            before.push(skip(c));
-            took = true;
-            chars.next();
+            to += c.len_utf8();
         }
-        if chars.peek().is_none() && one.len() + tail.len() <= max {
+        if to == head.len() && one.len() + tail.len() <= max {
             one.push_str(tail);
             out.push(one);
             return Some(out);
         }
-        // All of `head` is written and `tail` did not fit beside it: once more, `tail` after the skipped characters.
-        if !took {
+        // Where all of `head` is written and `tail` did not fit beside it, `tail` goes in a regex of its own.
+        if to == from {
             return None;
         }
         out.push(one);
+        from = to;
     }
 }
 
-/// `c` for a regex another of which checks it: itself, or `.` where that would take more than its own bytes. `.` is one
-/// byte and never a part of a longer character (measured), so what follows stays at its place.
-fn skip(c: char) -> char {
+/// A regex for a path's start that the regexes before this one check: a whole segment as one of any name, and the one
+/// `before` ends in, or one that is shorter as itself, character for character. A path that has the checked start has
+/// its own part at the same place, for no name holds a `/`.
+fn skip(before: &str) -> String {
+    let (whole, part) = before.rsplit_once('/').map_or((None, before), |(w, p)| (Some(w), p));
+    let mut out = String::new();
+    for s in whole.into_iter().flat_map(|w| w.split('/')) {
+        if s.len() > ANY_NAME.len() {
+            out.push_str(ANY_NAME)
+        } else {
+            out.extend(s.chars().map(stand_in))
+        }
+        out.push('/');
+    }
+    out.extend(part.chars().map(stand_in));
+    out
+}
+
+/// One segment of any name. It loads faster than a [`stand_in`] a character: 0.3 s against 2.2 s for 256 paths of 320
+/// letters (measured).
+const ANY_NAME: &str = "[^/]+";
+
+/// `c`, or `.` where that would take more than its own bytes. `.` is one byte and never a part of a longer character
+/// (measured).
+fn stand_in(c: char) -> char {
     if c.is_ascii_alphabetic() || is_special(c) { '.' } else { c }
 }
 
@@ -145,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn every_character_is_checked_by_one_part_and_stands_at_its_place_in_the_later_ones() {
+    fn every_character_is_checked_by_one_part_and_skipped_by_the_later_ones() {
         // Over every length, so a cut meets each kind of character; at a small bound too, where there are many parts.
         for (max, longest) in [(60, 70), (200, 230), (MAX, 900)] {
             for n in 1..longest {
@@ -154,11 +172,11 @@ mod tests {
                     assert!(h.len() + "^(/|$)".len() + 4 > max, "{n} characters could have been written in {max}");
                     continue;
                 };
-                let (last, all) = (parts.len() - 1, &parts);
-                let (mut own, mut skipped) = (String::new(), String::from("^"));
-                for (i, p) in all.iter().enumerate() {
+                let last = parts.len() - 1;
+                let mut own = String::new();
+                for (i, p) in parts.iter().enumerate() {
                     assert!(p.len() <= max, "part {i} of {n} has {} bytes", p.len());
-                    let mine = p.strip_prefix(&skipped).expect("the characters before, one for one");
+                    let mine = p.strip_prefix(&format!("^{}", skip(&own))).expect("the start, skipped");
                     let mine = if i == last { mine.strip_suffix("(/|$)").expect("the tail is last") } else { mine };
                     // What this part checks is a run of whole characters: the next of `h`, as `ci` writes them.
                     let from = own.len();
@@ -166,7 +184,6 @@ mod tests {
                         own.push(h[own.len()..].chars().next().unwrap());
                     }
                     assert_eq!(ci(&h[from..own.len()]), mine, "part {i} of {n}");
-                    skipped.extend(h[from..own.len()].chars().map(skip));
                 }
                 assert_eq!(own, h, "every character, once and in order");
             }
@@ -192,7 +209,11 @@ mod tests {
             re(&format!("^{}/({}|{})(/|$)", ci("/w/p"), ci("hooks"), ci("config")))
         );
         let long = format!("/{}", "a".repeat(300));
+        let any = format!("/({}|{})(/|$)", ci("hooks"), ci("config"));
+        assert_eq!(names_in(Path::new(&long), &names, "(/|$)"), at(&long, &any), "together, after the long part");
+        let long = format!("/{}", "a".repeat(990));
         let each = names.map(|n| at(&format!("{long}/{n}"), "(/|$)")).join(" ");
+        assert_eq!(each.matches("(require-all ").count(), 2, "each name fits by itself");
         assert_eq!(names_in(Path::new(&long), &names, "(/|$)"), format!("(require-any {each})"));
     }
 
@@ -261,23 +282,24 @@ mod tests {
             "d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t",
         ];
         let tails = ["$", "(/|$)", "/", "/[^/]+$"];
-        let all: Vec<(&str, &str)> = rels.iter().flat_map(|&r| tails.map(|t| (r, t))).collect();
+        let all: Vec<(&str, &str)> = rels.iter().flat_map(|&r| tails.map(|t| [(r, t); 2])).flatten().collect();
         let run = |n: usize, rel: &str, tail: &str| {
             let top = base.join(n.to_string());
             let whole = format!("{}/{rel}", top.display());
-            // A bound that leaves each part a few characters, so the cuts fall all along `rel`.
-            let parts = pieces(&whole, tail, whole.len() + tail.len() + 12).unwrap();
-            assert!(parts.len() > 3, "{parts:?}");
+            // The least bound that fits, and one a little above: many parts, cut at different places along `rel`.
+            let least = (1..MAX).find(|&m| pieces(&whole, tail, m).is_some()).unwrap();
+            let parts = pieces(&whole, tail, least + 9 * (n % 2)).unwrap();
             let several = format!("(require-all {})", parts.iter().map(|p| re(p)).collect::<Vec<_>>().join(" "));
             let one = re(&format!("^{}{tail}", ci(&whole)));
+            // Where each part begins, in characters of `rel`.
             let before = top.display().to_string().chars().count() + 1;
-            let cuts: Vec<usize> = (1..parts.len())
-                .map(|k| {
-                    let upto = parts[k].chars().zip(std::iter::once('^').chain(whole.chars().map(skip)));
-                    upto.take_while(|(a, b)| a == b).count() - 1
-                })
-                .filter_map(|c| c.checked_sub(before))
-                .collect();
+            let ends = whole.char_indices().map(|(i, _)| i);
+            let starts = ends.enumerate().filter(|&(_, i)| {
+                let (at, next) = (format!("^{}", skip(&whole[..i])), whole[i..].chars().next().unwrap());
+                parts.iter().any(|p| p.strip_prefix(&at).is_some_and(|own| own.starts_with(&ci(&next.to_string()))))
+            });
+            let cuts: Vec<usize> = starts.filter_map(|(n, _)| n.checked_sub(before)).collect();
+            assert!(!cuts.is_empty(), "{parts:?}");
             let mut seen = [0, 0];
             for p in near(rel, &cuts) {
                 let made = top.join(&p);

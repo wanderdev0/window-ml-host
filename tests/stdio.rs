@@ -7386,8 +7386,13 @@ fn a_folder_that_cannot_be_made_is_refused_in_the_systems_words_with_no_path_in_
     // The longest name a file system here takes is not refused for its length. (With `HEAD` git makes no branch of it.)
     let longest = &long[..255];
     let d = worktree(&mut h, &r, &["add", longest, "HEAD"]).unwrap();
-    assert_eq!(d["code"], 0, "{d}");
-    assert!(r.join(longest).join("a.txt").exists());
+    if cfg!(target_os = "linux") {
+        assert_eq!(d["code"], 0, "{d}");
+        assert!(r.join(longest).join("a.txt").exists());
+    } else {
+        // pin: the sandbox profile does not take a path this long, issue 110
+        assert_eq!(d["code"], 65, "{d}");
+    }
     h.close();
 }
 
@@ -7504,11 +7509,13 @@ fn the_root_a_busy_answer_names_is_escaped_and_bounded() {
 
 #[test]
 fn a_remove_with_the_grant_is_refused_only_where_the_hosts_state_directory_cannot_be_locked() {
+    use std::os::unix::fs::PermissionsExt;
     let (_d, r) = root();
     committed(&r, &[("a.txt", "a\n")]);
     let state = tempfile::tempdir().unwrap();
     let dir = state.path().join("owners");
     std::fs::create_dir_all(dir.join("starts.lock")).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut h = Host::start_in(&dir, &[]);
     h.ok("configure", json!({ "roots": [r] }));
     if !offers_grant(&mut h) {

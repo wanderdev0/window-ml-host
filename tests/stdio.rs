@@ -7167,19 +7167,20 @@ fn a_hook_is_not_looked_for_in_the_repository_during_an_add_with_the_grant() {
     h.close();
 }
 
-/// Each process below `pid`, with its state's letter. Linux only: elsewhere none.
-fn below(pid: i32) -> Vec<(i32, String)> {
-    let (mut above, mut found) = (vec![pid], vec![]);
+/// `pid` and each process below it, with its state's letter. Linux only: elsewhere none.
+fn call_tree(pid: i32) -> Vec<(i32, String)> {
+    // `<pid> (<name>) <state> <parent> …`: the name may hold anything, so the fields are read after its last `)`.
+    let stat = |p: i32| {
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        Some((fields.next()?.to_string(), fields.next()?.parse::<i32>().ok()?))
+    };
+    let mut found: Vec<_> = stat(pid).map(|(state, _)| (pid, state)).into_iter().collect();
+    let mut above = vec![pid];
     while cfg!(target_os = "linux") && !above.is_empty() {
         let all = std::fs::read_dir("/proc").unwrap().flatten();
-        let next = all.filter_map(|e| {
-            let p = e.file_name().to_str()?.parse::<i32>().ok()?;
-            // `<pid> (<name>) <state> <parent> …`: the name may hold anything, so the fields are read after its last `)`.
-            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
-            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-            let (state, parent) = (fields.next()?.to_string(), fields.next()?.parse::<i32>().ok()?);
-            above.contains(&parent).then_some((p, state))
-        });
+        let pids = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        let next = pids.filter_map(|p| stat(p).filter(|(_, up)| above.contains(up)).map(|(state, _)| (p, state)));
         let next: Vec<_> = next.collect();
         above = next.iter().map(|(p, _)| *p).collect();
         found.extend(next);
@@ -7188,24 +7189,27 @@ fn below(pid: i32) -> Vec<(i32, String)> {
 }
 
 /// Sends `sig` to the process group `pid` leads, by the syscall for [`kill_group`]'s reason, and on Linux to each
-/// process below `pid` too: the program bubblewrap starts is in a session of its own. After a STOP there it waits until
-/// each of them is stopped, so that a CONT finds them so.
+/// process of the call: the program bubblewrap starts is in a session of its own. After a STOP there it waits until two
+/// looks in a row find the same processes, all stopped: one that is not stopped may still start another.
 fn signal_group(pid: &Value, sig: rustix::process::Signal) {
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     let raw = pid.as_i64().and_then(|p| i32::try_from(p).ok()).unwrap();
     kill_process_group(Pid::from_raw(raw).unwrap(), sig).unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last = None;
     loop {
         // One that has ended takes no signal, and one that is stopped takes no second STOP.
-        let left = below(raw).into_iter().filter(|(_, s)| !(s == "Z" || s == "X" || sig == Signal::STOP && s == "T"));
-        let left: Vec<_> = left.collect();
-        for (p, _) in &left {
+        let mut tree = call_tree(raw);
+        tree.retain(|(_, state)| state != "Z" && state != "X");
+        for (p, _) in tree.iter().filter(|(_, state)| sig != Signal::STOP || state != "T") {
             let _ = kill_process(Pid::from_raw(*p).unwrap(), sig);
         }
-        if sig != Signal::STOP || left.is_empty() {
+        let stopped = tree.iter().all(|(_, state)| state == "T");
+        if sig != Signal::STOP || stopped && last.as_ref() == Some(&tree) {
             return;
         }
-        assert!(std::time::Instant::now() < until, "not stopped: {left:?}");
+        assert!(std::time::Instant::now() < until, "not stopped: {tree:?}");
+        last = Some(tree);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

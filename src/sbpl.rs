@@ -1,0 +1,334 @@
+//! sbpl.rs — writes paths and names into a Seatbelt profile's strings: literals, and regexes that match in any case.
+//!
+//! Seatbelt reads at most [`MAX`] bytes in one string, counted after its escapes are undone (measured on macOS 27), and a
+//! letter that matches in either case takes four. A path past that is held by several regexes that must all match
+//! ([`at`]). A string that cannot be made to fit is written as it is: `sandbox-exec` refuses the whole profile and the
+//! call does not start, so no rule is ever left out or shortened.
+
+use std::path::Path;
+
+/// The most bytes Seatbelt reads in one string of a profile, its escapes undone.
+pub const MAX: usize = 1023;
+
+/// A regex fragment matching `s` literally and case-insensitively (macOS filesystems are case-insensitive, and
+/// Seatbelt's regexes are not).
+pub fn ci(s: &str) -> String {
+    let mut out = String::new();
+    s.chars().for_each(|c| ci_char(c, &mut out));
+    out
+}
+
+/// One character of [`ci`].
+pub fn ci_char(c: char, out: &mut String) {
+    if c.is_ascii_alphabetic() {
+        out.extend(['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']);
+    } else {
+        if is_special(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+/// Whether a regex reads `c` as more than itself.
+fn is_special(c: char) -> bool {
+    "\\.^$|()[]{}*+?".contains(c)
+}
+
+/// An SBPL string literal.
+pub fn lit(p: &Path) -> String {
+    let mut out = String::from("\"");
+    for c in p.to_string_lossy().chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// An SBPL regex filter, `(regex "…")`, its pattern as an escaped string literal.
+pub fn re(r: &str) -> String {
+    format!("(regex {})", lit(Path::new(r)))
+}
+
+/// The filter for paths that are `head` in any case, then `tail` (a regex fragment, `$` or `(/|$)` at its end where the
+/// match must stop): `^head` `tail` as one regex where that fits, else [`pieces`].
+pub fn at(head: &str, tail: &str) -> String {
+    let one = format!("^{}{tail}", ci(head));
+    if one.len() <= MAX {
+        return re(&one);
+    }
+    match pieces(head, tail, MAX) {
+        Some(all) => format!("(require-all {})", all.iter().map(|r| re(r)).collect::<Vec<_>>().join(" ")),
+        None => re(&one),
+    }
+}
+
+/// [`at`] for a directory's names: `dir`, a `/`, one of `names`, then `tail`. One regex where it fits, else one filter
+/// a name.
+pub fn names_in(dir: &Path, names: &[&str], tail: &str) -> String {
+    let dir = dir.to_string_lossy();
+    let any = format!("/({}){tail}", names.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
+    if 1 + ci(&dir).len() + any.len() <= MAX {
+        return at(&dir, &any);
+    }
+    let each: Vec<String> = names.iter().map(|n| at(&format!("{dir}/{n}"), tail)).collect();
+    format!("(require-any {})", each.join(" "))
+}
+
+/// Regexes of at most `max` bytes that together match what `^head` `tail` does. Each starts at the path's start, writes
+/// the characters before its own part one for one (`skip`), and its own part as [`ci`] does; the parts follow each
+/// other, so every character of `head` is in exactly one, and the last regex carries `tail`. `None` when some part cannot
+/// fit even one character, or the last one cannot fit `tail`.
+fn pieces(head: &str, tail: &str, max: usize) -> Option<Vec<String>> {
+    let (mut out, mut before) = (Vec::new(), String::from("^"));
+    let mut chars = head.chars().peekable();
+    loop {
+        let mut one = before.clone();
+        let mut took = false;
+        while let Some(&c) = chars.peek() {
+            let mut next = String::new();
+            ci_char(c, &mut next);
+            if one.len() + next.len() > max {
+                break;
+            }
+            one.push_str(&next);
+            before.push(skip(c));
+            took = true;
+            chars.next();
+        }
+        if chars.peek().is_none() && one.len() + tail.len() <= max {
+            one.push_str(tail);
+            out.push(one);
+            return Some(out);
+        }
+        // All of `head` is written and `tail` did not fit beside it: once more, `tail` after the skipped characters.
+        if !took {
+            return None;
+        }
+        out.push(one);
+    }
+}
+
+/// `c` for a regex another of which checks it: itself, or `.` where that would take more than its own bytes. `.` is one
+/// byte and never a part of a longer character (measured), so what follows stays at its place.
+fn skip(c: char) -> char {
+    if c.is_ascii_alphabetic() || is_special(c) { '.' } else { c }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Characters a regex reads as more than themselves, a quote, a space, a newline, and ones of two, three and four
+    /// bytes, among letters: the length of each head below is chosen, and which character a cut meets varies with it.
+    const MIX: &str = "aB.c*D e(f)+é/g[h]\"i日J\\k|l{m}😀n^o$p?q\nr_1-/";
+
+    fn head(chars: usize) -> String {
+        std::iter::once('/').chain(MIX.chars().cycle()).take(chars).collect()
+    }
+
+    // --- one regex where it fits, several where it does not ---
+
+    #[test]
+    fn a_path_that_fits_is_one_regex_and_one_past_it_is_parts_that_all_fit() {
+        // guards: the bytes counted are the regex's own, not those of the literal that escapes it.
+        let fits = format!("/{}", "a".repeat((MAX - 3) / 4));
+        assert_eq!(at(&fits, "$"), re(&format!("^{}$", ci(&fits))));
+        let quotes = "\"".repeat(MAX - 2);
+        assert!(at(&quotes, "$").starts_with("(regex "), "a quote is one byte once unescaped");
+        let past = format!("{fits}aa");
+        let two = at(&past, "$");
+        assert!(two.starts_with("(require-all (regex ") && two.matches("(regex ").count() == 2, "{two}");
+    }
+
+    #[test]
+    fn every_character_is_checked_by_one_part_and_stands_at_its_place_in_the_later_ones() {
+        // Over every length, so a cut meets each kind of character; at a small bound too, where there are many parts.
+        for (max, longest) in [(60, 70), (200, 230), (MAX, 900)] {
+            for n in 1..longest {
+                let h = head(n);
+                let Some(parts) = pieces(&h, "(/|$)", max) else {
+                    assert!(h.len() + "^(/|$)".len() + 4 > max, "{n} characters could have been written in {max}");
+                    continue;
+                };
+                let (last, all) = (parts.len() - 1, &parts);
+                let (mut own, mut skipped) = (String::new(), String::from("^"));
+                for (i, p) in all.iter().enumerate() {
+                    assert!(p.len() <= max, "part {i} of {n} has {} bytes", p.len());
+                    let mine = p.strip_prefix(&skipped).expect("the characters before, one for one");
+                    let mine = if i == last { mine.strip_suffix("(/|$)").expect("the tail is last") } else { mine };
+                    // What this part checks is a run of whole characters: the next of `h`, as `ci` writes them.
+                    let from = own.len();
+                    while own.len() < h.len() && ci(&h[from..own.len()]).len() < mine.len() {
+                        own.push(h[own.len()..].chars().next().unwrap());
+                    }
+                    assert_eq!(ci(&h[from..own.len()]), mine, "part {i} of {n}");
+                    skipped.extend(h[from..own.len()].chars().map(skip));
+                }
+                assert_eq!(own, h, "every character, once and in order");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_made_to_fit_is_written_whole_for_the_profile_to_be_refused() {
+        // guards: no rule is dropped or shortened; the string past the bound is what stops the call.
+        let long = format!("/{}", "a".repeat(MAX));
+        assert_eq!(at(&long, "$"), re(&format!("^{}$", ci(&long))));
+        // The longest path macOS takes, 1023 bytes, less the few that `^`, `(/|$)` and a last letter need.
+        assert!(at(&format!("/{}", "a".repeat(1016)), "(/|$)").starts_with("(require-all "));
+        assert!(at(&format!("/{}", "a".repeat(1017)), "(/|$)").starts_with("(regex "));
+    }
+
+    #[test]
+    fn a_directorys_names_are_one_regex_where_it_fits_and_one_filter_a_name_past_it() {
+        let names = ["hooks", "config"];
+        let dir = Path::new("/w/p");
+        assert_eq!(
+            names_in(dir, &names, "(/|$)"),
+            re(&format!("^{}/({}|{})(/|$)", ci("/w/p"), ci("hooks"), ci("config")))
+        );
+        let long = format!("/{}", "a".repeat(300));
+        let each = names.map(|n| at(&format!("{long}/{n}"), "(/|$)")).join(" ");
+        assert_eq!(names_in(Path::new(&long), &names, "(/|$)"), format!("(require-any {each})"));
+    }
+
+    // --- both forms against Seatbelt itself ---
+
+    /// Whether a call under a profile that denies making `filter`'s names is stopped from making `path`.
+    #[cfg(target_os = "macos")]
+    fn held(filter: &str, path: &Path) -> bool {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let profile = format!("(version 1)(allow default)(deny file-write-create {filter})");
+        let args = ["-p", &profile, "/usr/bin/touch"];
+        let out = std::process::Command::new("/usr/bin/sandbox-exec").args(args).arg(path).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() || said.contains("Operation not permitted"), "{path:?}: {said}");
+        assert_eq!(out.status.success(), path.symlink_metadata().is_ok(), "{path:?}");
+        !out.status.success()
+    }
+
+    /// Paths near `rel`: itself, each of its prefixes, a segment more, two neighbours swapped, one repeated, one left
+    /// out, two joined, the case flipped, and one character changed on each side of every place in `cuts`.
+    #[cfg(target_os = "macos")]
+    fn near<'a>(rel: &'a str, cuts: &[usize]) -> std::collections::BTreeSet<String> {
+        let segs: Vec<&'a str> = rel.split('/').collect();
+        let flip = |c: char| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() };
+        let mut out = std::collections::BTreeSet::from([rel.to_string(), rel.chars().map(flip).collect()]);
+        out.extend([format!("{rel}/x"), format!("{rel}x"), format!("x/{rel}"), format!("x{rel}")]);
+        for i in 0..segs.len() {
+            let with = |f: &dyn Fn(&mut Vec<&'a str>)| {
+                let mut s = segs.clone();
+                f(&mut s);
+                s.join("/")
+            };
+            out.insert(with(&|s| s.truncate(i + 1)));
+            out.insert(with(&|s| s.insert(i, segs[i])));
+            out.insert(with(&|s| {
+                s.remove(i);
+            }));
+            if i > 0 {
+                out.insert(with(&|s| s.swap(i - 1, i)));
+                out.insert(format!("{}{}", segs[..i].join("/"), segs[i..].join("/")));
+            }
+        }
+        let chars: Vec<char> = rel.chars().collect();
+        for i in cuts.iter().flat_map(|&c| [c.wrapping_sub(1), c]).filter(|&i| i < chars.len() && chars[i] != '/') {
+            let mut c = chars.clone();
+            c[i] = if c[i] == '#' { '%' } else { '#' };
+            out.insert(c.into_iter().collect());
+        }
+        out.retain(|p| !p.is_empty() && !p.starts_with('/'));
+        out
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn several_regexes_hold_what_the_one_does_for_every_path_near_the_held_one() {
+        // guards: a path that has every part of the held one, but in another order or at another depth, is not held.
+        // pin: `.` stands for no non-ASCII character in a Seatbelt regex.
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let rels = [
+            "abcdefgh/ijklmnop/qrstuvwx/yzabcdef",
+            "one/two/one/two/one/two/one/two",
+            "a.b+c/(d)[e]/{f}|g/h^i$j/k*l?m/n\\o",
+            "with space/a \"quote\"/line\nbreak/tab\tend",
+            "é/üü/日本/語.é/😀/a😀b/éclair",
+            "d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t",
+        ];
+        let tails = ["$", "(/|$)", "/", "/[^/]+$"];
+        let all: Vec<(&str, &str)> = rels.iter().flat_map(|&r| tails.map(|t| (r, t))).collect();
+        let run = |n: usize, rel: &str, tail: &str| {
+            let top = base.join(n.to_string());
+            let whole = format!("{}/{rel}", top.display());
+            // A bound that leaves each part a few characters, so the cuts fall all along `rel`.
+            let parts = pieces(&whole, tail, whole.len() + tail.len() + 12).unwrap();
+            assert!(parts.len() > 3, "{parts:?}");
+            let several = format!("(require-all {})", parts.iter().map(|p| re(p)).collect::<Vec<_>>().join(" "));
+            let one = re(&format!("^{}{tail}", ci(&whole)));
+            let before = top.display().to_string().chars().count() + 1;
+            let cuts: Vec<usize> = (1..parts.len())
+                .map(|k| {
+                    let upto = parts[k].chars().zip(std::iter::once('^').chain(whole.chars().map(skip)));
+                    upto.take_while(|(a, b)| a == b).count() - 1
+                })
+                .filter_map(|c| c.checked_sub(before))
+                .collect();
+            let mut seen = [0, 0];
+            for p in near(rel, &cuts) {
+                let made = top.join(&p);
+                let (low, want) = (p.to_ascii_lowercase(), rel.to_ascii_lowercase());
+                let want = match tail {
+                    "$" => low == want,
+                    "(/|$)" => low == want || low.starts_with(&format!("{want}/")),
+                    _ => low.starts_with(&format!("{want}/")),
+                };
+                for (form, filter) in [("one", &one), ("several", &several)] {
+                    assert_eq!(held(filter, &made), want, "{form}, {tail}: {p:?} near {rel:?}");
+                    let _ = std::fs::remove_dir_all(&top);
+                }
+                seen[usize::from(want)] += 1;
+            }
+            assert!(seen[0] > 5 && seen[1] > 0, "{seen:?}");
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    loop {
+                        let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((rel, tail)) = all.get(n) else { return };
+                        run(n, rel, tail);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_path_of_hundreds_of_letters_is_held_by_the_profile_and_its_neighbours_are_not() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        // Segments near the most a name can have, cut inside; with the base, near the most a path can have.
+        for (n, longest) in [(150, 2), (240, 3), (30, 25)] {
+            let segs: Vec<String> =
+                (0..longest).map(|i| "abcdefghij".chars().cycle().skip(i).take(n).collect()).collect();
+            let p = base.join(segs.join("/"));
+            let f = at(&p.to_string_lossy(), "(/|$)");
+            assert!(f.starts_with("(require-all "), "{} letters", p.as_os_str().len());
+            assert!(held(&f, &p), "{n}");
+            let mut last = segs.clone();
+            last[longest - 1].replace_range(n - 1.., "#");
+            let mut turned = segs.clone();
+            turned.reverse();
+            for other in [last, turned, segs[1..].to_vec()] {
+                assert!(!held(&f, &base.join(other.join("/"))), "{n}");
+            }
+        }
+    }
+}

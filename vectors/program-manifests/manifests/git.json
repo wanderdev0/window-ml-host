@@ -1515,6 +1515,49 @@
           "-v": {},
           "--verbose": {}
         }
+      },
+      "worktree": {
+        "effects": [],
+        "paths": "none",
+        "flags": {},
+        "subcommands": {
+          "add": {
+            "effects": [
+              "write-names"
+            ],
+            "paths": "operands",
+            "noPaths": "nothing",
+            "maxOperands": 2,
+            "optionsFirst": true,
+            "repoWide": true,
+            "flags": {
+              "--no-track": {},
+              "-b": {
+                "value": true
+              }
+            }
+          },
+          "prune": {
+            "effects": [
+              "write-names"
+            ],
+            "paths": "repo",
+            "maxOperands": 0,
+            "repoWide": true,
+            "flags": {}
+          },
+          "remove": {
+            "effects": [
+              "write-names"
+            ],
+            "paths": "operands",
+            "noPaths": "nothing",
+            "maxOperands": 1,
+            "optionsFirst": true,
+            "repoWide": true,
+            "flags": {}
+          }
+        }
       }
     },
     "harden": [

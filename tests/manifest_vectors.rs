@@ -52,7 +52,7 @@ fn every_vector_call_describes_as_recorded() {
             assert_eq!(json!(harden_argv(&argv, &d)), c["hardened"], "hardened: {who}");
         }
     }
-    assert_eq!(total, 530);
+    assert_eq!(total, 545);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn every_program_has_a_manifest_and_a_calls_file() {
 
 /// The copy's hash, held by window-ml's `tests/program-manifest.test.mjs` too: a change to a manifest or call fixture
 /// on either side fails both suites until the copy and both pins move together.
-const VECTOR_PIN: &str = "abb0cf8bb4b576e54826a11273967f278eaf37e3f75d95effdfcbdd1d03555bf";
+const VECTOR_PIN: &str = "291d19e38a06d44c2102059b2966875dbc29d790ce5dd4e7d796359afd508b79";
 
 /// The agreed input (lanes 10 and 11, 2026-10-21): every `calls/*.json`, `flavoured/*.json`, `manifests/*.json`,
 /// `resolved/*.json` and `scanners/*.json` by that name, sorted bytewise, one `<sha256 of the raw bytes>  <name>\n` line each (shasum's format), and the sha256 of
@@ -156,7 +156,7 @@ fn every_resolved_row_has_the_recorded_description_before_resolution() {
             assert_eq!(serde_json::to_value(&terms).unwrap(), c["pre"], "pre: {program}: {argv:?}");
         }
     }
-    assert_eq!(total, 334);
+    assert_eq!(total, 340);
 }
 
 /// The manifest shapes window-ml's validator accepts beyond the shipped ones: an entrypoint script tool (no version),

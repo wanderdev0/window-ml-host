@@ -2375,8 +2375,8 @@ fn a_root_with_a_long_path_starts_its_calls_and_holds_the_same_names() {
     }
 }
 
-/// pin: on macOS a hide pattern with hundreds of letters after its first `*` fits no string of a profile, and stops the
-/// call before it runs. The rule is not left out. The same for a path: `sbpl.rs`'s own tests.
+/// pin: on macOS a hide pattern with hundreds of letters after its first `*`, or dozens of `?`, fits no string of a
+/// profile, and stops the call before it runs. The rule is not left out. The same for a path: `sbpl.rs`'s own tests.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_rule_too_long_for_a_profile_stops_the_call() {
@@ -2386,14 +2386,14 @@ fn a_rule_too_long_for_a_profile_stops_the_call() {
         return h.close();
     }
     h.ok("configure", json!({ "roots": [top] }));
-    for (letters, code) in [(200, 0), (300, 65)] {
-        let pattern = format!("{}/*{}", top.display(), "a".repeat(letters));
+    for (c, n, code) in [("a", 200, 0), ("a", 300, 65), ("?", 50, 0), ("?", 70, 65)] {
+        let pattern = format!("{}/*{}", top.display(), c.repeat(n));
         let hide = json!([{ "id": "h1", "effect": "hide", "pattern": pattern }]);
         let (_, d) = h.run(json!({ "argv": ["sh", "-c", "echo ran"], "cwd": top, "hideList": hide }));
         let ran = if code == 0 { "ran\n" } else { "" };
-        assert_eq!((&d["code"], text(&h.read_all(&d["stdout"])).as_str()), (&json!(code), ran), "{letters}: {d}");
+        assert_eq!((&d["code"], text(&h.read_all(&d["stdout"])).as_str()), (&json!(code), ran), "{c} {n}: {d}");
         let refused = json!({ "code": "SandboxFailed", "message": "the OS sandbox did not start the program" });
-        assert_eq!(d["error"], if code == 0 { Value::Null } else { refused }, "{letters}: {d}");
+        assert_eq!(d["error"], if code == 0 { Value::Null } else { refused }, "{c} {n}: {d}");
     }
     h.close();
 }

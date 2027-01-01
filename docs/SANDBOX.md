@@ -227,7 +227,8 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   from its first `*`, `?` or class on is too long for one string: about 250 letters, or about 60 `?`. Then
   `sandbox-exec` refuses the profile, the call ends with exit code 65 and nothing has run. No rule is left out. The
   whole profile is an argument of `sandbox-exec`, so the system's limit on arguments (1 MiB with the environment) holds
-  for it: past that the call does not start (`SandboxFailed`).
+  for it: past that the call does not start (`SandboxFailed`). Under a long root that limit comes before the one of 256
+  repositories.
 - **`.` in a Seatbelt regex matches no non-ASCII character,** and `[^/]+` matches a name of any characters, a newline
   included.
 - **Rule order is not the whole precedence story in Seatbelt.** A later `(allow file-read* (literal p))` does override an

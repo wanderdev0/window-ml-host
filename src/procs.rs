@@ -117,7 +117,7 @@ mod sys {
     }
 
     /// Mach absolute time units to nanoseconds: 125/3 on Apple silicon, 1/1 on Intel. Read as a constant because
-    /// `mach_timebase_info` needs `unsafe`; `a_busy_child_s_cpu_time_tracks_the_wall_clock` fails if it is ever wrong.
+    /// `mach_timebase_info` needs `unsafe`; `a_busy_child_s_cpu_time_is_what_it_reports_itself` fails if it is ever wrong.
     #[cfg(target_arch = "aarch64")]
     const TIMEBASE: (u64, u64) = (125, 3);
     #[cfg(not(target_arch = "aarch64"))]
@@ -231,18 +231,31 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_child_s_cpu_time_tracks_the_wall_clock() {
-        // One core spinning for a second: its CPU time is about a second. A wrong unit (Mach ticks read as nanoseconds,
-        // clock ticks as milliseconds) is off by 24x or more, far outside the band.
-        let mut c = std::process::Command::new("sh").args(["-c", "while :; do :; done"]).spawn().unwrap();
-        let t0 = std::time::Instant::now();
-        let before = cpu_ns(c.id()).unwrap();
+    fn a_busy_child_s_cpu_time_is_what_it_reports_itself() {
+        // The smallest wrong unit is off by ten times (Linux's clock ticks read as milliseconds; Mach ticks read as
+        // nanoseconds are off by 41), so half and twice what the child's own `times` says separate it.
+        let script = "trap 'times; read x; exit' TERM; echo on; while :; do :; done";
+        let mut c = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufRead::lines(std::io::BufReader::new(c.stdout.take().unwrap()));
+        assert_eq!(lines.next().unwrap().unwrap(), "on");
         std::thread::sleep(std::time::Duration::from_millis(1000));
-        let spent = cpu_ns(c.id()).unwrap() - before;
-        let wall = t0.elapsed().as_nanos() as u64;
+        rustix::process::kill_process(rustix::process::Pid::from_child(&c), rustix::process::Signal::TERM).unwrap();
+        // Its first line is the shell's own user and system time, `0m0.970s 0m0.012s`; then it waits, using none.
+        let own = lines.next().unwrap().unwrap();
+        let seconds = |t: &str| -> f64 {
+            let (m, s) = t.trim_end_matches('s').split_once('m').unwrap();
+            m.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap()
+        };
+        let reported = own.split_whitespace().map(seconds).sum::<f64>() * 1e9;
+        let spent = cpu_ns(c.id()).unwrap() as f64;
         let _ = c.kill();
         let _ = c.wait();
-        assert!(spent > wall / 3 && spent < wall * 3 / 2, "cpu {spent} ns over {wall} ns of wall clock");
+        assert!(spent > reported / 2.0 && spent < reported * 2.0, "cpu {spent} ns, the child says {reported} ns");
     }
 
     #[test]

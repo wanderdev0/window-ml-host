@@ -225,7 +225,9 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
   checks a run of its characters and skips what the ones before it check. Two still do not fit: a path within a few
   bytes of the longest one macOS takes (1023) whose names all have five letters or less, and a hide pattern with more
   than about 250 letters after its first `*`, `?` or class. Then `sandbox-exec` refuses the profile, the call ends with
-  exit code 65 and nothing has run. No rule is left out.
+  exit code 65 and nothing has run. No rule is left out. The whole profile is an argument of `sandbox-exec`, so the
+  system's limit on arguments (1 MiB with the environment) holds for it: past that the call does not start
+  (`SandboxFailed`).
 - **`.` in a Seatbelt regex matches no non-ASCII character,** and `[^/]+` matches a name of any characters, a newline
   included.
 - **Rule order is not the whole precedence story in Seatbelt.** A later `(allow file-read* (literal p))` does override an

@@ -54,7 +54,7 @@ pub fn re(r: &str) -> String {
 }
 
 /// The filter for paths that are `head` in any case, then `tail` (a regex fragment, `$` or `(/|$)` at its end where the
-/// match must stop): `^head` `tail` as one regex where that fits, else [`pieces`].
+/// match must stop): `^head` `tail` as one regex where that fits, else several (`pieces`).
 pub fn at(head: &str, tail: &str) -> String {
     held_at(head, tail).unwrap_or_else(|| re(&format!("^{}{tail}", ci(head))))
 }

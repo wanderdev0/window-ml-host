@@ -2392,7 +2392,35 @@ fn a_rule_too_long_for_a_profile_stops_the_call() {
         let (_, d) = h.run(json!({ "argv": ["sh", "-c", "echo ran"], "cwd": top, "hideList": hide }));
         let ran = if code == 0 { "ran\n" } else { "" };
         assert_eq!((&d["code"], text(&h.read_all(&d["stdout"])).as_str()), (&json!(code), ran), "{letters}: {d}");
+        let refused = json!({ "code": "SandboxFailed", "message": "the OS sandbox did not start the program" });
+        assert_eq!(d["error"], if code == 0 { Value::Null } else { refused }, "{letters}: {d}");
     }
+    h.close();
+}
+
+/// pin: on macOS a profile longer than the system takes as arguments stops the call before it runs, with all of its rules
+/// or none of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_profile_too_long_for_an_argument_stops_the_call() {
+    let (_d, top) = root();
+    let mut h = Host::start();
+    if !h.sandbox_available() {
+        return h.close();
+    }
+    h.ok("configure", json!({ "roots": [top] }));
+    let rules = |n: usize| -> Value {
+        let long = format!("{}/{}/{}", top.display(), "a".repeat(190), "b".repeat(190));
+        (0..n).map(|i| json!({ "id": format!("h{i}"), "effect": "hide", "pattern": format!("{long}/{i}") })).collect()
+    };
+    let call = |n| json!({ "argv": ["sh", "-c", "echo ran > ran"], "cwd": top, "hideList": rules(n) });
+    let (_, d) = h.run(call(10));
+    assert_eq!(d["code"], 0, "{d}");
+    std::fs::remove_file(top.join("ran")).unwrap();
+    let id = h.ok("spawn", call(500))["id"].clone();
+    let e = h.call("start", json!({ "id": id })).unwrap_err();
+    assert_eq!(e.0, "SandboxFailed", "{e:?}");
+    assert!(!top.join("ran").exists(), "{e:?}");
     h.close();
 }
 

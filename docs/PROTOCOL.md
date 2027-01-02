@@ -524,7 +524,8 @@ that names it.
 
 A `git worktree remove` is `ok` only when its folder is gone. One that ends with exit 0 while the folder is still there
 has `ok: false`, `code: 0` and `error: { "code": "FolderLeft", "message": … }`, and `done.grant.entry` says whether git
-still has the entry. git ends so when it does not find the folder at its path, and then removes its entry alone. The
+still has the entry. A `done` that says `FolderLeft` names that folder in `done.grant.folder`, also while a directory
+above it is moved away. git ends so when it does not find the folder at its path, and then removes its entry alone. The
 host only reports it: the folder and what is in it stay as they are, and the entry is not made again.
 
 **A hashed path argument that changed since `spawn`** (its `sha256` is not the one the facts reported) refuses the call

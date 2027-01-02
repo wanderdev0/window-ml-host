@@ -246,6 +246,7 @@ fn parse_ls_tree(out: &[u8], rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot_report::CallSnapshot;
 
     // --- reading git's records ---
 
@@ -287,11 +288,23 @@ mod tests {
     }
 
     #[test]
-    fn a_query_runs_the_looked_up_git_and_is_unknown_without_one() {
-        let (_d, repo) = repository();
-        let found = Git::on(&std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>()).found;
-        assert_eq!(Git { found: found.clone(), runs: OnceLock::new() }.ignored(&repo, "a"), Some(false), "control");
-        assert_eq!(Git { found, runs: OnceLock::from(None) }.ignored(&repo, "a"), None);
+    fn with_no_git_behind_the_launcher_every_query_is_unknown_and_the_snapshot_says_why() {
+        let (d, repo) = repository();
+        std::fs::write(repo.root.join("a"), "x").unwrap();
+        let found =
+            Git::on(&std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>()).found.unwrap();
+        let git = |behind: Option<Result<PathBuf, String>>| Git {
+            runs: OnceLock::from(runs(&found, &|_| behind.clone())),
+            found: Some(found.clone()),
+        };
+        let answers = |git: Git| {
+            let (ignored, undoable) = (git.ignored(&repo, "a"), git.undoable(&repo, "a", 1, &mut &b"x"[..]));
+            let snapshot = CallSnapshot::take(git, &repo, &d.path().join("scratch"), None);
+            (ignored, undoable, snapshot.map(|_| ()))
+        };
+        assert_eq!(answers(git(None)), (Some(false), Some(false), Ok(())), "control: the git found is no launcher");
+        let none = git(Some(Err(launcher::NO_GIT.into())));
+        assert_eq!(answers(none), (None, None, Err("git could not be run".into())));
     }
 
     /// An empty repository, as the host reads it.

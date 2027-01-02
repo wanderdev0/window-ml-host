@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 
 use crate::grant::{Checks, Lift, Same};
 use crate::hide_list::{self, Effect, Entry};
+use crate::sbpl::{at, ci, lit, names_in, re};
 
 /// Which sandbox this platform uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1097,14 +1098,14 @@ fn kept_names(kept: &Kept) -> Vec<String> {
     let names = format!("({})", PROTECTED_GIT.iter().map(|n| ci(n)).collect::<Vec<_>>().join("|"));
     let keepers = format!("({})", KEEPERS.map(ci).join("|"));
     let any = re(&format!("/{}/{keepers}/(.+/)?{names}(/|$)", ci(".git")));
-    let branches: Vec<String> = kept.branch_dirs().map(|d| re(&format!("^{}/", ci(&d.to_string_lossy())))).collect();
+    let branches: Vec<String> = kept.branch_dirs().map(|d| at(&d.to_string_lossy(), "/")).collect();
     let mut out = vec![if branches.is_empty() {
         any
     } else {
         format!("(require-all {any} (require-not (require-any {})))", branches.join(" "))
     }];
     let found = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r) || kept.is_among_branches(r));
-    out.extend(found.map(|d| re(&format!("^{}/{names}(/|$)", ci(&d.to_string_lossy())))));
+    out.extend(found.map(|d| names_in(d, PROTECTED_GIT, "(/|$)")));
     out
 }
 
@@ -1119,19 +1120,14 @@ fn is_under_a_git_keeper(p: &Path) -> bool {
 /// in no repository the walk found: a call neither makes nor removes one, so it cannot put a repository there. Nor a
 /// keeper of a repository that [`containing_names`] does not reach.
 fn between_repositories(kept: &Kept) -> Vec<String> {
-    let keeper = format!("({})", KEEPERS.map(ci).join("|"));
     let unreached = kept.repositories.iter().filter(|r| !is_under_a_git_keeper(r));
-    let mut out: Vec<String> = unreached.map(|r| re(&format!("^{}/{keeper}$", ci(&r.to_string_lossy())))).collect();
+    let mut out: Vec<String> = unreached.map(|r| names_in(r, &KEEPERS, "$")).collect();
     out.extend(kept.keepers.iter().map(|k| {
-        let under = re(&format!("^{}/", ci(&k.to_string_lossy())));
+        let under = at(&k.to_string_lossy(), "/");
         // Strictly inside: the repository's own name is not the call's to make or remove either. One regex each: a
         // `subpath` less its `literal` says the same, and took 4 s to load for 256 of them (measured).
-        let inside: Vec<String> = kept
-            .repositories
-            .iter()
-            .filter(|r| r.starts_with(k))
-            .map(|r| re(&format!("^{}/", ci(&r.to_string_lossy()))))
-            .collect();
+        let inside: Vec<String> =
+            kept.repositories.iter().filter(|r| r.starts_with(k)).map(|r| at(&r.to_string_lossy(), "/")).collect();
         if inside.is_empty() {
             return under;
         }
@@ -1157,47 +1153,8 @@ fn containing_names(plan: &Plan) -> Vec<String> {
     }
     tops.sort();
     tops.dedup();
-    out.extend(tops.iter().map(|t| re(&format!("^{}/{}$", ci(&t.to_string_lossy()), ci(".config")))));
+    out.extend(tops.iter().map(|t| at(&format!("{}/.config", t.to_string_lossy()), "$")));
     out
-}
-
-/// A regex fragment matching `s` literally and case-insensitively (macOS filesystems are case-insensitive, and
-/// Seatbelt's regexes are not).
-fn ci(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if c.is_ascii_alphabetic() {
-            out.push('[');
-            out.push(c.to_ascii_lowercase());
-            out.push(c.to_ascii_uppercase());
-            out.push(']');
-        } else if "\\.^$|()[]{}*+?".contains(c) {
-            out.push('\\');
-            out.push(c);
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// An SBPL string literal.
-fn lit(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    out
-}
-
-/// An SBPL regex filter, `(regex "…")`, its pattern as an escaped string literal.
-fn re(r: &str) -> String {
-    format!("(regex {})", lit(Path::new(r)))
 }
 
 /// The profile for one call. Later rules win in SBPL, which the order below relies on.
@@ -1215,7 +1172,7 @@ pub fn seatbelt_profile_with(plan: &Plan, hides: &Hides) -> String {
 
 /// SBPL filter for `p` and everything in it, in any case.
 fn whole(p: &Path) -> String {
-    re(&format!("^{}(/|$)", ci(&p.to_string_lossy())))
+    at(&p.to_string_lossy(), "(/|$)")
 }
 
 /// The rules that lift, for a call with a grant, what the denials before them hold. What comes after them, the host's
@@ -1225,7 +1182,7 @@ fn lifted(lift: &Lift, hides: &Hides) -> Vec<String> {
         .list
         .iter()
         .filter(|e| e.effect == Effect::Hide)
-        .map(|e| re(&e.pattern.sbpl_regex(e.effect)))
+        .map(|e| e.pattern.sbpl_filter(e.effect))
         .chain(hides.targets.iter().map(|t| format!("(subpath {})", lit(t))))
         .collect();
     let but_hidden = |names: String| match hidden.is_empty() {
@@ -1235,7 +1192,7 @@ fn lifted(lift: &Lift, hides: &Hides) -> Vec<String> {
     match lift {
         Lift::Add { git, folder, entry, .. } => {
             // The entries of the other worktrees, which an ordinary call may edit, are not for this one.
-            let others = re(&format!("^{}/", ci(&git.join("worktrees").to_string_lossy())));
+            let others = at(&git.join("worktrees").to_string_lossy(), "/");
             let names = format!("(literal {}) {}", lit(&folder.join(".git")), whole(entry));
             // Both by name: a denial of one operation stands against a later rule for `file-write*`.
             vec![
@@ -1249,7 +1206,7 @@ fn lifted(lift: &Lift, hides: &Hides) -> Vec<String> {
             format!("(allow file-write-unlink {})", but_hidden(format!("{} {}", whole(folder), whole(entry)))),
         ],
         Lift::Prune { worktrees } => {
-            let inside = re(&format!("^{}/", ci(&worktrees.to_string_lossy())));
+            let inside = at(&worktrees.to_string_lossy(), "/");
             vec![format!("(allow file-write-unlink {})", but_hidden(inside))]
         }
     }
@@ -1288,7 +1245,7 @@ fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> 
     if !hides.list.is_empty() {
         p.push("; the person's hiding rules, in ascending precedence".into());
         for e in &hides.list {
-            let r = re(&e.pattern.sbpl_regex(e.effect));
+            let r = e.pattern.sbpl_filter(e.effect);
             p.push(match e.effect {
                 Effect::Hide => format!("(deny file-read* {r})"),
                 Effect::Show => format!("(allow file-read* {r})"),
@@ -1348,7 +1305,7 @@ fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> 
     if !hides.list.is_empty() {
         let roots: Vec<String> = plan.roots.iter().map(|r| format!("(subpath {})", lit(r))).collect();
         for e in &hides.list {
-            let r = re(&e.pattern.sbpl_regex(e.effect));
+            let r = e.pattern.sbpl_filter(e.effect);
             match e.effect {
                 Effect::Hide => p.push(format!("(deny file-write* {r})")),
                 Effect::Show if plan.write != WriteScope::None && !roots.is_empty() => {
@@ -1380,7 +1337,7 @@ fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> 
     // ones are not made either, nor removed.
     let mut containing = containing_names(plan);
     containing.extend(between_repositories(&plan.kept));
-    containing.extend(plan.kept.missing.iter().map(|m| re(&format!("^{}$", ci(&m.to_string_lossy())))));
+    containing.extend(plan.kept.missing.iter().map(|m| at(&m.to_string_lossy(), "$")));
     p.push(format!("(deny file-write-create file-write-unlink {})", containing.join(" ")));
     // Name-immutable top level under `write: "roots"`: the root inode is edit-only (WriteFile/Truncate),
     // so no name directly under a root may be created, removed or renamed. `file-write-create` is
@@ -1390,9 +1347,9 @@ fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> 
     // universal, and what it costs a call: docs/SANDBOX.md.
     if plan.write == WriteScope::Roots {
         for r in &plan.roots {
-            let top = format!("^{}/[^/]+$", ci(&r.to_string_lossy()));
-            p.push(format!("(deny file-write-create {})", re(&top)));
-            p.push(format!("(deny file-write-unlink {})", re(&top)));
+            let top = at(&r.to_string_lossy(), "/[^/]+$");
+            p.push(format!("(deny file-write-create {})", top));
+            p.push(format!("(deny file-write-unlink {})", top));
         }
     }
     if let Some(l) = lift {
@@ -1408,7 +1365,7 @@ fn seatbelt_profile_granted(plan: &Plan, hides: &Hides, lift: Option<&Lift>) -> 
     // re-moded. Creating or writing names inside one is checked on those names and stays as it was.
     let above = held_ancestors(plan, hides);
     if !above.is_empty() {
-        let names: Vec<String> = above.iter().map(|a| re(&format!("^{}$", ci(&a.to_string_lossy())))).collect();
+        let names: Vec<String> = above.iter().map(|a| at(&a.to_string_lossy(), "$")).collect();
         p.push(format!("(deny file-write* {})", names.join(" ")));
     }
     if let ExecScope::ProgramOnly(set) = &plan.exec {
@@ -1661,6 +1618,75 @@ mod tests {
         assert_eq!(landlock_rules(&plan(), 6).forward, None);
         let json = serde_json::to_string(&landlock_rules(&plan(), 6)).unwrap();
         assert!(!json.contains("forward"), "an ordinary ruleset's wire shape is unchanged: {json}");
+    }
+
+    // --- where the name of a held or lifted directory ends ---
+
+    /// Which of `names`, files or directories under `r`, `/bin/sh` could run `command` on under the profile.
+    #[cfg(target_os = "macos")]
+    fn done_under(r: &Path, write: WriteScope, lift: Option<&Lift>, command: &str, names: &[&str]) -> Vec<String> {
+        let kept = crate::kept::find(&[r.to_path_buf()]).unwrap();
+        let plan = Plan { roots: vec![r.to_path_buf()], write, kept, ..plan() };
+        let profile = seatbelt_profile_granted(&plan, &Hides::default(), lift);
+        let script = format!("for n do {command} \"$n\" 2>/dev/null && echo \"$n\"; done; echo end");
+        let mut c = std::process::Command::new(SANDBOX_EXEC);
+        let out = c.args(["-p", &profile, "/bin/sh", "-c", &script, "sh"]).args(names).current_dir(r).output().unwrap();
+        let mut done: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect();
+        assert_eq!(done.pop().as_deref(), Some("end"), "{}", String::from_utf8_lossy(&out.stderr));
+        done
+    }
+
+    /// A repository at the top of a root with a short path, and of one with a long path, whose names take several
+    /// regexes.
+    #[cfg(target_os = "macos")]
+    fn short_and_long_root() -> Vec<(tempfile::TempDir, PathBuf)> {
+        let made = [0, 3].map(|deep| {
+            let d = tempfile::tempdir().unwrap();
+            let top = d.path().canonicalize().unwrap();
+            let r = (0..deep).fold(top, |p, i| p.join(["abcdefghij", "bcdefghija", "cdefghijab"][i].repeat(11)));
+            std::fs::create_dir_all(&r).unwrap();
+            git_init(&r, &[]);
+            (d, r)
+        });
+        made.into()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn git_init(dir: &Path, more: &[&str]) {
+        let mut c = std::process::Command::new("git");
+        assert!(c.args(["init", "-q"]).args(more).current_dir(dir).status().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lift_ends_with_the_name_of_its_folder_and_entry() {
+        for (_d, r) in short_and_long_root() {
+            let trees = r.join(".git/worktrees");
+            for n in ["wt", "wt2", ".git/worktrees/wt", ".git/worktrees/wt2"] {
+                std::fs::create_dir_all(r.join(n)).unwrap();
+                std::fs::write(r.join(n).join("f"), "x").unwrap();
+            }
+            let (folder, entry) = (r.join("wt"), trees.join("wt"));
+            let add = Lift::Add { git: r.join(".git"), existing: vec![], folder: folder.clone(), entry: entry.clone() };
+            let names = [".git/worktrees/wt/new", ".git/worktrees/wt2/new", ".git/worktrees/wt3"];
+            assert_eq!(done_under(&r, WriteScope::None, Some(&add), "mkdir", &names), names[..1], "{r:?}");
+            let remove = Lift::Remove { folder, beside: vec![], entry, others: vec![] };
+            let names = ["wt/f", ".git/worktrees/wt/f", "wt2/f", ".git/worktrees/wt2/f"];
+            assert_eq!(done_under(&r, WriteScope::None, Some(&remove), "rm", &names), names[..2], "{r:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_branch_folder_ends_with_its_name() {
+        for (_d, r) in short_and_long_root() {
+            let sub = r.join(".git/modules/sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            git_init(&sub, &["--bare", "."]);
+            std::fs::create_dir(sub.join("refs2")).unwrap();
+            let names = [".git/modules/sub/refs/config", ".git/modules/sub/refs2/config"];
+            assert_eq!(done_under(&r, WriteScope::Today, None, "mkdir", &names), names[..1], "{r:?}");
+        }
     }
 
     // --- the person's hiding rules ---

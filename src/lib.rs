@@ -29,6 +29,7 @@ pub mod put;
 pub mod register;
 pub mod runner;
 pub mod sandbox;
+pub mod sbpl;
 pub mod session;
 pub mod snapshot;
 pub mod snapshot_bounds;

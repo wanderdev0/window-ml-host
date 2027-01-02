@@ -6210,6 +6210,8 @@ fn a_credentialed_call_finds_the_git_behind_the_launcher_first_and_the_launcher_
     assert!(!built_in.starts_with(r.join("bare")), "{all}");
     if !built_in.exists() {
         assert!(of("bare-helper=").contains("'remote-https' is not a git command"), "{all}");
+    } else {
+        eprintln!("not checked: that the bare link finds no https helper, since {} exists", built_in.display());
     }
     assert_ne!(of("launcher="), "0", "{all}");
     assert!(of("said=").contains("Operation not permitted"), "{all}");
@@ -6222,10 +6224,16 @@ fn a_credentialed_call_finds_the_git_behind_the_launcher_first_and_the_launcher_
 fn a_credentialed_call_of_a_host_with_no_usable_state_directory_runs_and_may_exec_no_git() {
     use std::os::unix::fs::PermissionsExt as _;
     let (_d, r) = root();
-    let state = tempfile::tempdir().unwrap();
-    let body = "echo started\n(git --version) 2>&1; echo \"git=$?\"";
-    let (_b, bin) = fake_program("gh", body);
-    for (mode, runs) in [(0o700, true), (0o755, false)] {
+    let plain = tempfile::tempdir().unwrap();
+    // A directory on a PATH cannot hold a `:`.
+    let colon = tempfile::Builder::new().prefix("a:b").tempdir().unwrap();
+    let folder = std::process::Command::new("/usr/bin/xcode-select").arg("-p").output().unwrap();
+    let real = Path::new(text(&folder.stdout).trim()).join("usr/bin/git").canonicalize().unwrap();
+    let real = real.display();
+    let body =
+        format!("echo started\n(git --version) 2>&1; echo \"git=$?\"\n('{real}' --version) 2>&1; echo \"by path=$?\"");
+    let (_b, bin) = fake_program("gh", &body);
+    for (state, mode, runs) in [(&plain, 0o700, true), (&plain, 0o755, false), (&colon, 0o700, false)] {
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
         let mut h = Host::start_with_env(&[("WMLHOST_STATE_DIR", state.path().to_str().unwrap())]);
         if !holds_credentials(&mut h) {
@@ -6237,6 +6245,7 @@ fn a_credentialed_call_of_a_host_with_no_usable_state_directory_runs_and_may_exe
         let out = text(&h.read_all(&d["stdout"]));
         assert!(out.starts_with("started\n"), "{mode:o}: {out}");
         assert_eq!(out.contains("git=0"), runs, "{mode:o}: {out}");
+        assert_eq!(out.contains("by path=0"), runs, "{mode:o}: {out}");
         assert_eq!(out.contains("Operation not permitted"), !runs, "{mode:o}: {out}");
         h.close();
     }

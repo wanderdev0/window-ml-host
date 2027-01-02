@@ -1614,13 +1614,15 @@ impl Session {
             calls_git = credential::git_set(Some(&path.to_string_lossy()), &in_root);
             if let Some(git) = &calls_git.behind {
                 let state = self.host.owners_dir.as_deref();
-                match state.and_then(|d| crate::launcher::place(d, git)) {
-                    Some(place) => {
-                        match std::env::join_paths(std::iter::once(&place.bin).chain(&p.config.path)) {
-                            Ok(first) => envmap.insert("PATH".into(), first.to_string_lossy().into_owned()),
-                            Err(e) => return failed(Fail("SpawnFailed", e.to_string())),
-                        };
-                        git_names = place.names;
+                // A place whose path holds a `:` cannot be on a PATH: it counts as no place.
+                let found = state.and_then(|d| crate::launcher::place(d, git)).and_then(|place| {
+                    let first = std::env::join_paths(std::iter::once(&place.bin).chain(&p.config.path)).ok()?;
+                    Some((first, place.names))
+                });
+                match found {
+                    Some((first, names)) => {
+                        envmap.insert("PATH".into(), first.to_string_lossy().into_owned());
+                        git_names = names;
                     }
                     // With no place for it the call execs no git, as with none behind the launcher.
                     None => calls_git = credential::CallsGit::default(),

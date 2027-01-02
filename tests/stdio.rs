@@ -7577,9 +7577,14 @@ fn a_remove_that_leaves_its_folder_is_not_ok_whatever_git_ends_with() {
         r.join("sub/wt").display()
     );
     assert_eq!(d["error"], json!({ "code": "FolderLeft", "message": why }));
-    // One that removes its folder is ok, and has no error.
+    // One that git refuses leaves its folder too, and has git's own exit code and no error of the host.
     let mut h2 = Host::start();
     h2.ok("configure", json!({ "roots": [r] }));
+    std::fs::write(r.join("sub/w2/new.txt"), "n\n").unwrap();
+    let d = worktree(&mut h2, &r, &["remove", "sub/w2"]).unwrap();
+    assert_eq!((&d["code"], &d["ok"], d.get("error")), (&json!(128), &json!(false), None), "{d}");
+    std::fs::remove_file(r.join("sub/w2/new.txt")).unwrap();
+    // One that removes its folder is ok, and has no error.
     let d = worktree(&mut h2, &r, &["remove", "sub/w2"]).unwrap();
     assert_eq!((&d["ok"], d.get("error")), (&json!(true), None), "{d}");
     assert!(!r.join("sub/w2").exists());

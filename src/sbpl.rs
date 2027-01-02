@@ -222,17 +222,39 @@ mod tests {
 
     // --- both forms against Seatbelt itself ---
 
-    /// Whether a call under a profile that denies making `filter`'s names is stopped from making `path`.
+    /// Which of `paths`, all below `top`, a call under a profile that holds `filter`'s names may not change. Each is a
+    /// directory and one process tries them all, but for two that differ in case alone: those are one directory here.
     #[cfg(target_os = "macos")]
-    fn held(filter: &str, path: &Path) -> bool {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let profile = format!("(version 1)(allow default)(deny file-write-create {filter})");
-        let args = ["-p", &profile, "/usr/bin/touch"];
-        let out = std::process::Command::new("/usr/bin/sandbox-exec").args(args).arg(path).output().unwrap();
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() || said.contains("Operation not permitted"), "{path:?}: {said}");
-        assert_eq!(out.status.success(), path.symlink_metadata().is_ok(), "{path:?}");
-        !out.status.success()
+    fn held<'a>(filter: &str, top: &Path, paths: &'a std::collections::BTreeSet<String>) -> Vec<(&'a str, bool)> {
+        use std::collections::HashMap;
+        let prefixes = |p: &'a str| p.match_indices('/').map(|(i, _)| i).chain([p.len()]).map(move |i| &p[..i]);
+        let mut turns: Vec<(HashMap<String, &str>, Vec<&str>)> = vec![];
+        for p in paths {
+            let fits = |spelled: &HashMap<String, &str>| {
+                prefixes(p).all(|x| spelled.get(&x.to_lowercase()).is_none_or(|as_| *as_ == x))
+            };
+            let n = turns.iter().position(|(spelled, _)| fits(spelled)).unwrap_or(turns.len());
+            if n == turns.len() {
+                turns.push(Default::default());
+            }
+            turns[n].0.extend(prefixes(p).map(|x| (x.to_lowercase(), x)));
+            turns[n].1.push(p);
+        }
+        let profile = format!("(version 1)(allow default)(deny file-write* {filter})");
+        let tries = r#"for (@ARGV) { print chmod(0755, $_) ? "may\n" : $!{EPERM} ? "held\n" : "$!\n" }"#;
+        let mut out = vec![];
+        for (_, turn) in turns {
+            let made: Vec<_> = turn.iter().map(|p| top.join(p)).collect();
+            made.iter().for_each(|p| std::fs::create_dir_all(p).unwrap());
+            let args = ["-p", &profile, "/usr/bin/perl", "-MErrno", "-e", tries];
+            let o = std::process::Command::new("/usr/bin/sandbox-exec").args(args).args(&made).output().unwrap();
+            let said = String::from_utf8(o.stdout).unwrap();
+            let said: Vec<&str> = said.lines().collect();
+            assert!(said.len() == turn.len() && said.iter().all(|s| ["may", "held"].contains(s)), "{said:?}");
+            out.extend(turn.into_iter().zip(said.iter().map(|s| *s == "held")));
+            std::fs::remove_dir_all(top).unwrap();
+        }
+        out
     }
 
     /// Paths near `rel`: itself, each of its prefixes, a segment more, two neighbours swapped, one repeated, one left
@@ -304,19 +326,20 @@ mod tests {
             let cuts: Vec<usize> = starts.filter_map(|(n, _)| n.checked_sub(before)).collect();
             assert!(!cuts.is_empty(), "{parts:?}");
             let mut seen = [0, 0];
-            for p in near(rel, &cuts) {
-                let made = top.join(&p);
-                let (low, want) = (p.to_ascii_lowercase(), rel.to_ascii_lowercase());
-                let want = match tail {
-                    "$" => low == want,
-                    "(/|$)" => low == want || low.starts_with(&format!("{want}/")),
-                    _ => low.starts_with(&format!("{want}/")),
-                };
-                for (form, filter) in [("one", &one), ("several", &several)] {
-                    assert_eq!(held(filter, &made), want, "{form}, {tail}: {p:?} near {rel:?}");
-                    let _ = std::fs::remove_dir_all(&top);
+            let near = near(rel, &cuts);
+            for (form, filter) in [("one", &one), ("several", &several)] {
+                let tried = held(filter, &top, &near);
+                assert_eq!(tried.len(), near.len());
+                for (p, held) in tried {
+                    let (low, want) = (p.to_ascii_lowercase(), rel.to_ascii_lowercase());
+                    let want = match tail {
+                        "$" => low == want,
+                        "(/|$)" => low == want || low.starts_with(&format!("{want}/")),
+                        _ => low.starts_with(&format!("{want}/")),
+                    };
+                    assert_eq!(held, want, "{form}, {tail}: {p:?} near {rel:?}");
+                    seen[usize::from(want)] += 1;
                 }
-                seen[usize::from(want)] += 1;
             }
             assert!(seen[0] > 5 && seen[1] > 0, "{seen:?}");
         };
@@ -346,14 +369,15 @@ mod tests {
             let p = base.join(segs.join("/"));
             let f = at(&p.to_string_lossy(), "(/|$)");
             assert!(f.starts_with("(require-all "), "{} letters", p.as_os_str().len());
-            assert!(held(&f, &p), "{n}");
             let mut last = segs.clone();
             last[longest - 1].replace_range(n - 1.., "#");
             let mut turned = segs.clone();
             turned.reverse();
-            for other in [last, turned, segs[1..].to_vec()] {
-                assert!(!held(&f, &base.join(other.join("/"))), "{n}");
-            }
+            let own = segs.join("/");
+            let tried = [own.clone(), last.join("/"), turned.join("/"), segs[1..].join("/")].into();
+            let held = held(&f, &base, &tried);
+            assert_eq!(held.iter().filter(|(_, h)| *h).map(|(p, _)| *p).collect::<Vec<_>>(), [own], "{n}");
+            assert_eq!(held.len(), 4, "{n}");
         }
     }
 }

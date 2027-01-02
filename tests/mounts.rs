@@ -990,6 +990,34 @@ fn a_committed_file_is_git_undoable_until_it_is_edited_and_an_ignored_one_is_ign
     e.h.close();
 }
 
+/// The host's own queries use the repository found by `.git`. A directory in its work tree with a git directory's
+/// contents is a directory of files: they have the repository's facts, and no program its config names is started.
+#[test]
+fn a_file_in_a_directory_shaped_like_a_git_directory_has_the_facts_of_the_repository_around_it() {
+    let mut e = Env::new();
+    let p = e.proj.clone();
+    let (store, marker) = (p.join("store"), e.root.join("ran"));
+    git(&p, &["init", "-q"]);
+    std::fs::create_dir(&store).unwrap();
+    git(&store, &["init", "-q", "--bare", "."]);
+    let program = format!("touch '{}'; false", marker.display());
+    for key in ["core.fsmonitor", "core.pager", "core.sshCommand"] {
+        git(&store, &["--git-dir=.", "config", key, &program]);
+    }
+    std::fs::write(p.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(store.join("notes.txt"), "v1\n").unwrap();
+    std::fs::write(store.join("noise.log"), "x").unwrap();
+    git(&p, &["add", "store/notes.txt", ".gitignore"]);
+    git(&p, &["commit", "-q", "-m", "init"]);
+    let m = e.mount("s1");
+    let s = e.stat(&m, "store/notes.txt");
+    assert_eq!((&s["gitUndoable"], &s["ignored"]), (&json!(true), &json!(false)), "{s}");
+    let s = e.stat(&m, "store/noise.log");
+    assert_eq!((&s["gitUndoable"], &s["ignored"]), (&json!(false), &json!(true)), "{s}");
+    assert!(!marker.exists(), "a program of the directory's config ran");
+    e.h.close();
+}
+
 // --- reconfigure ---
 
 #[test]

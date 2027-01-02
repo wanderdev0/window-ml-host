@@ -17,7 +17,6 @@ use crate::fsx;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::hide_list::{self, Effect};
-use crate::launcher;
 use crate::listed;
 use crate::mounts::SESSIONS;
 use crate::put;
@@ -296,11 +295,7 @@ pub fn check(ask: &Ask) -> Result<Checked, String> {
 
 /// The git the host's own queries run, by the file that runs.
 fn own_git(path: &[PathBuf]) -> Option<PathBuf> {
-    let git = Git::on(path).program?.canonicalize().ok()?;
-    match launcher::behind(&git) {
-        None => Some(git),
-        Some(real) => real.ok(),
-    }
+    Git::on(path).program()?.canonicalize().ok()
 }
 
 /// The root whose repository's main work tree `cwd` is in.

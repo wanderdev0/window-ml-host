@@ -243,7 +243,8 @@ pub struct Plan {
     /// Neither readable nor writable: the session's held output.
     pub hidden: Vec<PathBuf>,
     /// Secret-looking paths the call NAMES (its marked path arguments flagged `secret`): readable despite the
-    /// credential denies, because the person approved this exact call with them shown.
+    /// credential denies, because the person approved this exact call with them shown. And the links a credentialed call
+    /// finds git by ([`crate::launcher::place`]), which lie in a hidden directory.
     pub allow_read: Vec<PathBuf>,
     /// The home directory, for the credential stores under it (Linux masks them by path).
     pub home: Option<PathBuf>,

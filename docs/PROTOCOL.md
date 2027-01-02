@@ -522,6 +522,11 @@ What else is left is named and stays.
 for it. `folder` and `entry` are then `null`: what is at `<path>` stays as it is, and the host removes the new entry
 that names it.
 
+A `git worktree remove` is `ok` only when its folder is gone. One that ends with exit 0 while the folder is still there
+has `ok: false`, `code: 0` and `error: { "code": "FolderLeft", "message": … }`, and `done.grant.entry` says whether git
+still has the entry. git ends so when it does not find the folder at its path, and then removes its entry alone. The
+host only reports it: the folder and what is in it stay as they are, and the entry is not made again.
+
 **A hashed path argument that changed since `spawn`** (its `sha256` is not the one the facts reported) refuses the call
 with `PinChanged`, and the call is gone: it is a different program than the one judged, and nothing of it ran. The same
 holds for any stage of a `pipe`. The worker treats it as a call with no manifest, never as a hash to re-approve.
@@ -1244,6 +1249,7 @@ These are the host's own; the worker maps them onto the `ml` wire's codes (`Refu
 | `EnvRefused` | an `env` name on the denylist (`src/env.rs`), which includes every `GH_*`, `GITHUB_*`, `SSL_CERT_*` and `*_PROXY` (any case), `GITPERLLIB` (any case), and every `GIT_*` (any case) but `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `GIT_COMMITTER_DATE` and `GIT_TERMINAL_PROMPT` |
 | `CredentialRefused` | `spawn`: a `credential` the host does not honour: an unknown provider, a manifest hash it did not pin or whose manifest names no such credential, another program, or the hub transport |
 | `GrantRefused` | `start` with a `grant` the call may not have; the message is the reason, and the call is gone |
+| `FolderLeft` | in `done` only: a `git worktree remove` with a `grant` ended with exit 0 and its folder is still there |
 | `SecretUnavailable` | an `env` handle the host's store does not hold; `start`/`pipe` of a credentialed call whose provider gave no token |
 | `Unsupported` | `mode: "container"` this version |
 | `UnknownId` | `start`/`discard`/`cancel`/`pipe`/`peek`/`write`/`commit` (a put's or a store's) of an id that never existed, expired, or already started (`start`, `pipe`) |

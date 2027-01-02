@@ -7535,6 +7535,80 @@ fn a_remove_with_the_grant_is_busy_beside_whatever_may_write_the_root_on_macos()
     h.close();
 }
 
+/// A folder with a `git` that runs the real one, but for a `worktree remove`, which runs the shell's `first` before it.
+fn git_whose_remove_runs(first: &str) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let (git, script) = (real_git_dir().join("git"), d.path().join("git"));
+    // `exec: "program-only"` holds for it: the shell's own words, then the git of the exec path it answers with.
+    let text =
+        format!("#!/bin/sh\nif [ \"$1 $2\" = 'worktree remove' ]; then {first}; fi\nexec '{}' \"$@\"\n", git.display());
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    d
+}
+
+#[test]
+fn a_remove_that_leaves_its_folder_is_not_ok_whatever_git_ends_with() {
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    std::fs::create_dir(r.join("sub")).unwrap();
+    worktrees_of(&r, &["sub/wt", "sub/w2"]);
+    let gone = format!("echo waits; while [ -e '{}' ]; do :; done", r.join("sub").display());
+    let bin = git_whose_remove_runs(&gone);
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r], "path": [bin.path().canonicalize().unwrap(), "/usr/bin", "/bin"] }));
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let f = h.ok("spawn", json!({ "argv": ["git", "worktree", "remove", "sub/wt"], "cwd": r }));
+    let id = f["id"].as_str().unwrap().to_string();
+    h.ok("start", json!({ "id": id, "grant": { "kind": "git-worktree" } }));
+    h.peek_until(&id, json!({}), "stdout", "waits\n".len() as u64);
+    // From here the folder is away, so git takes the worktree for one deleted by hand: it drops the entry, with exit 0.
+    std::fs::rename(r.join("sub"), r.join("aside")).unwrap();
+    let d = h.done(&id);
+    std::fs::rename(r.join("aside"), r.join("sub")).unwrap();
+    assert_eq!((&d["code"], &d["grant"]["entry"]), (&json!(0), &Value::Null), "{d}");
+    assert_eq!(std::fs::read_to_string(r.join("sub/wt/a.txt")).unwrap(), "a\n");
+    assert_eq!(d["ok"], false, "{d}");
+    let why = format!(
+        "git ended with exit 0 and left the worktree's folder {}: it was not removed, and git no longer lists it as a \
+         worktree",
+        r.join("sub/wt").display()
+    );
+    assert_eq!(d["error"], json!({ "code": "FolderLeft", "message": why }));
+    // One that removes its folder is ok, and has no error.
+    let mut h2 = Host::start();
+    h2.ok("configure", json!({ "roots": [r] }));
+    let d = worktree(&mut h2, &r, &["remove", "sub/w2"]).unwrap();
+    assert_eq!((&d["ok"], d.get("error")), (&json!(true), None), "{d}");
+    assert!(!r.join("sub/w2").exists());
+    [h, h2].into_iter().for_each(|h| h.close());
+}
+
+#[test]
+fn a_remove_that_leaves_its_folder_and_its_entry_says_nothing_of_the_list() {
+    let (_d, r) = root();
+    committed(&r, &[("a.txt", "a\n")]);
+    worktrees_of(&r, &["wt"]);
+    let bin = git_whose_remove_runs("exit 0");
+    let mut h = Host::start();
+    h.ok("configure", json!({ "roots": [r], "path": [bin.path().canonicalize().unwrap(), "/usr/bin", "/bin"] }));
+    if !offers_grant(&mut h) {
+        return h.close();
+    }
+    let d = worktree(&mut h, &r, &["remove", "wt"]).unwrap();
+    let named = |n: &str| json!({ "root": r, "name": n });
+    assert_eq!((&d["code"], &d["ok"]), (&json!(0), &json!(false)), "{d}");
+    let grant =
+        json!({ "kind": "git-worktree", "entry": named(".git/worktrees/wt"), "folder": named("wt"), "unexpected": [] });
+    assert_eq!(d["grant"], grant);
+    let folder = r.join("wt");
+    let why = format!("git ended with exit 0 and left the worktree's folder {}: it was not removed", folder.display());
+    assert_eq!(d["error"], json!({ "code": "FolderLeft", "message": why }));
+    h.close();
+}
+
 #[test]
 fn the_root_a_busy_answer_names_is_escaped_and_bounded() {
     let (_d, above) = root();

@@ -631,6 +631,15 @@ impl Run {
         true
     }
 
+    /// The folder of a `remove` that is not gone, wherever it lies by now: asked of the directory held since the check, so
+    /// a parent that is away for the moment does not pass for a removal.
+    pub fn left(&self) -> Option<&Path> {
+        let Lift::Remove { folder, .. } = &self.lift else { return None };
+        let held = self.at(Some(folder))?;
+        // macOS counts links for a directory that is gone too. A linked worktree has its `.git` until git removes it.
+        rustix::fs::statat(&*held.fd, ".git", AtFlags::SYMLINK_NOFOLLOW).is_ok().then_some(folder)
+    }
+
     /// The subtree whose protected names the command itself makes or removes, and which of the two.
     pub fn expected(&self) -> (&Path, &'static str) {
         match &self.lift {

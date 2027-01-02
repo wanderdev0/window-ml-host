@@ -2039,6 +2039,12 @@ impl Session {
             let changed = tripwire::report_but(&protected, run.as_ref().map(grant::Run::expected));
             let mut done = done_event(&id, o, sandboxed, envelope, &changed, &store);
             if let Some(g) = granted {
+                let left = run.as_ref().and_then(grant::Run::left);
+                if let Some(folder) = left.filter(|_| done["ok"] == json!(true)) {
+                    done["ok"] = json!(false);
+                    done["error"] =
+                        json!({ "code": "FolderLeft", "message": folder_left(folder, g["entry"].is_null()) });
+                }
                 done["grant"] = g;
             }
             let (diff, reason) = diff_of(snap, cap, &store).await;
@@ -2524,6 +2530,13 @@ fn program_fact(program: &Path, runs: Option<&Path>, roots: &[PathBuf]) -> Value
         v["runs"] = json!(r);
     }
     v
+}
+
+/// What `done` says of a `git worktree remove` that ended with exit 0 while its folder is still there.
+fn folder_left(folder: &Path, entry_gone: bool) -> String {
+    let unlisted = if entry_gone { ", and git no longer lists it as a worktree" } else { "" };
+    let folder = gitconfig::shown_path(folder);
+    format!("git ended with exit 0 and left the worktree's folder {folder}: it was not removed{unlisted}")
 }
 
 /// The `done` event for an ended call. A sandboxed call whose wrapper refused to start its program reports
@@ -3104,6 +3117,20 @@ mod tests {
         assert_eq!(v, json!({ "path": named, "runs": runs, "inRoot": false, "fingerprint": print }));
         // A git in a root is the repository's, whatever starts it.
         assert_eq!(program_fact(&named, Some(&runs), &[d.path().join("dev")])["inRoot"], true);
+    }
+
+    // --- what a `git worktree remove` that left its folder is told ---
+
+    #[test]
+    fn the_folder_a_remove_left_is_named_escaped_and_bounded() {
+        let said = |p: &str, gone: bool| folder_left(Path::new(p), gone);
+        let end = ": it was not removed, and git no longer lists it as a worktree";
+        let start = "git ended with exit 0 and left the worktree's folder ";
+        assert_eq!(said("/r/a\nb\u{1b}[1m", true), format!("{start}/r/a?b?[1m{end}"));
+        let long = format!("/r/{}", "x".repeat(253));
+        assert_eq!(said(&long, true), format!("{start}{long}{end}"), "256 characters are whole");
+        assert_eq!(said(&format!("{long}y"), true), format!("{start}{long}…{end}"));
+        assert_eq!(said(&format!("{long}y"), false), format!("{start}{long}…: it was not removed"));
     }
 
     // --- what counts as the sandbox refusing to start the program ---

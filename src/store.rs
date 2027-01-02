@@ -3,7 +3,7 @@
 //! hidden from every child by the sandbox, and deleted when the session ends. Its `snap/` holds the calls' snapshot
 //! scratch stores (H13).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -66,6 +66,8 @@ pub struct Store {
     sock: PathBuf,
     snap: PathBuf,
     held: Mutex<HashMap<String, Held>>,
+    /// The calls that outlive the session ([`Store::leave_to`]).
+    left: Mutex<HashSet<String>>,
 }
 
 /// A fresh random hex string of `bytes` bytes.
@@ -94,6 +96,7 @@ impl Store {
             snap: dir.join("snap"),
             dir,
             held: Mutex::new(HashMap::new()),
+            left: Mutex::default(),
         })
     }
 
@@ -226,10 +229,59 @@ impl Store {
         true
     }
 
-    /// Deletes everything. Also run on drop.
+    /// The session directory, which an orphan's row names for whoever sees it end ([`remove_left`]).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The calls that keep running once the session is gone: [`Store::cleanup`] leaves each its temp directory.
+    pub fn leave_to(&self, ids: impl IntoIterator<Item = String>) {
+        self.left.lock().unwrap().extend(ids);
+    }
+
+    /// Deletes everything; with calls left running, everything but their own directories and the ones those lie in. The
+    /// four stay, empty but for that: a call whose sandbox is still being built masks them by path. Also run on drop.
     pub fn cleanup(&self) {
         self.held.lock().unwrap().clear();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let left = self.left.lock().unwrap();
+        if left.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            return;
+        }
+        let none = HashSet::new();
+        for (dir, keep) in [(&self.out, &none), (&self.snap, &none), (&self.tmp, &*left), (&self.sock, &*left)] {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_str().is_some_and(|n| keep.contains(n)) {
+                    continue;
+                }
+                let _ = match e.file_type() {
+                    Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
+                    _ => std::fs::remove_file(e.path()),
+                };
+            }
+        }
+    }
+}
+
+/// Removes what the session of the host process `pid` left at `dir` for its call `id`, now that the call is gone; the
+/// whole directory with the `last` one. Only a directory named and owned as [`Store::create`] makes them.
+pub fn remove_left(dir: &Path, pid: u32, id: &str, last: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let named = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(&format!("wmlhost-{pid}-")))
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let ours = |m: std::fs::Metadata| m.is_dir() && m.uid() == rustix::process::getuid().as_raw();
+    if !dir.is_absolute() || !named || !std::fs::symlink_metadata(dir).is_ok_and(ours) {
+        return;
+    }
+    if last {
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    for d in ["tmp", "sock"] {
+        let _ = std::fs::remove_dir_all(dir.join(d).join(id));
     }
 }
 
@@ -242,6 +294,77 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- what a session leaves for the calls that outlive it ---
+
+    /// The names under `d`, two levels deep.
+    fn names(d: &Path) -> Vec<String> {
+        let ls = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let all = ls(d).into_iter().flat_map(|p| [vec![p.clone()], ls(&p)].concat());
+        let mut v: Vec<String> = all.map(|p| p.strip_prefix(d).unwrap().to_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_session_that_ends_leaves_the_directories_of_its_orphans_and_no_other() {
+        let base = tempfile::tempdir().unwrap();
+        let s = Store::create(base.path()).unwrap();
+        for id in ["c1", "c2", "c3"] {
+            std::fs::write(s.call_tmp(id).unwrap().join("f"), "x").unwrap();
+        }
+        s.call_sock("c2").unwrap();
+        s.call_sock("c3").unwrap();
+        std::fs::write(s.out_dir().join("held"), "x").unwrap();
+        std::fs::create_dir_all(s.snap_dir().join("a/b")).unwrap();
+        s.leave_to(["c1".to_string(), "c2".to_string()]);
+        let dir = s.dir().to_path_buf();
+        s.cleanup();
+        drop(s);
+        assert_eq!(names(&dir), ["out", "snap", "sock", "sock/c2", "tmp", "tmp/c1", "tmp/c2"]);
+        assert!(dir.join("tmp/c1/f").exists());
+        let pid = std::process::id();
+        remove_left(&dir, pid, "c2", false);
+        assert_eq!(names(&dir), ["out", "snap", "sock", "tmp", "tmp/c1"]);
+        remove_left(&dir, pid, "c1", true);
+        assert!(!dir.exists());
+        // With none left running, nothing stays.
+        let s = Store::create(base.path()).unwrap();
+        s.call_tmp("c1").unwrap();
+        s.cleanup();
+        assert!(!s.dir().exists());
+    }
+
+    #[test]
+    fn only_a_session_directory_of_that_host_is_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().canonicalize().unwrap();
+        let pid = std::process::id();
+        let s = Store::create(&base).unwrap();
+        let link = base.join(format!("wmlhost-{pid}-0123456789abcdef"));
+        std::os::unix::fs::symlink(s.dir(), &link).unwrap();
+        for end in ["short", "abc", "0123456789abcde", "0123456789abcdef0", "0123456789abcdeg"] {
+            let name = base.join(format!("wmlhost-{pid}-{end}"));
+            std::fs::create_dir(&name).unwrap();
+            remove_left(&name, pid, "c1", true);
+            assert!(name.exists(), "{end}");
+        }
+        std::fs::create_dir(base.join("other")).unwrap();
+        remove_left(&base.join("other"), pid, "c1", true);
+        assert!(base.join("other").exists());
+        // The session's own directory, by a path from the working directory.
+        let up: PathBuf =
+            std::env::current_dir().unwrap().canonicalize().unwrap().components().skip(1).map(|_| "..").collect();
+        let relative = up.join(s.dir().strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.is_dir());
+        remove_left(&relative, pid, "c1", true);
+        assert!(s.dir().exists(), "a relative path");
+        remove_left(&link, pid, "c1", true);
+        remove_left(s.dir(), pid + 1, "c1", true);
+        assert!(s.dir().exists() && link.symlink_metadata().is_ok());
+        remove_left(s.dir(), pid, "c1", true);
+        assert!(!s.dir().exists());
+    }
 
     // --- held output ---
 

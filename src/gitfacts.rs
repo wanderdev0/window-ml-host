@@ -10,9 +10,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::gitconfig::RepoConfig;
+use crate::launcher;
 
 /// How long one of the host's git queries may take before it is killed and its answer is unknown.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,7 +25,9 @@ const MAX_STDOUT: usize = 1 << 20;
 
 /// What the host's git queries need: the git program, found on the session's PATH.
 pub struct Git {
-    pub program: Option<PathBuf>,
+    found: Option<PathBuf>,
+    /// The file that runs, looked up at the first query: a caller that asks git nothing starts nothing.
+    runs: OnceLock<Option<PathBuf>>,
     /// [`GIT_TIMEOUT`]; only a test has another.
     limit: Duration,
 }
@@ -31,8 +35,14 @@ pub struct Git {
 impl Git {
     /// Finds `git` on `path` the way `spawn` finds a program.
     pub fn on(path: &[PathBuf]) -> Git {
-        let program = path.iter().map(|d| d.join("git")).find(|p| p.is_file());
-        Git { program, limit: GIT_TIMEOUT }
+        let found = path.iter().map(|d| d.join("git")).find(|p| p.is_file());
+        Git { found, runs: OnceLock::new(), limit: GIT_TIMEOUT }
+    }
+
+    /// The git that runs: the one found or, where that is macOS's launcher, the git behind it. `None` when there is no
+    /// git; the launcher is never started.
+    pub fn program(&self) -> Option<&Path> {
+        self.runs.get_or_init(|| runs(self.found.as_deref()?, &launcher::behind)).as_deref()
     }
 
     /// The same git with another limit for each query.
@@ -71,7 +81,7 @@ impl Git {
         stdin: Option<&mut (dyn Read + Send)>,
         cap: usize,
     ) -> Option<(i32, Vec<u8>)> {
-        let program = self.program.as_ref()?;
+        let program = self.program()?;
         let git_dir = repo.git_dir.as_ref()?;
         let mut c = Command::new(program);
         c.env_clear()
@@ -164,12 +174,22 @@ impl Git {
     }
 }
 
+/// The file to run for the git at `found`, with the lookup behind a launcher given, so a test can answer it. Any other
+/// git runs by the path it was found at: a shim may go by the name it was started with.
+fn runs(found: &Path, behind: &dyn Fn(&Path) -> Option<Result<PathBuf, String>>) -> Option<PathBuf> {
+    match behind(&found.canonicalize().ok()?) {
+        None => Some(found.to_path_buf()),
+        Some(git) => git.ok(),
+    }
+}
+
 /// How many `GIT_CONFIG_KEY_<n>` entries [`belt`] sets: a caller adding its own starts numbering here.
-pub const BELT_CONFIG: usize = 4;
+pub const BELT_CONFIG: usize = 5;
 
 /// The environment of every host git query: nothing of the host's but `HOME`'s absence, the person's global and system
-/// config off, the repository named, no optional locks, no prompt, no pager, no fsmonitor, and no automatic
-/// maintenance or gc (either would write into the repository's object store, or start a detached process that does).
+/// config off, the repository named and no other used, no optional locks, no prompt, no pager, no fsmonitor, and no
+/// automatic maintenance or gc (either would write into the repository's object store, or start a detached process that
+/// does).
 pub fn belt(git_dir: &Path, work_tree: &Path) -> Vec<(String, String)> {
     let p = |p: &Path| p.to_string_lossy().into_owned();
     [
@@ -188,6 +208,8 @@ pub fn belt(git_dir: &Path, work_tree: &Path) -> Vec<(String, String)> {
         ("GIT_CONFIG_VALUE_2", "false".into()),
         ("GIT_CONFIG_KEY_3", "gc.auto".into()),
         ("GIT_CONFIG_VALUE_3", "0".into()),
+        ("GIT_CONFIG_KEY_4", "safe.bareRepository".into()),
+        ("GIT_CONFIG_VALUE_4", "explicit".into()),
         ("LC_ALL", "C".into()),
     ]
     .into_iter()
@@ -232,6 +254,7 @@ fn parse_ls_tree(out: &[u8], rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot_report::CallSnapshot;
 
     // --- reading git's records ---
 
@@ -253,6 +276,64 @@ mod tests {
         assert_eq!(parse_ls_tree(b"100644 blob abc\tsub/a.txt\0", "a.txt"), None);
     }
 
+    // --- which git runs ---
+
+    #[test]
+    fn the_git_behind_a_launcher_runs_and_any_other_runs_by_the_path_it_was_found_at() {
+        let d = tempfile::tempdir().unwrap();
+        let (found, real) = (d.path().join("git"), d.path().canonicalize().unwrap().join("shim"));
+        std::fs::write(&real, "x").unwrap();
+        std::os::unix::fs::symlink(&real, &found).unwrap();
+        assert_eq!(runs(&found, &|_| None).as_deref(), Some(&*found), "a shim keeps the name it was started with");
+        let behind = |p: &Path| {
+            assert_eq!(p, real, "the launcher is known by its real path");
+            Some(Ok(PathBuf::from("/dev-folder/usr/bin/git")))
+        };
+        assert_eq!(runs(&found, &behind), Some("/dev-folder/usr/bin/git".into()));
+        // pin: a launcher with no git behind it is no git, and is not started.
+        assert_eq!(runs(&found, &|_| Some(Err("none".into()))), None);
+        assert_eq!(runs(&d.path().join("missing"), &|_| None), None);
+    }
+
+    #[test]
+    fn with_no_git_behind_the_launcher_every_query_is_unknown_and_the_snapshot_says_why() {
+        let (d, repo) = repository();
+        std::fs::write(repo.root.join("a"), "x").unwrap();
+        let found =
+            Git::on(&std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>()).found.unwrap();
+        let git = |behind: Option<Result<PathBuf, String>>| Git {
+            runs: OnceLock::from(runs(&found, &|_| behind.clone())),
+            found: Some(found.clone()),
+            limit: GIT_TIMEOUT,
+        };
+        let answers = |git: Git| {
+            let (ignored, undoable) = (git.ignored(&repo, "a"), git.undoable(&repo, "a", 1, &mut &b"x"[..]));
+            let snapshot = CallSnapshot::take(git, &repo, &d.path().join("scratch"), None);
+            (ignored, undoable, snapshot.map(|_| ()))
+        };
+        assert_eq!(answers(git(None)), (Some(false), Some(false), Ok(())), "control: the git found is no launcher");
+        let none = git(Some(Err(launcher::NO_GIT.into())));
+        assert_eq!(answers(none), (None, None, Err("git could not be run".into())));
+    }
+
+    /// An empty repository, as the host reads it.
+    fn repository() -> (tempfile::TempDir, RepoConfig) {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+        let repo = crate::gitconfig::inspect(&r).unwrap();
+        (d, repo)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_hosts_git_on_usr_bin_is_the_one_behind_the_launcher() {
+        let git = Git::on(&["/usr/bin".into()]);
+        let program = git.program().expect("this Mac has a developer folder");
+        assert_ne!(program, Path::new("/usr/bin/git"));
+        assert_eq!(launcher::behind(Path::new("/usr/bin/git")), Some(Ok(program.to_path_buf())));
+    }
+
     // --- the belt ---
 
     #[test]
@@ -262,9 +343,13 @@ mod tests {
         let pairs: Vec<(String, String)> = (0..BELT_CONFIG)
             .map(|i| (b[&format!("GIT_CONFIG_KEY_{i}")].clone(), b[&format!("GIT_CONFIG_VALUE_{i}")].clone()))
             .collect();
-        for want in
-            [("maintenance.auto", "false"), ("gc.auto", "0"), ("core.fsmonitor", "false"), ("core.pager", "cat")]
-        {
+        for want in [
+            ("maintenance.auto", "false"),
+            ("gc.auto", "0"),
+            ("core.fsmonitor", "false"),
+            ("core.pager", "cat"),
+            ("safe.bareRepository", "explicit"),
+        ] {
             assert!(pairs.contains(&(want.0.into(), want.1.into())), "{want:?} in {pairs:?}");
         }
         assert!(!b.contains_key(&format!("GIT_CONFIG_KEY_{BELT_CONFIG}")), "a caller's first key is free");

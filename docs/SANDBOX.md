@@ -417,9 +417,8 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     under or above it. A credentialed call reads the five names of its git's directory and writes none. The links make
     nothing readable that was not: a read is judged at the file a link leads to, and the developer folder is readable to
     every call, except what a hiding rule holds.
-  - The host's own git queries (ignored files, undoability, the work tree's snapshot) run the first `git` on the
-    session's PATH as it is, so there the launcher is started; what that does on a Mac with no developer tools is not
-    measured.
+  - The host's own git queries (ignored files, undoability, the work tree's snapshot) run the git behind the launcher
+    too. With none there, each answers as it does where no git is installed.
   - Measured with the CommandLineTools only; Xcode's own git is unmeasured.
 - **`write: "roots"` refuses the named casualties above.** That is the cost of asking for a name-immutable top level,
   not a defect: the worker sends it only when the claims permit no new top-level name.

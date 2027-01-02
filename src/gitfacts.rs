@@ -24,13 +24,21 @@ const MAX_STDOUT: usize = 1 << 20;
 /// What the host's git queries need: the git program, found on the session's PATH.
 pub struct Git {
     pub program: Option<PathBuf>,
+    /// [`GIT_TIMEOUT`]; only a test has another.
+    limit: Duration,
 }
 
 impl Git {
     /// Finds `git` on `path` the way `spawn` finds a program.
     pub fn on(path: &[PathBuf]) -> Git {
         let program = path.iter().map(|d| d.join("git")).find(|p| p.is_file());
-        Git { program }
+        Git { program, limit: GIT_TIMEOUT }
+    }
+
+    /// The same git with another limit for each query.
+    #[cfg(test)]
+    pub(crate) fn with_limit(self, limit: Duration) -> Git {
+        Git { limit, ..self }
     }
 
     /// Runs one query in the repository: `(exit code, stdout)`, `None` when git is missing, failed to start, or ran past
@@ -99,7 +107,7 @@ impl Git {
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(s)) => break s,
-                    Ok(None) if started.elapsed() < GIT_TIMEOUT => std::thread::sleep(Duration::from_millis(2)),
+                    Ok(None) if started.elapsed() < self.limit => std::thread::sleep(Duration::from_millis(2)),
                     _ => {
                         // Killing git closes both pipes, so the writer and the reader return and the scope ends.
                         let _ = child.kill();

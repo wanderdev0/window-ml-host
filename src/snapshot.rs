@@ -1223,7 +1223,8 @@ mod tests {
         for i in 0..4000 {
             std::fs::write(many.join(format!("file-{i:05}.txt")), format!("{i}\n")).unwrap();
         }
-        let (g, r) = (git_on_path(), inspect(&root));
+        // The row is about the pipes, not the time a busy machine takes to hash 4 000 files.
+        let (g, r) = (git_on_path().with_limit(std::time::Duration::from_secs(60)), inspect(&root));
         let s = Scratch::new(&g, &r, &scratch_base(&t)).unwrap();
         let entered = s.enter_changes(&g, &r, None).unwrap();
         assert_eq!(entered.hashed, 4000);

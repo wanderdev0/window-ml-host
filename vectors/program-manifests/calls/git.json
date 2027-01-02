@@ -3660,6 +3660,510 @@
         "*.ts",
         "d"
       ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "wt"
+      ],
+      "note": "a linked worktree: the folder, and names in the repository",
+      "described": true,
+      "effects": [
+        "write-names:fs:.:?:?",
+        "write-names:fs:wt:?:?"
+      ],
+      "pathArgs": [
+        {
+          "arg": 3,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "add",
+        "wt"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ],
+      "note": "options first; the commit is described as a written path",
+      "described": true,
+      "effects": [
+        "write-names:fs:.:?:?",
+        "write-names:fs:HEAD:?:?",
+        "write-names:fs:wt:?:?"
+      ],
+      "pathArgs": [
+        {
+          "arg": 5,
+          "role": "write"
+        },
+        {
+          "arg": 6,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "add",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ],
+      "note": "both options",
+      "described": true,
+      "effects": [
+        "write-names:fs:.:?:?",
+        "write-names:fs:HEAD:?:?",
+        "write-names:fs:wt:?:?"
+      ],
+      "pathArgs": [
+        {
+          "arg": 6,
+          "role": "write"
+        },
+        {
+          "arg": 7,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "prune"
+      ],
+      "note": "names in the repository, no operand",
+      "described": true,
+      "effects": [
+        "write-names:fs:.:?:?"
+      ],
+      "pathArgs": [],
+      "actsOnDir": true,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "prune"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "remove",
+        "wt"
+      ],
+      "note": "the folder and names in the repository; its files are not walked",
+      "described": true,
+      "effects": [
+        "write-names:fs:.:?:?",
+        "write-names:fs:wt:?:?"
+      ],
+      "pathArgs": [
+        {
+          "arg": 3,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "remove",
+        "wt"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "remove",
+        "--force",
+        "wt"
+      ],
+      "note": "an unlisted flag: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 4,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "remove",
+        "--force",
+        "wt"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "wt",
+        "-b",
+        "topic"
+      ],
+      "note": "an option after an operand: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 3,
+          "role": "write"
+        },
+        {
+          "arg": 5,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "add",
+        "wt",
+        "-b",
+        "topic"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "wt",
+        "HEAD",
+        "x"
+      ],
+      "note": "too many operands: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 3,
+          "role": "write"
+        },
+        {
+          "arg": 4,
+          "role": "write"
+        },
+        {
+          "arg": 5,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "add",
+        "wt",
+        "HEAD",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "remove",
+        "a",
+        "b"
+      ],
+      "note": "one folder at a time: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 3,
+          "role": "write"
+        },
+        {
+          "arg": 4,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "remove",
+        "a",
+        "b"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "prune",
+        "-v"
+      ],
+      "note": "an unlisted flag on prune: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": true,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "prune",
+        "-v"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "list"
+      ],
+      "note": "another subcommand of worktree: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree"
+      ],
+      "note": "no subcommand of worktree: prints its usage, no effects",
+      "described": true,
+      "effects": [],
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "-C",
+        "sub",
+        "worktree",
+        "add",
+        "wt"
+      ],
+      "note": "another repository's worktree",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 2,
+          "role": "read"
+        },
+        {
+          "arg": 5,
+          "role": "write"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "-C",
+        "sub",
+        "worktree",
+        "add",
+        "wt"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "-C",
+        "sub",
+        "worktree"
+      ],
+      "note": "another directory, no subcommand",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [
+        {
+          "arg": 2,
+          "role": "read"
+        }
+      ],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "-C",
+        "sub",
+        "worktree"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "--help"
+      ],
+      "note": "an unlisted flag on worktree itself: unknown",
+      "described": false,
+      "effects": "unknown",
+      "pathArgs": [],
+      "actsOnDir": false,
+      "runner": false,
+      "okCodes": [
+        0
+      ],
+      "echoes": false,
+      "recursive": false,
+      "hardened": [
+        "git",
+        "--no-pager",
+        "worktree",
+        "--help"
+      ]
     }
   ]
 }

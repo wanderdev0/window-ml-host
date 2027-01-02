@@ -4080,6 +4080,339 @@
         "write-names:fs:/w/-x:true:false:true:true:false",
         "write-names:fs:/w:true:false:true:false:true"
       ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "wt"
+      ],
+      "resolve": {
+        "3": {
+          "kind": "fs",
+          "path": "/w/wt",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "cwd": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        },
+        "repo": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        }
+      },
+      "pre": [
+        {
+          "term": "write-names",
+          "targets": [
+            {
+              "arg": 3,
+              "given": "wt"
+            },
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "repo",
+              "given": "."
+            }
+          ]
+        }
+      ],
+      "effects": [
+        "write-names:fs:/w/wt:true:false:true:true:false",
+        "write-names:fs:/w:true:false:true:false:true"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ],
+      "resolve": {
+        "5": {
+          "kind": "fs",
+          "path": "/w/wt",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "6": {
+          "kind": "fs",
+          "path": "/w/HEAD",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "cwd": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        },
+        "repo": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        }
+      },
+      "pre": [
+        {
+          "term": "write-names",
+          "targets": [
+            {
+              "arg": 5,
+              "given": "wt"
+            },
+            {
+              "arg": 6,
+              "given": "HEAD"
+            },
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "repo",
+              "given": "."
+            }
+          ]
+        }
+      ],
+      "effects": [
+        "write-names:fs:/w/HEAD:true:false:true:true:false",
+        "write-names:fs:/w/wt:true:false:true:true:false",
+        "write-names:fs:/w:true:false:true:false:true"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "add",
+        "--no-track",
+        "-b",
+        "topic",
+        "wt",
+        "HEAD"
+      ],
+      "resolve": {
+        "6": {
+          "kind": "fs",
+          "path": "/w/wt",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "7": {
+          "kind": "fs",
+          "path": "/w/HEAD",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "cwd": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        },
+        "repo": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        }
+      },
+      "pre": [
+        {
+          "term": "write-names",
+          "targets": [
+            {
+              "arg": 6,
+              "given": "wt"
+            },
+            {
+              "arg": 7,
+              "given": "HEAD"
+            },
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "repo",
+              "given": "."
+            }
+          ]
+        }
+      ],
+      "effects": [
+        "write-names:fs:/w/HEAD:true:false:true:true:false",
+        "write-names:fs:/w/wt:true:false:true:true:false",
+        "write-names:fs:/w:true:false:true:false:true"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "prune"
+      ],
+      "resolve": {
+        "cwd": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        },
+        "repo": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        }
+      },
+      "pre": [
+        {
+          "term": "write-names",
+          "targets": [
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "repo",
+              "given": "."
+            }
+          ]
+        }
+      ],
+      "effects": [
+        "write-names:fs:/w:true:false:true:false:true"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree",
+        "remove",
+        "wt"
+      ],
+      "resolve": {
+        "3": {
+          "kind": "fs",
+          "path": "/w/wt",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": true,
+          "isRoot": false
+        },
+        "cwd": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        },
+        "repo": {
+          "kind": "fs",
+          "path": "/w",
+          "inRoot": true,
+          "secret": false,
+          "exists": true,
+          "topLevel": false,
+          "isRoot": true
+        }
+      },
+      "pre": [
+        {
+          "term": "write-names",
+          "targets": [
+            {
+              "arg": 3,
+              "given": "wt"
+            },
+            {
+              "arg": "cwd",
+              "given": "."
+            },
+            {
+              "arg": "repo",
+              "given": "."
+            }
+          ]
+        }
+      ],
+      "effects": [
+        "write-names:fs:/w/wt:true:false:true:true:false",
+        "write-names:fs:/w:true:false:true:false:true"
+      ]
+    },
+    {
+      "argv": [
+        "git",
+        "worktree"
+      ],
+      "resolve": {},
+      "pre": [],
+      "effects": []
     }
   ]
 }

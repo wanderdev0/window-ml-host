@@ -54,6 +54,9 @@ pub struct Entry {
     pub alone: Vec<PathBuf>,
     /// The folder this call removes (src/grant.rs): while it does, no file is put into it or taken out of it.
     pub removing: Option<crate::fsx::DirId>,
+    /// The directory of the session that started the call, which holds its temp directory ([`crate::store`]): removed
+    /// by whoever sees the call end once its host is gone. `None` for a registered group.
+    pub store: Option<PathBuf>,
 }
 
 impl Entry {
@@ -75,7 +78,7 @@ impl Entry {
         let mut v = json!({ "id": self.id, "pgid": self.pgid, "start": self.start, "owner": self.owner,
                 "startedMs": self.started_ms, "deadlineMs": self.deadline_ms, "memoryBound": self.memory_bound,
                 "protected": self.protected, "members": self.members, "writes": self.writes,
-                "worktrees": self.worktrees, "alone": self.alone, "removing": self.removing });
+                "worktrees": self.worktrees, "alone": self.alone, "removing": self.removing, "store": self.store });
         if self.registered {
             v["kind"] = json!("registered");
         }
@@ -107,6 +110,7 @@ impl Entry {
             worktrees: serde_json::from_value(v["worktrees"].clone()).unwrap_or_default(),
             alone: serde_json::from_value(v["alone"].clone()).unwrap_or_default(),
             removing: serde_json::from_value(v["removing"].clone()).unwrap_or_default(),
+            store: serde_json::from_value(v["store"].clone()).unwrap_or_default(),
         })
     }
 }
@@ -328,7 +332,7 @@ fn host_alive(path: &Path) -> bool {
 /// Sweeps one ledger file if its host is gone; `None` if the host is alive, the name is not a ledger's, or its directory
 /// is no longer private. Checked on every pass, not once: a warden runs for as long as an orphan's deadline.
 fn sweep_file(path: &Path) -> Option<Swept> {
-    writer_of(path)?;
+    let (host, _) = writer_of(path)?;
     if !path.parent().is_some_and(private_dir) {
         return None;
     }
@@ -345,10 +349,13 @@ fn sweep_file(path: &Path) -> Option<Swept> {
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Entry::from_json).collect()))
         .unwrap_or_default();
+    let mut gone: Vec<(PathBuf, String)> = Vec::new();
     // Every entry that leaves the ledger here leaves an ended record: nobody is listening for its `done`.
     for en in entries {
+        let kept = en.store.clone().filter(|_| safe_id(&en.id)).map(|s| (s, en.id.clone()));
         if !still_ours(&en) {
             record_ended(path, &en, if leader_reused(&en) { Cause::NotOurs } else { Cause::Exited }, false);
+            gone.extend(kept);
             continue;
         }
         if en.deadline_ms.is_some_and(|d| now < d) {
@@ -359,6 +366,7 @@ fn sweep_file(path: &Path) -> Option<Swept> {
         } else {
             let killed = kill_if_ours(&en);
             record_ended(path, &en, if en.deadline_ms.is_some() { Cause::Deadline } else { Cause::HostLost }, killed);
+            gone.extend(kept);
             if killed {
                 out.killed.push(en);
             }
@@ -372,6 +380,10 @@ fn sweep_file(path: &Path) -> Option<Swept> {
         if std::fs::write(&tmp, body).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
+    }
+    for (dir, id) in gone {
+        let last = !out.orphans.iter().any(|o| o.store.as_ref() == Some(&dir));
+        crate::store::remove_left(&dir, host, &id, last);
     }
     Some(out)
 }
@@ -709,6 +721,7 @@ mod tests {
             worktrees: vec![],
             alone: vec![],
             removing: None,
+            store: None,
         }
     }
 
@@ -1016,6 +1029,37 @@ mod tests {
         let mut c = c;
         let _ = c.kill();
         let _ = c.wait();
+    }
+
+    #[test]
+    fn a_sweep_removes_no_directory_for_a_row_whose_id_is_a_path_or_that_names_no_store() {
+        let (d, dir) = private_tmp();
+        assert!(private_dir(&dir));
+        let above = d.path().join("above");
+        let session = above.join(format!("wmlhost-{}-0123456789abcdef", std::process::id()));
+        for made in ["tmp/c1", "tmp/c2", "sock"] {
+            std::fs::create_dir_all(session.join(made)).unwrap();
+        }
+        std::fs::write(above.join("beside"), "").unwrap();
+        let (mut runs, mut ended) = (sleeper(), sleeper());
+        let store = Some(session.clone());
+        let orphan = Entry { store: store.clone(), ..entry(&runs, Some(now_ms() + 60_000)) };
+        // guards: the check of the id, which is joined to the path that is removed.
+        let path = Entry { id: "../..".into(), store, ..entry(&ended, None) };
+        let older = Entry { id: "c2".into(), ..entry(&ended, None) };
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let p = dead_hosts_ledger(&dir, &[orphan, path, older]);
+        // As an older host writes a row: with no such key.
+        let mut rows: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        rows[2].as_object_mut().unwrap().remove("store").unwrap();
+        std::fs::write(&p, rows.to_string()).unwrap();
+        let left = sweep(&dir, None).orphans;
+        assert_eq!(left.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c1"], "the two ended rows are gone");
+        assert!(above.join("beside").exists(), "what lies above the session directory stays");
+        assert!(session.join("tmp/c1").is_dir() && session.join("tmp/c2").is_dir());
+        runs.kill().unwrap();
+        let _ = runs.wait();
     }
 
     #[test]

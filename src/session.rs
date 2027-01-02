@@ -449,6 +449,7 @@ impl Session {
             }
         }
         if let Some(l) = &self.ledger {
+            self.host.store.leave_to(orphans.iter().filter(|e| !e.registered).map(|e| e.id.clone()));
             l.write(&orphans);
         } else {
             // No ledger and no warden to keep the deadline: an orphan would outlive its owner unseen, so it goes too.
@@ -1794,6 +1795,7 @@ impl Session {
             worktrees: footing.worktrees.clone(),
             alone: footing.alone.clone(),
             removing: footing.removing,
+            store: Some(self.host.store.dir().to_path_buf()),
         };
         let mut st = self.state.lock().unwrap();
         if st.closed {
@@ -1879,6 +1881,7 @@ impl Session {
             worktrees: vec![],
             alone: vec![],
             removing: None,
+            store: None,
         };
         let cancel = Arc::new(Notify::new());
         let meter = Arc::new(Meter::default());

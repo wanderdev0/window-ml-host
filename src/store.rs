@@ -343,11 +343,22 @@ mod tests {
         let s = Store::create(&base).unwrap();
         let link = base.join(format!("wmlhost-{pid}-0123456789abcdef"));
         std::os::unix::fs::symlink(s.dir(), &link).unwrap();
-        for name in ["other", &format!("wmlhost-{pid}-short"), &format!("wmlhost-{pid}-0123456789abcdeg")] {
-            std::fs::create_dir(base.join(name)).unwrap();
-            remove_left(&base.join(name), pid, "c1", true);
-            assert!(base.join(name).exists(), "{name}");
+        for end in ["short", "abc", "0123456789abcde", "0123456789abcdef0", "0123456789abcdeg"] {
+            let name = base.join(format!("wmlhost-{pid}-{end}"));
+            std::fs::create_dir(&name).unwrap();
+            remove_left(&name, pid, "c1", true);
+            assert!(name.exists(), "{end}");
         }
+        std::fs::create_dir(base.join("other")).unwrap();
+        remove_left(&base.join("other"), pid, "c1", true);
+        assert!(base.join("other").exists());
+        // The session's own directory, by a path from the working directory.
+        let up: PathBuf =
+            std::env::current_dir().unwrap().canonicalize().unwrap().components().skip(1).map(|_| "..").collect();
+        let relative = up.join(s.dir().strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.is_dir());
+        remove_left(&relative, pid, "c1", true);
+        assert!(s.dir().exists(), "a relative path");
         remove_left(&link, pid, "c1", true);
         remove_left(s.dir(), pid + 1, "c1", true);
         assert!(s.dir().exists() && link.symlink_metadata().is_ok());

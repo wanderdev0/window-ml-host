@@ -3835,12 +3835,12 @@ fn an_orphan_keeps_its_temp_directory_until_it_ends() {
         let f = h.ok("spawn", a);
         h.ok("start", json!({ "id": f["id"] }));
     };
-    let script = |n: u32, secs: u32| {
-        format!("echo $TMPDIR > w{n}; mv w{n} at{n}; sleep {secs}; echo x > $TMPDIR/f && cat $TMPDIR/f > kept{n}")
+    let script = |n: u32, until: &str| {
+        format!("echo $TMPDIR > w{n}; mv w{n} at{n}; {until}; echo x > $TMPDIR/f && cat $TMPDIR/f > kept{n}")
     };
-    begin(&script(1, 1), &orphan);
-    begin(&script(2, 3), &orphan);
-    begin(&script(3, 30), &json!({}));
+    begin(&script(1, "until [ -e end1 ]; do sleep 0.05; done"), &orphan);
+    begin(&script(2, "until [ -e end2 ]; do sleep 0.05; done"), &orphan);
+    begin(&script(3, "sleep 30"), &json!({}));
     let at = |n: u32| {
         assert!(appears(&r.join(format!("at{n}")), 5000));
         PathBuf::from(std::fs::read_to_string(r.join(format!("at{n}"))).unwrap().trim())
@@ -3858,9 +3858,11 @@ fn an_orphan_keeps_its_temp_directory_until_it_ends() {
     };
     assert!(one.is_dir() && two.is_dir() && !killed.exists(), "an orphan's alone is left");
     assert_eq!(std::fs::read_dir(session.join("out")).unwrap().count(), 0, "no held output is left");
+    std::fs::write(r.join("end1"), "").unwrap();
     assert!(goes(&one), "it goes with its orphan");
     assert_eq!(std::fs::read_to_string(r.join("kept1")).unwrap(), "x\n", "the orphan wrote in it with its host gone");
     assert!(two.is_dir(), "the other orphan still runs");
+    std::fs::write(r.join("end2"), "").unwrap();
     assert!(goes(&session), "the session's directory goes with the last one");
     assert_eq!(std::fs::read_to_string(r.join("kept2")).unwrap(), "x\n");
 }
@@ -3907,6 +3909,25 @@ fn an_orphans_temp_directory_goes_at_the_next_hosts_start_or_status() {
         assert!(!tmp.exists(), "by status: {by_status}");
         next.close();
     }
+}
+
+#[test]
+fn a_session_whose_only_orphan_is_a_registered_group_leaves_no_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let sessions = || {
+        let names = std::fs::read_dir(base.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with("wmlhost-")).collect::<Vec<_>>()
+    };
+    let state = tempfile::tempdir().unwrap();
+    let mut h = Host::start_in(&state.path().join("owners"), &[("TMPDIR", base.path().to_str().unwrap())]);
+    let g = own_group("sleep 30");
+    let orphan =
+        json!({ "pgid": g.id(), "owner": { "session": "s" }, "onOwnerLoss": "orphan", "orphanTimeoutMs": 60_000 });
+    h.ok("register", orphan);
+    assert_eq!(sessions().len(), 1, "the session has its directory here: {:?}", sessions());
+    h.close();
+    assert_eq!(sessions(), Vec::<String>::new());
+    kill_group(g);
 }
 
 #[test]

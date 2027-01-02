@@ -1032,6 +1032,37 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_removes_no_directory_for_a_row_whose_id_is_a_path_or_that_names_no_store() {
+        let (d, dir) = private_tmp();
+        assert!(private_dir(&dir));
+        let above = d.path().join("above");
+        let session = above.join(format!("wmlhost-{}-0123456789abcdef", std::process::id()));
+        for made in ["tmp/c1", "tmp/c2", "sock"] {
+            std::fs::create_dir_all(session.join(made)).unwrap();
+        }
+        std::fs::write(above.join("beside"), "").unwrap();
+        let (mut runs, mut ended) = (sleeper(), sleeper());
+        let store = Some(session.clone());
+        let orphan = Entry { store: store.clone(), ..entry(&runs, Some(now_ms() + 60_000)) };
+        // guards: the check of the id, which is joined to the path that is removed.
+        let path = Entry { id: "../..".into(), store, ..entry(&ended, None) };
+        let older = Entry { id: "c2".into(), ..entry(&ended, None) };
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let p = dead_hosts_ledger(&dir, &[orphan, path, older]);
+        // As an older host writes a row: with no such key.
+        let mut rows: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        rows[2].as_object_mut().unwrap().remove("store").unwrap();
+        std::fs::write(&p, rows.to_string()).unwrap();
+        let left = sweep(&dir, None).orphans;
+        assert_eq!(left.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c1"], "the two ended rows are gone");
+        assert!(above.join("beside").exists(), "what lies above the session directory stays");
+        assert!(session.join("tmp/c1").is_dir() && session.join("tmp/c2").is_dir());
+        runs.kill().unwrap();
+        let _ = runs.wait();
+    }
+
+    #[test]
     fn an_orphan_before_its_deadline_is_kept_and_listed() {
         let (_d, dir) = private_tmp();
         assert!(private_dir(&dir));

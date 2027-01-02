@@ -226,6 +226,14 @@ pub fn build(
     Ok(env)
 }
 
+/// Adds one setting to git's command-line configuration in `env`, which comes before every file's.
+pub fn add_git_config(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
+    let n: usize = env.get("GIT_CONFIG_COUNT").and_then(|n| n.parse().ok()).unwrap_or(0);
+    env.insert(format!("GIT_CONFIG_KEY_{n}"), key.into());
+    env.insert(format!("GIT_CONFIG_VALUE_{n}"), value.into());
+    env.insert("GIT_CONFIG_COUNT".into(), (n + 1).to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

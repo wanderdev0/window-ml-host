@@ -3,6 +3,7 @@
 //! host never decides.
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -17,9 +18,11 @@ use crate::credential::{self, Grant};
 use crate::env::{self, CallEnv, EnvError, NoSecrets, SecretStore};
 use crate::facts;
 use crate::framing::{self, FrameError, MAX_OUT};
+use crate::fsx;
 use crate::gitconfig;
 use crate::gitfacts::Git;
 use crate::glob;
+use crate::grant;
 use crate::held;
 use crate::hide_list::{self, Effect};
 use crate::kept::{self, Kept};
@@ -193,6 +196,7 @@ struct State {
     /// the start, written back after each call, so it outlives this host process; in memory only when it is not kept.
     /// A file is forgotten only by a `show` that releases it or with its root: a reused inode number over-holds.
     held: held::Memory,
+    given: Given,
 }
 
 /// What one call's sandbox means for the session's memory (`State::held`): the root-top files, by device and inode,
@@ -204,9 +208,42 @@ struct Recall {
     links: Option<held::LinkRecall>,
 }
 
+/// What a call may write of the roots and which `.git/worktrees` it holds, for its row in the owner table
+/// ([`owners::Entry::may_fill`]).
+#[derive(Default)]
+struct Footing {
+    writes: Vec<PathBuf>,
+    worktrees: Vec<(PathBuf, String)>,
+    /// The roots it runs alone on ([`owners::Entry::alone`]).
+    alone: Vec<PathBuf>,
+    /// The folder it removes ([`owners::Entry::removing`]).
+    removing: Option<fsx::DirId>,
+}
+
+const REMOVE_RUNS: &str = "a git worktree remove is running in this folder: try again when it has ended";
+
+/// Whether the call may write in its roots.
+fn writes(p: &Pending) -> bool {
+    p.envelope.is_none_or(|e| e.write != WriteScope::None)
+}
+
+/// How long a `git worktree add` waits for another one to make an entry of the same name, and how often it looks.
+const ENTRY_WAIT: Duration = Duration::from_secs(10);
+const ENTRY_LOOK: Duration = Duration::from_millis(10);
+
+/// The entries this host has given to calls (src/grant.rs), each with whether its call is still to make it or running.
+/// Emptied when the last such call ends: a call's report leaves out what others were given while it ran.
+type Given = HashMap<PathBuf, bool>;
+
+/// The entry git makes for `folder` now, unless a call this host gave it to is still to make it.
+fn free_entry(given: &Given, worktrees: &Path, folder: &Path) -> Option<PathBuf> {
+    let entry = grant::entry_path(worktrees, folder, |p| p.symlink_metadata().is_ok());
+    (given.get(&entry) != Some(&true)).then_some(entry)
+}
+
 /// A started call as `launch` hands it back: the process, the next stage's stdin when its stdout is piped on (or the
-/// error that stopped it being handed on), its `unappliedShows`, and its recall.
-type Launched = (runner::Running, Option<Result<Stdio, Fail>>, Value, Recall);
+/// error that stopped it being handed on), its `unappliedShows`, its recall and its footing.
+type Launched = (runner::Running, Option<Result<Stdio, Fail>>, Value, Recall, Footing);
 
 /// Folds recalls into a session's memory, held winning: every file any of them held is remembered, and a file is
 /// forgotten only if one of them showed it and none held it. Each recall's links fold in after ([`held::Memory::apply_links`]).
@@ -351,6 +388,7 @@ where
             warden: false,
             closed: false,
             held: memory,
+            given: Given::new(),
         }),
         tx,
         ledger,
@@ -539,6 +577,9 @@ impl Session {
             } else {
                 vec![]
             },
+            // The grants `start` takes (src/grant.rs): none where the sandbox cannot hold a call to git alone (Linux
+            // without Landlock), and none over the hub.
+            "grants": if self.offers_grants() { json!([grant::KIND]) } else { json!([]) },
             // Over the hub `put` is refused, so it is not offered: the file would land on another machine.
             "put": if matches!(self.host.transport, Transport::Hub { .. }) { Value::Null } else { json!({ "max": put::MAX_PUT }) },
             // The mount calls (src/mounts.rs), refused over the hub like `put`.
@@ -576,6 +617,10 @@ impl Session {
                                "revocationsAgeMs": age, "events": events });
         }
         v
+    }
+
+    fn offers_grants(&self) -> bool {
+        self.host.sandbox.holds_credentials() && matches!(self.host.transport, Transport::Native)
     }
 
     /// The owner table: every running call with its owner and footprint, the orphans other host processes left, and the
@@ -1093,16 +1138,257 @@ impl Session {
         };
         p.envelope = parse_envelope(a.get("envelope"))?;
         p.envelope = applied_envelope(&p);
+        let asks = parse_grant(a.get("grant"))?;
         // The work tree before the program runs (H13), then the protected names: `done` reports what changed since.
         let snap = self.snapshot(&p).await;
         let protected = tripwire::snapshot(&p.config.roots);
-        let (running, _, unapplied, recall) = self.launch(id, &p, Stdio::null(), false)?;
+        // Kept until the call has its row, so that a grant is decided before another call looked at the disk or after its
+        // row is there. Nothing is awaited meanwhile.
+        let (run, starting) = match asks {
+            true => self.grant(&mut p).await.map(|(r, l)| (Some(r), l))?,
+            false => (None, self.starting(&[&p])?),
+        };
+        let launched = self.launch(id, &p, Stdio::null(), false, run.as_ref());
+        if let (Err(_), Some(r)) = (&launched, &run) {
+            self.end_grant(r, false);
+        }
+        let (running, _, unapplied, recall, footing) = launched?;
         self.remember(&[recall]);
         let pid = running.pid;
-        let (cancel, meter, lives) = self.register(id, pid, &p, &protected, false);
+        let (cancel, meter, lives) = self.register(id, pid, &p, &protected, footing, false);
+        drop(starting);
         self.send(json!({ "seq": seq, "value": { "id": id, "pid": pid, "unappliedShows": unapplied } }));
-        self.supervise(id.to_string(), running, (cancel, meter, lives), &p, protected, snap);
+        self.supervise(id.to_string(), running, (cancel, meter, lives), &p, protected, snap, run);
         Ok(())
+    }
+
+    /// Decides on the grant a `start` asks for (src/grant.rs) and makes what the command needs. The call then runs under
+    /// the grant's own bounds: it writes no root but for what the grant lifts, and execs git alone.
+    async fn grant(&self, p: &mut Pending) -> Result<(grant::Run, Option<owners::StartLock>), Fail> {
+        let refuse = |m: String| Fail("GrantRefused", m);
+        if matches!(self.host.transport, Transport::Hub { .. }) {
+            return fail("GrantRefused", "a grant is not offered over the hub");
+        }
+        if !p.sandboxed || !self.offers_grants() {
+            return fail("GrantRefused", "a grant is only for a call in a sandbox that can hold it to git alone");
+        }
+        if p.credential.is_some() || !p.env.plain.is_empty() || !p.env.secrets.is_empty() {
+            return fail("GrantRefused", "a call with a grant carries no credential and sets no environment variable");
+        }
+        let ask = grant::Ask {
+            argv: p.argv.clone(),
+            program: p.program.clone(),
+            cwd: p.cwd.clone(),
+            roots: p.config.roots.clone(),
+            path: p.config.path.clone(),
+            hides: p.hides.list.clone(),
+        };
+        let checked = tokio::task::spawn_blocking(move || grant::check(&ask))
+            .await
+            .map_err(|e| Fail("Failed", e.to_string()))?
+            .map_err(refuse)?;
+        p.envelope = Some(Envelope { write: WriteScope::None, program_only: true, profile: None });
+        let deadline = Instant::now() + ENTRY_WAIT;
+        loop {
+            if let Some(run) = self.take_grant(&checked, &p.config.roots)? {
+                return Ok(run);
+            }
+            if Instant::now() >= deadline {
+                return fail(
+                    "GrantRefused",
+                    "another git worktree add of a folder with this name is still starting: run the command again",
+                );
+            }
+            tokio::time::sleep(ENTRY_LOOK).await;
+        }
+    }
+
+    /// Makes `.git/worktrees` and an `add`'s folder, works out the entry, and refuses while a call that does not hold
+    /// `.git/worktrees` runs. `None` while another call of this host is still to make the entry this one would get: git
+    /// takes the first free name, so there is one such call at a time.
+    fn take_grant(
+        &self,
+        c: &grant::Checked,
+        roots: &[PathBuf],
+    ) -> Result<Option<(grant::Run, Option<owners::StartLock>)>, Fail> {
+        let refuse = |m: String| Fail("GrantRefused", m);
+        let linux = self.host.sandbox.kind == Some(sandbox::Kind::Bwrap);
+        // macOS holds what a `remove` may delete by its path, so there it runs alone on the roots it works in.
+        let alone: Vec<PathBuf> = match &c.what {
+            grant::What::Remove(folder, _) if !linux => {
+                roots.iter().filter(|r| folder.starts_with(r) || c.repo.starts_with(r)).cloned().collect()
+            }
+            _ => vec![],
+        };
+        let lock = if linux || !alone.is_empty() {
+            self.ledger.as_ref().and_then(|l| l.lock_starts(true))
+        } else {
+            self.not_alone(roots)?
+        };
+        let removes = matches!(c.what, grant::What::Remove(..));
+        if removes && lock.is_none() {
+            return Err(refuse(
+                "this host cannot lock its state directory, so it cannot keep other calls out while it removes \
+                 a worktree"
+                    .into(),
+            ));
+        }
+        if !alone.is_empty() && self.any_row(|e| e.may_write(&alone)) {
+            return fail(
+                "Busy",
+                format!(
+                    "another command is still running that may write in {}: run this command again when that one has \
+                         ended",
+                    gitconfig::shown_path(&alone[0])
+                ),
+            );
+        }
+        grant::unmoved(&c.held).map_err(refuse)?;
+        let mut held = c.held.clone();
+        let worktrees = c.worktrees();
+        // Read again under the lock: a name made since the check is among those the call does not write.
+        let before = grant::entries(&worktrees).map_err(refuse)?;
+        if matches!(c.what, grant::What::Add(_))
+            && let Err(e) = c.held(Some(&c.git())).map_err(refuse)?.make(std::ffi::OsStr::new("worktrees"))
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(refuse(format!("the repository's .git/worktrees cannot be made: {e}")));
+        }
+        // A `prune` with none has nothing to remove, and makes none.
+        let made = std::fs::symlink_metadata(&worktrees).ok();
+        if made.as_ref().is_some_and(|m| !m.is_dir()) {
+            return Err(refuse("the repository's .git/worktrees is not a directory".into()));
+        }
+        if made.is_some() && !held.iter().any(|h| h.same.path == worktrees) {
+            let trees = grant::Held::open(&worktrees);
+            held.push(trees.map_err(|_| refuse("the repository's .git/worktrees is not a directory".into()))?);
+        }
+        if linux && made.is_some() && self.any_row(|e| e.may_fill(&worktrees)) {
+            return fail(
+                "Busy",
+                format!(
+                    "another command is still running that could write in .git/worktrees of {}: run this command \
+                     again when that one has ended",
+                    gitconfig::shown_path(&c.repo)
+                ),
+            );
+        }
+        let at = |names: &std::collections::BTreeSet<std::ffi::OsString>, but: Option<&Path>| -> Vec<PathBuf> {
+            names.iter().map(|n| worktrees.join(n)).filter(|p| Some(p.as_path()) != but).collect()
+        };
+        let lift = match &c.what {
+            grant::What::Prune => grant::Lift::Prune { worktrees: worktrees.clone() },
+            grant::What::Remove(folder, entry) => grant::Lift::Remove {
+                folder: folder.clone(),
+                beside: if linux { grant::beside(folder).map_err(refuse)? } else { vec![] },
+                entry: entry.clone(),
+                others: at(&before, Some(entry)),
+            },
+            grant::What::Add(folder) => {
+                let mut st = self.state.lock().unwrap();
+                let Some(entry) = free_entry(&st.given, &worktrees, folder) else { return Ok(None) };
+                let parent = c.held(folder.parent()).map_err(refuse)?;
+                let made = parent.make(folder.file_name().unwrap_or_default()).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => refuse("something is at the path already".into()),
+                    _ => refuse(format!("the folder cannot be made: {e}")),
+                })?;
+                held.push(made);
+                st.given.insert(entry.clone(), true);
+                grant::Lift::Add {
+                    git: c.repo.join(".git"),
+                    existing: at(&before, None),
+                    folder: folder.clone(),
+                    entry,
+                }
+            }
+        };
+        let read_only = if linux { lift.read_only().map_err(refuse)? } else { vec![] };
+        // A `remove` keeps the lock until its row is there: a file call then either ended before it, or sees the row.
+        let lock = lock.filter(|_| !linux || removes);
+        let removing = match &c.what {
+            grant::What::Remove(folder, _) => Some(c.held(Some(folder)).map_err(refuse)?.same.id()),
+            _ => None,
+        };
+        Ok(Some((
+            grant::Run { lift, worktrees, before, roots: roots.to_vec(), held, read_only, alone, removing },
+            lock,
+        )))
+    }
+
+    /// Whether `is` holds for a running call: of this host, of another one, or an orphan.
+    fn any_row(&self, is: impl Fn(&Entry) -> bool) -> bool {
+        let runs = |e: &Entry| is(e) && !owners::members_of(e).is_empty();
+        let mine = self.state.lock().unwrap().entries();
+        // A call of this host counts until its `done`; a group a session registered, while it has members.
+        if mine.iter().any(|e| if e.registered { runs(e) } else { is(e) }) {
+            return true;
+        }
+        let others = self.host.owners_dir.as_ref().map(|dir| owners::other_rows(dir, self.ledger.as_ref()));
+        // Another host's row may be of a call that has ended since.
+        others.into_iter().flatten().any(|e| runs(&e))
+    }
+
+    /// [`Self::not_alone`] for the calls of one `start`: a call that writes no root starts at any time.
+    fn starting(&self, stages: &[&Pending]) -> Result<Option<owners::StartLock>, Fail> {
+        match stages.iter().find(|p| writes(p)) {
+            Some(p) => self.not_alone(&p.config.roots),
+            None => Ok(None),
+        }
+    }
+
+    /// Before anything of this host writes in `roots`: `Busy` while a call runs alone on one of them. None starts until
+    /// the returned lock is dropped.
+    fn not_alone(&self, roots: &[PathBuf]) -> Result<Option<owners::StartLock>, Fail> {
+        let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
+        if self.any_row(|e| owners::overlap(&e.alone, roots)) {
+            return fail("Busy", REMOVE_RUNS);
+        }
+        Ok(lock)
+    }
+
+    /// Whether a file may be put into `dir` or taken out of it: `Busy` while a call removes a folder that is, or holds,
+    /// this very directory. Asked with the lock of [`Self::not_alone`] held.
+    fn not_removed(&self, dir: &OwnedFd) -> Result<(), Fail> {
+        // A directory whose place cannot be read (it is gone, say) counts as inside.
+        let above = fsx::lies_in(dir).ok();
+        if self.any_row(|e| e.removing.is_some_and(|d| above.as_ref().is_none_or(|a| a.contains(&d)))) {
+            return fail("Busy", REMOVE_RUNS);
+        }
+        Ok(())
+    }
+
+    /// The directory a put or a store holds, while there is one.
+    fn staged_dir(&self, id: &str) -> Result<Option<OwnedFd>, Fail> {
+        let st = self.state.lock().unwrap();
+        let staged = st.puts.get(id).or_else(|| st.stores.get(id).map(|s| &s.staged));
+        staged.map(|s| s.dir().try_clone()).transpose().map_err(|e| Fail("Failed", e.to_string()))
+    }
+
+    /// What is left to do when a call with a grant has ended, or did not start: `ok` is exit 0. Returns `done.grant`.
+    fn end_grant(&self, run: &grant::Run, ok: bool) -> Value {
+        let replaced = run.undo_replaced();
+        if !ok {
+            run.undo_folder();
+        }
+        let mut st = self.state.lock().unwrap();
+        let mut own = None;
+        if let grant::Lift::Add { entry, .. } = &run.lift {
+            st.given.insert(entry.clone(), false);
+            own = Some(entry);
+        }
+        let others: Vec<PathBuf> = st.given.keys().filter(|p| Some(*p) != own).cloned().collect();
+        // With no `add` left, none of these names is of a call that ran beside a later one.
+        if !st.given.values().any(|runs| *runs) {
+            st.given.clear();
+        }
+        drop(st);
+        let mut v = run.report(&others);
+        if replaced {
+            // What is at the path is not what this call made.
+            v["folder"] = Value::Null;
+            v["replaced"] = json!(true);
+        }
+        v
     }
 
     /// Runs several pending calls joined by OS pipes: each stage's stdout is the next one's stdin, and only the last
@@ -1136,7 +1422,10 @@ impl Session {
         // against it.
         let snap = self.snapshot(&stages[0]).await;
         let protected = tripwire::snapshot(&stages[0].config.roots);
+        // One lock for the whole pipe, kept until every stage has its row.
+        let starting = self.starting(&stages.iter().collect::<Vec<_>>())?;
         let mut started: Vec<runner::Running> = Vec::new();
+        let mut footings: Vec<Footing> = Vec::new();
         let mut unapplied: Vec<Value> = Vec::new();
         // Every stage resolves its hides against the memory as it was before the pipe; the stages' recalls are applied
         // together once all have started, so no stage's show undoes another's hold.
@@ -1144,9 +1433,10 @@ impl Session {
         let mut failure = None;
         let mut stdin = Stdio::null();
         for (i, (id, p)) in ids.iter().zip(&stages).enumerate() {
-            match self.launch(id, p, stdin, i + 1 < stages.len()) {
-                Ok((r, next, u, m)) => {
+            match self.launch(id, p, stdin, i + 1 < stages.len(), None) {
+                Ok((r, next, u, m, f)) => {
                     started.push(r);
+                    footings.push(f);
                     unapplied.push(u);
                     recalls.push(m);
                     // A stage whose stdout could not be handed on has started all the same: it is ended below with
@@ -1168,6 +1458,7 @@ impl Session {
         // The stages that started ran, even if a later one failed to: their recalls count.
         self.remember(&recalls);
         if let Some(f) = failure {
+            drop(starting);
             // The stages already started never get a `done`: end them, and drop their temp directories.
             for (r, id) in started.into_iter().zip(&ids) {
                 runner::abort(r).await;
@@ -1181,13 +1472,15 @@ impl Session {
             .iter()
             .zip(&pids)
             .zip(&stages)
+            .zip(footings)
             .enumerate()
-            .map(|(i, ((id, pid), p))| self.register(id, *pid, p, &protected, i < last))
+            .map(|(i, (((id, pid), p), f))| self.register(id, *pid, p, &protected, f, i < last))
             .collect();
+        drop(starting);
         // `unappliedShows` is one list per stage, beside `ids` and `pids`: each stage resolved the list on its own.
         self.send(json!({ "seq": seq, "value": { "ids": ids, "pids": pids, "unappliedShows": unapplied } }));
         for (((id, r), handle), p) in ids.into_iter().zip(started).zip(handles).zip(&stages) {
-            self.supervise(id, r, handle, p, protected.clone(), snap.clone());
+            self.supervise(id, r, handle, p, protected.clone(), snap.clone(), None);
         }
         Ok(())
     }
@@ -1238,7 +1531,15 @@ impl Session {
     /// held, and with it the shows the sandbox it started under did not apply (`unappliedShows`). On failure nothing
     /// of it is left behind, except when its stdout cannot be handed on: the call has started by then, so it comes
     /// back with the error in place of the stdin, for the pipe to end it and still count its recall.
-    fn launch(&self, id: &str, p: &Pending, stdin: Stdio, pipe_out: bool) -> Result<Launched, Fail> {
+    fn launch(
+        &self,
+        id: &str,
+        p: &Pending,
+        stdin: Stdio,
+        pipe_out: bool,
+        run: Option<&grant::Run>,
+    ) -> Result<Launched, Fail> {
+        let lift = run.map(|r| &r.lift);
         // A pinned file that changed since its facts were read is a different program than the one judged.
         if let Some((path, _)) = p.pins.iter().find(|(path, h)| facts::file_sha256(path) != *h) {
             return fail("PinChanged", format!("{} changed after its facts were read", path.display()));
@@ -1308,6 +1609,28 @@ impl Session {
         }
         let mut unapplied = p.hides.unapplied_json();
         let mut recall = Recall::default();
+        if lift.is_some() {
+            // A hook the repository or the person's own configuration names does not run: git looks for them here.
+            let hooks = tmp.join("no-hooks");
+            if let Err(e) = std::fs::create_dir(&hooks) {
+                return failed(Fail("SpawnFailed", format!("hooks dir: {e}")));
+            }
+            env::add_git_config(&mut envmap, "core.hooksPath", &hooks.to_string_lossy());
+        }
+        // On Linux a call with a grant writes of the roots what git itself writes there, which is no footing. On macOS a
+        // `remove` runs beside none of them.
+        let mut footing = Footing::default();
+        if lift.is_some() && self.host.sandbox.kind != Some(sandbox::Kind::Bwrap) {
+            footing.writes = p.config.roots.clone();
+        }
+        if lift.is_none() && writes(p) {
+            footing.writes = p.config.roots.clone();
+            // A call outside the sandbox holds none.
+            let all = p.config.roots.iter().filter(|_| p.sandboxed).map(|r| r.join(".git").join("worktrees"));
+            footing.worktrees = all.filter_map(|w| owners::which_dir(&w).map(|which| (w, which))).collect();
+        }
+        footing.alone = run.map(|r| r.alone.clone()).unwrap_or_default();
+        footing.removing = run.and_then(|r| r.removing);
         let prepared = if p.sandboxed {
             let env = p.envelope.unwrap_or_else(Envelope::today);
             let exec = if env.program_only {
@@ -1326,6 +1649,18 @@ impl Session {
                                 }
                             }
                         }
+                        // Git runs its own subcommands by the git in its exec path.
+                        let own = lift.and_then(|_| credential::exec_path(&p.program, &path.to_string_lossy()));
+                        for x in own
+                            .map(|d| d.join("git"))
+                            .filter(|g| g.is_file())
+                            .into_iter()
+                            .flat_map(|g| sandbox::exec_set(&g, &[], None).unwrap_or_default())
+                        {
+                            if !set.contains(&x) {
+                                set.push(x);
+                            }
+                        }
                         ExecScope::ProgramOnly(set)
                     }
                     Err(m) => return failed(Fail("SandboxFailed", m)),
@@ -1334,7 +1669,7 @@ impl Session {
                 ExecScope::Any
             };
             // Found now, and not at the spawn: what a call since made is held too. A call that writes no root needs none.
-            let kept = if env.write == sandbox::WriteScope::None {
+            let kept = if env.write == sandbox::WriteScope::None && lift.is_none() {
                 Kept::default()
             } else {
                 match kept::find(&p.config.roots) {
@@ -1393,9 +1728,17 @@ impl Session {
             };
             recall = Self::recall(&plan, &hides);
             unapplied = hides.unapplied_json();
-            let Some((prog, args)) =
-                sandbox::wrap_with(&self.host.sandbox, &plan, &hides, &p.program, &p.argv[1..], &p.cwd)
-            else {
+            let checks = run.map(grant::Run::checks).unwrap_or_default();
+            let Some((prog, args)) = sandbox::wrap_granted(
+                &self.host.sandbox,
+                &plan,
+                &hides,
+                lift,
+                &checks,
+                &p.program,
+                &p.argv[1..],
+                &p.cwd,
+            ) else {
                 return failed(Fail("SandboxFailed", "the sandbox is not available".into()));
             };
             Prepared { program: prog, args, argv0: None, cwd: p.cwd.clone(), env: envmap, proxy: call_proxy }
@@ -1410,12 +1753,15 @@ impl Session {
             }
         };
         let code = if p.sandboxed { "SandboxFailed" } else { "SpawnFailed" };
+        if let Some(Err(m)) = run.map(|r| grant::unmoved(&r.held)) {
+            return failed(Fail("GrantRefused", m));
+        }
         let mut running = match runner::spawn(prepared, stdin) {
             Ok(r) => r,
             Err(e) => return failed(Fail(code, e.to_string())),
         };
         let next = pipe_out.then(|| running.take_stdout().map_err(|e| Fail(code, format!("pipe: {e}"))));
-        Ok((running, next, unapplied, recall))
+        Ok((running, next, unapplied, recall, footing))
     }
 
     /// Records a started call in the owner table (and its ledger), starts the warden with the first one, and returns the
@@ -1427,6 +1773,7 @@ impl Session {
         pid: u32,
         p: &Pending,
         protected: &Snapshot,
+        footing: Footing,
         piped_out: bool,
     ) -> (Arc<Notify>, Arc<Meter>, Arc<Lives>) {
         let cancel = Arc::new(Notify::new());
@@ -1443,6 +1790,10 @@ impl Session {
             protected: Some(protected.clone()),
             members: Vec::new(),
             registered: false,
+            writes: footing.writes.clone(),
+            worktrees: footing.worktrees.clone(),
+            alone: footing.alone.clone(),
+            removing: footing.removing,
         };
         let mut st = self.state.lock().unwrap();
         if st.closed {
@@ -1524,6 +1875,10 @@ impl Session {
             protected: None,
             members: Vec::new(),
             registered: true,
+            writes: vec![],
+            worktrees: vec![],
+            alone: vec![],
+            removing: None,
         };
         let cancel = Arc::new(Notify::new());
         let meter = Arc::new(Meter::default());
@@ -1644,6 +1999,7 @@ impl Session {
     }
 
     /// Sees a started call to its end in the background, then sends its `done`.
+    #[allow(clippy::too_many_arguments)]
     fn supervise(
         self: &Arc<Self>,
         id: String,
@@ -1652,6 +2008,7 @@ impl Session {
         p: &Pending,
         protected: Snapshot,
         snap: CallSnap,
+        run: Option<grant::Run>,
     ) {
         let s = self.clone();
         let store = self.host.store.clone();
@@ -1675,7 +2032,12 @@ impl Session {
                 }
             }
             store.remove_call_tmp(&id);
-            let mut done = done_event(&id, o, sandboxed, envelope, &tripwire::report(&protected), &store);
+            let granted = run.as_ref().map(|r| s.end_grant(r, o.code == Some(0)));
+            let changed = tripwire::report_but(&protected, run.as_ref().map(grant::Run::expected));
+            let mut done = done_event(&id, o, sandboxed, envelope, &changed, &store);
+            if let Some(g) = granted {
+                done["grant"] = g;
+            }
             let (diff, reason) = diff_of(snap, cap, &store).await;
             done["diff"] = diff;
             if let Some(r) = reason {
@@ -1816,6 +2178,15 @@ impl Session {
         let data = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|e| Fail("BadRequest", format!("bytes is not base64: {e}")))?;
+        // The first bytes make the temp file, beside the target.
+        let _lock = match self.staged_dir(id)?.filter(|_| offset == 0) {
+            Some(dir) => {
+                let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
+                self.not_removed(&dir)?;
+                lock
+            }
+            None => None,
+        };
         let mut st = self.state.lock().unwrap();
         st.sweep();
         let p = match st.puts.get_mut(id) {
@@ -1834,7 +2205,7 @@ impl Session {
     fn commit(&self, a: &Map<String, Value>) -> Result<Value, Refusal> {
         let id = req_str(a, "id")?;
         let replace = opt_bool(a, "replace")?.unwrap_or(false);
-        let mut staged = {
+        let path = {
             let mut st = self.state.lock().unwrap();
             st.sweep();
             if st.stores.contains_key(id) {
@@ -1847,9 +2218,16 @@ impl Session {
                     let m = format!("{} of the declared {} bytes arrived", p.received, p.size);
                     return Err(Fail("BadRequest", m).into());
                 }
-                Some(_) => {}
+                Some(p) => p.path.clone(),
             }
-            st.puts.remove(id).expect("just found")
+        };
+        let _lock = self.not_alone(std::slice::from_ref(&path))?;
+        if let Some(dir) = self.staged_dir(id)? {
+            self.not_removed(&dir)?;
+        }
+        let mut staged = {
+            let mut st = self.state.lock().unwrap();
+            st.puts.remove(id).ok_or_else(|| Fail("UnknownId", format!("no put or store {id:?}")))?
         };
         // A put's target is a path the worker cannot read, so nothing of it is ever restored (SECRET_HANDLES.md).
         if !matches!(a.get("splice"), None | Some(Value::Null)) {
@@ -1901,6 +2279,15 @@ impl Session {
                 .chain(self.host.held_dir.iter().flat_map(|d| [Some(d.clone()), d.canonicalize().ok()]).flatten())
                 .collect(),
             roots: &config.roots,
+        };
+        // A create makes the session's folder in `path`.
+        let _lock = match create.then(|| std::fs::File::open(path).ok()).flatten() {
+            Some(dir) => {
+                let lock = self.ledger.as_ref().and_then(|l| l.lock_starts(false));
+                self.not_removed(&dir.into())?;
+                lock
+            }
+            None => None,
         };
         let other_paths: Vec<&Path> = others.iter().map(|m| m.path.as_path()).collect();
         let (m, made) = Mount::open(id.clone(), session, path, writable, uploads, create, &limits, &other_paths)?;
@@ -2005,7 +2392,12 @@ impl Session {
             st.next_id += 1;
             id
         };
-        let stored = m.store(rel, size, basis, cap, &id, attach)?;
+        let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
+        let stored = m.store(
+            rel,
+            mounts::Storing { size, judged: basis, cap, id: &id, gate: &|d| self.not_removed(d) },
+            attach,
+        )?;
         self.state.lock().unwrap().stores.insert(id.clone(), stored);
         Ok(json!({ "id": id, "mount": m.id, "path": rel, "size": size, "expiresInMs": PENDING_TTL.as_millis() as u64 }))
     }
@@ -2015,6 +2407,14 @@ impl Session {
     /// answer's `size` and `sha256` are those of the bytes that landed. The store is gone afterwards, whatever the
     /// outcome, except a commit short of the size.
     fn commit_store(&self, id: &str, splice: Option<&Value>) -> Result<Value, Refusal> {
+        let into: Vec<PathBuf> = {
+            let st = self.state.lock().unwrap();
+            st.stores.get(id).and_then(|s| st.mounts.get(&s.mount)).map(|m| m.path.clone()).into_iter().collect()
+        };
+        let _lock = self.not_alone(&into)?;
+        if let Some(dir) = self.staged_dir(id)? {
+            self.not_removed(&dir)?;
+        }
         let mut stored = {
             let mut st = self.state.lock().unwrap();
             match st.stores.get(id) {
@@ -2041,12 +2441,16 @@ impl Session {
 
     fn remove(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
         let m = self.mount_of(a)?;
-        m.remove(req_str(a, "path")?, Basis::parse(a.get("basis"))?.as_ref())
+        let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
+        m.remove(req_str(a, "path")?, Basis::parse(a.get("basis"))?.as_ref(), &|d| self.not_removed(d))
     }
 
     fn rename(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
         let m = self.mount_of(a)?;
-        m.rename(req_str(a, "from")?, req_str(a, "to")?, Basis::parse(a.get("basis"))?.as_ref())
+        let _lock = self.not_alone(std::slice::from_ref(&m.path))?;
+        m.rename(req_str(a, "from")?, req_str(a, "to")?, Basis::parse(a.get("basis"))?.as_ref(), &|d| {
+            self.not_removed(d)
+        })
     }
 
     fn cancel(&self, a: &Map<String, Value>) -> Result<Value, Fail> {
@@ -2240,6 +2644,15 @@ fn parse_envelope(v: Option<&Value>) -> Result<Option<Envelope>, Fail> {
         _ => return fail("BadRequest", format!("envelope.exec {e:?} is \"any\" or \"program-only\"")),
     };
     Ok(Some(Envelope { write, program_only, profile: None }))
+}
+
+/// Whether `start` asks for the grant. The worker names the kind and nothing else: anything more is `BadRequest`.
+fn parse_grant(v: Option<&Value>) -> Result<bool, Fail> {
+    let Some(v) = v else { return Ok(false) };
+    match v.as_object() {
+        Some(o) if o.len() == 1 && o.get("kind").and_then(Value::as_str) == Some(grant::KIND) => Ok(true),
+        _ => fail("BadRequest", format!("grant is {{ \"kind\": {:?} }}", grant::KIND)),
+    }
 }
 
 /// The envelope a call runs under: the worker's, or for a credentialed call the worker's write scope with exec always
@@ -2439,6 +2852,44 @@ mod tests {
         assert_eq!(inodes(&memory), [(1, 7)].into());
     }
 
+    // --- a grant: one call at a time is still to make an entry of one name ---
+
+    #[test]
+    fn an_entry_given_to_a_call_that_has_not_made_it_is_not_given_again() {
+        let d = tempfile::tempdir().unwrap();
+        let trees = d.path().join("worktrees");
+        std::fs::create_dir(&trees).unwrap();
+        let (a, b) = (d.path().join("a/wt"), d.path().join("b/wt"));
+        let mut given = Given::new();
+        let first = free_entry(&given, &trees, &a).unwrap();
+        assert_eq!(first, trees.join("wt"));
+        given.insert(first.clone(), true);
+        assert_eq!(free_entry(&given, &trees, &b), None, "the first call is still to make it");
+        std::fs::create_dir(&first).unwrap();
+        assert_eq!(free_entry(&given, &trees, &b), Some(trees.join("wt1")), "it made it, and git takes the next name");
+        std::fs::remove_dir(&first).unwrap();
+        given.insert(first.clone(), false);
+        assert_eq!(free_entry(&given, &trees, &b), Some(first), "it ended without it");
+    }
+
+    #[test]
+    fn a_grant_is_its_kind_and_nothing_else() {
+        assert!(matches!(parse_grant(None), Ok(false)));
+        assert!(matches!(parse_grant(Some(&json!({ "kind": "git-worktree" }))), Ok(true)));
+        for v in [
+            json!(null),
+            json!(true),
+            json!("git-worktree"),
+            json!([]),
+            json!({}),
+            json!({ "kind": "git" }),
+            json!({ "kind": ["git-worktree"] }),
+            json!({ "kind": "git-worktree", "path": "/x" }),
+        ] {
+            assert!(matches!(parse_grant(Some(&v)), Err(Fail("BadRequest", _))), "{v}");
+        }
+    }
+
     // --- register over the hub: refused before anything is looked at ---
 
     /// One call to a fresh session of `transport`, over an in-memory pipe; its answer.
@@ -2572,6 +3023,7 @@ mod tests {
             warden: false,
             closed: false,
             held: held::Memory::default(),
+            given: Given::new(),
         };
         let mk = |id: &str| {
             let fd = put::open_parent(&real).unwrap();

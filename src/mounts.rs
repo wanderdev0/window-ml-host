@@ -177,11 +177,11 @@ pub fn mount_refusal(real: &Path, limits: &Limits, others: &[&Path]) -> Option<S
 
 // --- a held mount ---
 
-type DevIno = (u64, u64);
+pub(crate) type DevIno = (u64, u64);
 
 // The `stat` fields' types differ by platform (`st_dev` is an `i32` on macOS).
 #[allow(clippy::unnecessary_cast)]
-fn dev_ino(st: &Stat) -> DevIno {
+pub(crate) fn dev_ino(st: &Stat) -> DevIno {
     (st.st_dev as u64, st.st_ino as u64)
 }
 
@@ -519,6 +519,18 @@ fn layout_dir(dir: &OwnedFd, name: &str, shown: &str) -> Result<Option<OwnedFd>,
             },
         )),
     }
+}
+
+/// Asked about the directory held for a write before anything is written in it: an error is the call's answer.
+pub type Gate<'a> = &'a dyn Fn(&OwnedFd) -> Result<(), Fail>;
+
+/// What a `store` says of its file, and what is asked before it.
+pub struct Storing<'a> {
+    pub size: u64,
+    pub judged: Option<Basis>,
+    pub cap: u64,
+    pub id: &'a str,
+    pub gate: Gate<'a>,
 }
 
 /// A directory a session mounted.
@@ -1157,21 +1169,15 @@ impl Mount {
     // --- store, remove, rename ---
 
     /// H5, H6, H8: checks a whole-file write of `size` bytes to `rel` and holds its directory; writes nothing. The
-    /// bytes arrive through `write` and land at `commit`, which compares the basis again.
-    pub fn store(
-        &self,
-        rel: &str,
-        size: u64,
-        judged: Option<Basis>,
-        cap: u64,
-        id: &str,
-        attach: bool,
-    ) -> Result<Stored, Refusal> {
+    /// bytes arrive through `write` and land at `commit`, which compares the basis again. `gate` is asked about the
+    /// directory held for it, as in `remove` and `rename`.
+    pub fn store(&self, rel: &str, ask: Storing, attach: bool) -> Result<Stored, Refusal> {
         self.require_writable()?;
         let parts = rel_parts(rel, false)?;
         if attach {
-            return self.store_attached(rel, &parts, size, judged, cap, id);
+            return self.store_attached(rel, &parts, ask);
         }
+        let Storing { size, judged, cap, id, gate } = ask;
         let w = self.walk(&parts)?;
         if w.in_attached {
             return Err(Fail("InAttached", format!("{rel} is in attached/, the uploads as they were given")).into());
@@ -1182,6 +1188,7 @@ impl Mount {
         let Some((dir, name)) = w.at else {
             return Err(Fail("NoParent", format!("{rel}'s directory does not exist")).into());
         };
+        gate(&dir)?;
         // After the hard refusals, so a write no size could make allowed says why.
         if size > cap {
             return Err(Refusal::TooBig { message: format!("{size} bytes is over the cap of {cap}"), size, cap });
@@ -1214,15 +1221,8 @@ impl Mount {
     /// with no control character and at most [`MAX_ATTACH_NAME`] bytes; anything else is `BadRequest`. It makes
     /// `<handle>/` when it is missing (0777 less the umask) and writes `<name>` create-only: `Exists` when something is
     /// there, never a replace. Whether to attach at all is the worker's; the host cannot tell who asked.
-    fn store_attached(
-        &self,
-        rel: &str,
-        parts: &[&str],
-        size: u64,
-        judged: Option<Basis>,
-        cap: u64,
-        id: &str,
-    ) -> Result<Stored, Refusal> {
+    fn store_attached(&self, rel: &str, parts: &[&str], ask: Storing) -> Result<Stored, Refusal> {
+        let Storing { size, judged, cap, id, gate } = ask;
         let shape = || {
             Fail(
                 "BadRequest",
@@ -1258,6 +1258,7 @@ impl Mount {
             )
             .into());
         }
+        gate(&attached)?;
         let dir = match self.step(&attached, handle, &parts[..=n + 1])? {
             Some(d) => d,
             None => {
@@ -1284,7 +1285,7 @@ impl Mount {
     }
 
     /// Deletes a regular file whose basis is the one judged. In `attached/` too: the worker asks first (H6).
-    pub fn remove(&self, rel: &str, judged: Option<&Basis>) -> Result<Value, Fail> {
+    pub fn remove(&self, rel: &str, judged: Option<&Basis>, gate: Gate) -> Result<Value, Fail> {
         self.require_writable()?;
         let parts = rel_parts(rel, false)?;
         let w = self.walk(&parts)?;
@@ -1292,6 +1293,7 @@ impl Mount {
             return fail("Protected", format!("{rel} is a protected name, which no write may touch"));
         }
         let Some((dir, name)) = w.at else { return changed(rel) };
+        gate(&dir)?;
         put::kind_refusal(&put::kind_at(&dir, &name).map_err(io_fail)?, rel)?;
         same_basis(&dir, &name, judged, rel)?;
         rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty()).map_err(io_fail)?;
@@ -1300,7 +1302,7 @@ impl Mount {
 
     /// Renames a regular file to a name that is free, both in this mount and neither in `attached/`. A move across
     /// filesystems fails `EXDEV` and is never made a copy and a delete.
-    pub fn rename(&self, from: &str, to: &str, judged: Option<&Basis>) -> Result<Value, Fail> {
+    pub fn rename(&self, from: &str, to: &str, judged: Option<&Basis>, gate: Gate) -> Result<Value, Fail> {
         self.require_writable()?;
         let (fp, tp) = (rel_parts(from, false)?, rel_parts(to, false)?);
         let (fw, tw) = (self.walk(&fp)?, self.walk(&tp)?);
@@ -1312,6 +1314,8 @@ impl Mount {
         }
         let Some((fdir, fname)) = fw.at else { return changed(from) };
         let Some((tdir, tname)) = tw.at else { return fail("NoParent", format!("{to}'s directory does not exist")) };
+        gate(&fdir)?;
+        gate(&tdir)?;
         put::kind_refusal(&put::kind_at(&fdir, &fname).map_err(io_fail)?, from)?;
         same_basis(&fdir, &fname, judged, from)?;
         match rename_noreplace_at(&fdir, &fname, &tdir, &tname) {

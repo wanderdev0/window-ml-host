@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
 use rustix::fs::{Mode, OFlags};
@@ -21,6 +22,29 @@ pub fn open_beneath(dir: &Path, rel: &Path) -> io::Result<File> {
         other => return other,
     }
     open_beneath_walk(dir, &parts)
+}
+
+/// Opens the directory at the absolute `path` through no symlink, wherever on the way: for the host to work in the very
+/// directory it looked at, by descriptor. On Linux the descriptor only names it (`O_PATH`).
+pub fn open_dir_no_links(path: &Path) -> io::Result<OwnedFd> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path must be absolute"));
+    }
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS | rustix::fs::ResolveFlags::NO_MAGICLINKS,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(fd)
 }
 
 fn normal_components(rel: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
@@ -73,6 +97,33 @@ fn open_beneath_walk(dir: &Path, parts: &[&std::ffi::OsStr]) -> io::Result<File>
     Ok(f)
 }
 
+/// The device and inode of a directory.
+pub type DirId = (u64, u64);
+
+/// Opens a directory only to ask what it is: on Linux without the right to read it.
+#[cfg(target_os = "linux")]
+const LOOK: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+#[cfg(not(target_os = "linux"))]
+const LOOK: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
+
+/// `dir` and every directory it lies in, up to `/`, as they are now: read from the descriptor, so it does not matter how
+/// `dir` was reached or spelled.
+pub fn lies_in(dir: &OwnedFd) -> io::Result<Vec<DirId>> {
+    const DEEPEST: usize = 4096;
+    let id = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|s| crate::mounts::dev_ino(&s));
+    let mut cur = dir.try_clone()?;
+    let mut out = vec![id(&cur)?];
+    while out.len() < DEEPEST {
+        cur = rustix::fs::openat(&cur, "..", LOOK, Mode::empty())?;
+        let up = id(&cur)?;
+        if out.last() == Some(&up) {
+            return Ok(out);
+        }
+        out.push(up);
+    }
+    Err(io::Error::other("the directory lies too deep"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +158,21 @@ mod tests {
         // the portable walk too, which is what macOS runs
         assert!(open_beneath_walk(d.path(), &["link".as_ref()]).is_err());
         assert!(open_beneath_walk(d.path(), &["dirlink".as_ref(), "secret".as_ref()]).is_err());
+    }
+
+    #[test]
+    fn a_directory_opens_through_no_symlink_on_the_way_or_at_the_end() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(r.join("a/b")).unwrap();
+        std::fs::write(r.join("a/f"), "x").unwrap();
+        std::os::unix::fs::symlink("a", r.join("way")).unwrap();
+        std::os::unix::fs::symlink("b", r.join("a/end")).unwrap();
+        assert!(open_dir_no_links(&r.join("a/b")).is_ok());
+        for bad in ["way/b", "a/end", "a/f", "a/none"] {
+            assert!(open_dir_no_links(&r.join(bad)).is_err(), "{bad}");
+        }
+        assert!(open_dir_no_links(Path::new("a/b")).is_err(), "relative");
     }
 
     #[test]

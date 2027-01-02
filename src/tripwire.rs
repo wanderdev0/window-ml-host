@@ -206,9 +206,17 @@ impl Report {
 /// [`changed`], cut at [`MAX_CHANGES`] changes or [`MAX_REPORT_BYTES`] of JSON, whichever comes first. `truncated` too
 /// when the repositories cannot all be read now: what a call made there is then not named.
 pub fn report(before: &Snapshot) -> Report {
+    report_but(before, None)
+}
+
+/// [`report`] without what the call was given a grant to do: under this path, changes of this one kind.
+pub fn report_but(before: &Snapshot, expected: Option<(&Path, &str)>) -> Report {
     let roots = before.roots();
     let found = Found::now(&roots);
-    let all = changes_between(before, &snapshot_with(&roots, &found));
+    let mut all = changes_between(before, &snapshot_with(&roots, &found));
+    if let Some((under, change)) = expected {
+        all.retain(|c| c.change != change || !c.root.join(&c.name).starts_with(under));
+    }
     let (mut changes, mut bytes) = (Vec::new(), 2usize);
     for c in &all {
         let size = serde_json::to_vec(&c.json()).map_or(usize::MAX, |b| b.len()) + 1;

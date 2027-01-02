@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 type Refused = Value;
 
 struct Host {
-    _state: tempfile::TempDir,
+    _state: Option<tempfile::TempDir>,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
@@ -24,8 +24,13 @@ struct Host {
 impl Host {
     fn start(home: &Path) -> Host {
         let state = tempfile::tempdir().unwrap();
+        let h = Host::start_in(&state.path().join("owners"), home);
+        Host { _state: Some(state), ..h }
+    }
+
+    fn start_in(owners: &Path, home: &Path) -> Host {
         let mut child = Command::new(env!("CARGO_BIN_EXE_wmlhost"))
-            .env("WMLHOST_STATE_DIR", state.path().join("owners"))
+            .env("WMLHOST_STATE_DIR", owners)
             .env("HOME", home)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -37,7 +42,7 @@ impl Host {
             .expect("wmlhost starts");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
-        Host { _state: state, child, stdin, stdout, seq: 0 }
+        Host { _state: None, child, stdin, stdout, seq: 0 }
     }
 
     fn recv(&mut self) -> Value {
@@ -2690,4 +2695,167 @@ fn a_remount_by_bytes_the_volume_shows_differently_is_name_rewritten_and_writes_
     mount_u(&mut e, "s1", "rw", "window-ml-files/Notes-1", false).unwrap();
     assert_eq!(std::fs::read(sessions.join("Notes-1.session")).unwrap(), digest_line("s1"));
     e.h.close();
+}
+
+// --- beside a `git worktree remove` that runs alone (src/grant.rs) ---
+
+#[test]
+fn a_mount_changes_nothing_while_a_remove_with_the_grant_runs_on_its_root_on_macos() {
+    let mut e = Env::new();
+    let hello = e.h.ok("hello", json!({}));
+    if !cfg!(target_os = "macos") || hello["grants"] != json!(["git-worktree"]) {
+        return;
+    }
+    e.h.ok("configure", json!({ "roots": [e.proj] }));
+    // A repository at the mount's folder with enough files that git is still at work when it is stopped.
+    let r = e.proj.clone();
+    for i in 0..3000 {
+        std::fs::write(r.join(format!("f{i}")), "x").unwrap();
+    }
+    let git =
+        |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&r).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "many"]);
+    git(&["worktree", "add", "-q", "wt"]);
+    let m = e.mount("s1");
+    let basis = e.basis(&m, "f1");
+    let second = e.basis(&m, "f2");
+    let rename = json!({ "mount": m, "session": "s1", "from": "f2", "to": "g2", "basis": second });
+    let staged = e.begin(&m, "new.txt", &Value::Null, b"new").unwrap();
+    let f = e.h.ok("spawn", json!({ "argv": ["git", "worktree", "remove", "wt"], "cwd": r }));
+    let pid = e.h.ok("start", json!({ "id": f["id"], "grant": { "kind": "git-worktree" } }))["pid"].clone();
+    // By the syscall: procps 4.0.2's `kill` reads a group id that starts with 1 as every process.
+    let group = pid.as_i64().and_then(|p| i32::try_from(p).ok()).and_then(rustix::process::Pid::from_raw).unwrap();
+    let signal = |sig| rustix::process::kill_process_group(group, sig).unwrap();
+    signal(rustix::process::Signal::STOP);
+    let remove = json!({ "mount": m, "session": "s1", "path": "f1", "basis": basis });
+    let store = json!({ "mount": m, "session": "s1", "path": "more.txt", "size": 1 });
+    for (name, args) in
+        [("remove", &remove), ("rename", &rename), ("store", &store), ("commit", &json!({ "id": staged }))]
+    {
+        let why = e.h.raw(name, args.clone()).unwrap_err();
+        assert_eq!(
+            (code_of(&why), why["message"].as_str()),
+            ("Busy", Some("a git worktree remove is running in this folder: try again when it has ended")),
+            "{name}"
+        );
+    }
+    assert!(r.join("f1").exists() && r.join("f2").exists() && !r.join("new.txt").exists());
+    signal(rustix::process::Signal::CONT);
+    let d = e.h.done(f["id"].as_str().unwrap());
+    assert_eq!(d["code"], 0, "{d}");
+    e.h.ok("remove", remove);
+    e.h.ok("rename", rename);
+    e.h.ok("store", store);
+    e.h.ok("commit", json!({ "id": staged }));
+    assert_eq!(std::fs::read(r.join("new.txt")).unwrap(), b"new", "a commit answered with Busy is kept");
+}
+
+// --- a folder a `git worktree remove` takes away (docs/PROTOCOL.md, "A temporary grant") ---
+
+/// A running call of another host whose row says it removes `folder`, as the row of a `remove` with the grant does on
+/// Linux; it runs until the host is closed.
+fn removes(owners: &Path, home: &Path, root: &Path, folder: &Path) -> Host {
+    let mut h = Host::start_in(owners, home);
+    h.ok("configure", json!({ "roots": [root], "sandbox": false }));
+    let id = h.ok("spawn", json!({ "argv": ["sleep", "600"], "cwd": root }))["id"].clone();
+    h.ok("start", json!({ "id": id }));
+    let mut rows = std::fs::read_dir(owners).unwrap().map(|e| e.unwrap().path());
+    let file = rows.find(|p| p.extension().is_some_and(|x| x == "json")).expect("the call's row");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let m = std::fs::metadata(folder).unwrap();
+    v[0]["removing"] = json!([m.dev(), m.ino()]);
+    std::fs::write(&file, v.to_string()).unwrap();
+    h
+}
+
+#[test]
+fn no_file_goes_into_or_out_of_a_folder_while_it_is_removed_however_it_is_reached() {
+    let (_t, root) = tmp();
+    let (_s, state) = tmp();
+    let (_h, home) = tmp_home();
+    let owners = state.join("owners");
+    let (proj, wt) = (root.join("proj"), root.join("proj/wt"));
+    std::fs::create_dir_all(wt.join("sub")).unwrap();
+    std::fs::create_dir(proj.join("wt2")).unwrap();
+    for f in ["a.txt", "b.txt", "wt/in.txt", "wt2/c.txt"] {
+        std::fs::write(proj.join(f), "x").unwrap();
+    }
+    symlink(&wt, root.join("link")).unwrap();
+    let mut h = Host::start_in(&owners, &home);
+    h.ok("configure", json!({ "roots": [root], "sandbox": false }));
+    // The project, and the folder itself mounted by a symlink to it.
+    let mount = |h: &mut Host, s: &str, p: &Path| {
+        h.ok("mount", json!({ "session": s, "path": p, "mode": "rw" }))["id"].as_str().unwrap().to_string()
+    };
+    let m = mount(&mut h, "s1", &proj);
+    let linked = mount(&mut h, "s2", &root.join("link"));
+    let store = |s: &str, m: &str, p: &str| json!({ "session": s, "mount": m, "path": p, "size": 1, "basis": null });
+    // Two stores from before: one with its bytes, one without any.
+    let full = h.ok("store", store("s1", &m, "wt/early.txt"))["id"].clone();
+    h.ok("write", json!({ "id": full, "offset": 0, "bytes": b64(b"1") }));
+    let empty = h.ok("store", store("s1", &m, "wt/late.txt"))["id"].clone();
+    let put = h.ok("put", json!({ "path": "proj/wt/put.txt", "cwd": root, "size": 0 }))["id"].clone();
+    let later = h.ok("put", json!({ "path": "proj/wt/sub/later.txt", "cwd": root, "size": 1 }))["id"].clone();
+    let basis = |h: &mut Host, p: &str| h.ok("stat", st(&m, p))["basis"].clone();
+    let (a, b, i, c) =
+        (basis(&mut h, "a.txt"), basis(&mut h, "b.txt"), basis(&mut h, "wt/in.txt"), basis(&mut h, "wt2/c.txt"));
+
+    let remover = removes(&owners, &home, &root, &wt);
+    let busy = |h: &mut Host, call: &str, args: Value| {
+        let e = h.raw(call, args.clone()).expect_err(&format!("{call} {args}"));
+        assert_eq!(e["code"], "Busy", "{call} {args}: {e}");
+        assert_eq!(e["message"], "a git worktree remove is running in this folder: try again when it has ended");
+    };
+    let mv = |from: &str, to: &str, basis: &Value| json!({ "session": "s1", "mount": m, "from": from, "to": to, "basis": basis });
+    busy(&mut h, "store", store("s1", &m, "wt/new.txt"));
+    busy(&mut h, "store", store("s1", &m, "wt/sub/new.txt"));
+    busy(&mut h, "store", store("s2", &linked, "sub/new.txt"));
+    busy(&mut h, "rename", mv("a.txt", "wt/a.txt", &a));
+    busy(&mut h, "rename", mv("wt/in.txt", "out.txt", &i));
+    busy(&mut h, "remove", json!({ "session": "s1", "mount": m, "path": "wt/in.txt", "basis": i }));
+    busy(&mut h, "commit", json!({ "id": full }));
+    busy(&mut h, "write", json!({ "id": empty, "offset": 0, "bytes": b64(b"1") }));
+    busy(&mut h, "write", json!({ "id": later, "offset": 0, "bytes": b64(b"1") }));
+    assert_eq!(leftovers(&wt).len(), 1, "the early store's own, and none of a refused write");
+    assert!(leftovers(&wt.join("sub")).is_empty());
+    busy(&mut h, "commit", json!({ "id": put }));
+    busy(
+        &mut h,
+        "mount",
+        json!({ "session": "s3", "path": root.join("link/sub"), "mode": "rw", "uploads": "window-ml-files/s3", "create": true }),
+    );
+    // Where names are the same in either case, another spelling is the same folder.
+    if proj.join("WT").exists() {
+        busy(&mut h, "store", store("s1", &m, "WT/new.txt"));
+    }
+    assert_eq!(
+        std::fs::read_dir(&wt)
+            .unwrap()
+            .filter(|e| !e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".wmlhost-put-"))
+            .count(),
+        2,
+        "sub and in.txt"
+    );
+    assert!(std::fs::read_dir(wt.join("sub")).unwrap().next().is_none());
+
+    // Beside the folder, one whose name begins as its name does included, all four go through.
+    let id = h.ok("store", store("s1", &m, "wt2/new.txt"))["id"].clone();
+    h.ok("write", json!({ "id": id, "offset": 0, "bytes": b64(b"1") }));
+    h.ok("commit", json!({ "id": id }));
+    h.ok("rename", mv("a.txt", "wt2/a.txt", &a));
+    h.ok("rename", mv("wt2/c.txt", "c.txt", &c));
+    h.ok("remove", json!({ "session": "s1", "mount": m, "path": "b.txt", "basis": b }));
+
+    // When the call has ended the refused ones go through, their bytes kept.
+    remover.close();
+    h.ok("commit", json!({ "id": full }));
+    h.ok("write", json!({ "id": empty, "offset": 0, "bytes": b64(b"1") }));
+    h.ok("commit", json!({ "id": empty }));
+    h.ok("commit", json!({ "id": put }));
+    for f in ["early.txt", "late.txt", "put.txt", "in.txt"] {
+        assert!(wt.join(f).exists(), "{f}");
+    }
+    h.close();
 }

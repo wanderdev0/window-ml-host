@@ -204,6 +204,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn a_path_that_cannot_be_made_to_fit_stops_the_call_before_it_runs() {
+        let short = |n: usize| "/a".repeat(512)[..n].to_string();
+        for (n, code, said) in [(1018, 0, "ran\n"), (1020, 65, "")] {
+            let profile = format!("(version 1)(allow default)(deny file-write* {})", at(&short(n), "$"));
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/echo", "ran"])
+                .output()
+                .unwrap();
+            assert_eq!((out.status.code(), String::from_utf8(out.stdout).unwrap().as_str()), (Some(code), said), "{n}");
+        }
+    }
+
+    #[test]
     fn a_directorys_names_are_one_regex_where_it_fits_and_one_filter_a_name_past_it() {
         let names = ["hooks", "config"];
         let dir = Path::new("/w/p");

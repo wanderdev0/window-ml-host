@@ -1620,6 +1620,75 @@ mod tests {
         assert!(!json.contains("forward"), "an ordinary ruleset's wire shape is unchanged: {json}");
     }
 
+    // --- where the name of a held or lifted directory ends ---
+
+    /// Which of `names`, files or directories under `r`, `/bin/sh` could run `command` on under the profile.
+    #[cfg(target_os = "macos")]
+    fn done_under(r: &Path, write: WriteScope, lift: Option<&Lift>, command: &str, names: &[&str]) -> Vec<String> {
+        let kept = crate::kept::find(&[r.to_path_buf()]).unwrap();
+        let plan = Plan { roots: vec![r.to_path_buf()], write, kept, ..plan() };
+        let profile = seatbelt_profile_granted(&plan, &Hides::default(), lift);
+        let script = format!("for n do {command} \"$n\" 2>/dev/null && echo \"$n\"; done; echo end");
+        let mut c = std::process::Command::new(SANDBOX_EXEC);
+        let out = c.args(["-p", &profile, "/bin/sh", "-c", &script, "sh"]).args(names).current_dir(r).output().unwrap();
+        let mut done: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect();
+        assert_eq!(done.pop().as_deref(), Some("end"), "{}", String::from_utf8_lossy(&out.stderr));
+        done
+    }
+
+    /// A repository at the top of a root with a short path, and of one with a long path, whose names take several
+    /// regexes.
+    #[cfg(target_os = "macos")]
+    fn short_and_long_root() -> Vec<(tempfile::TempDir, PathBuf)> {
+        let made = [0, 3].map(|deep| {
+            let d = tempfile::tempdir().unwrap();
+            let top = d.path().canonicalize().unwrap();
+            let r = (0..deep).fold(top, |p, i| p.join(["abcdefghij", "bcdefghija", "cdefghijab"][i].repeat(11)));
+            std::fs::create_dir_all(&r).unwrap();
+            git_init(&r, &[]);
+            (d, r)
+        });
+        made.into()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn git_init(dir: &Path, more: &[&str]) {
+        let mut c = std::process::Command::new("git");
+        assert!(c.args(["init", "-q"]).args(more).current_dir(dir).status().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lift_ends_with_the_name_of_its_folder_and_entry() {
+        for (_d, r) in short_and_long_root() {
+            let trees = r.join(".git/worktrees");
+            for n in ["wt", "wt2", ".git/worktrees/wt", ".git/worktrees/wt2"] {
+                std::fs::create_dir_all(r.join(n)).unwrap();
+                std::fs::write(r.join(n).join("f"), "x").unwrap();
+            }
+            let (folder, entry) = (r.join("wt"), trees.join("wt"));
+            let add = Lift::Add { git: r.join(".git"), existing: vec![], folder: folder.clone(), entry: entry.clone() };
+            let names = [".git/worktrees/wt/new", ".git/worktrees/wt2/new", ".git/worktrees/wt3"];
+            assert_eq!(done_under(&r, WriteScope::None, Some(&add), "mkdir", &names), names[..1], "{r:?}");
+            let remove = Lift::Remove { folder, beside: vec![], entry, others: vec![] };
+            let names = ["wt/f", ".git/worktrees/wt/f", "wt2/f", ".git/worktrees/wt2/f"];
+            assert_eq!(done_under(&r, WriteScope::None, Some(&remove), "rm", &names), names[..2], "{r:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_branch_folder_ends_with_its_name() {
+        for (_d, r) in short_and_long_root() {
+            let sub = r.join(".git/modules/sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            git_init(&sub, &["--bare", "."]);
+            std::fs::create_dir(sub.join("refs2")).unwrap();
+            let names = [".git/modules/sub/refs/config", ".git/modules/sub/refs2/config"];
+            assert_eq!(done_under(&r, WriteScope::Today, None, "mkdir", &names), names[..1], "{r:?}");
+        }
+    }
+
     // --- the person's hiding rules ---
 
     fn entry(id: &str, effect: Effect, src: &str) -> Entry {

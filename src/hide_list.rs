@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::glob::MAX_DEPTH;
+use crate::sbpl::{at, ci, ci_char, re};
 
 /// The longest pattern an entry may have, in characters (UTF-16 code units, as the extension counts).
 pub const PATTERN_MAX: usize = 512;
@@ -286,26 +287,38 @@ impl Pattern {
     /// form). A `show` releases at most what the extension does: `?` and a negated class are one byte, so a multibyte
     /// character is not released, and a class keeps its exact alternation (past the cap, its ASCII part alone).
     pub fn sbpl_regex(&self, effect: Effect) -> String {
+        self.sbpl_parts(effect).map_or("^$".into(), |(head, tail)| format!("^{}{tail}", ci(&head)))
+    }
+
+    /// The Seatbelt filter for what [`Pattern::sbpl_regex`] matches: that regex, or several where it is too long for one
+    /// ([`crate::sbpl::at`]).
+    pub fn sbpl_filter(&self, effect: Effect) -> String {
+        self.sbpl_parts(effect).map_or(re("^$"), |(head, tail)| at(&head, &tail))
+    }
+
+    /// The pattern as the text before its first glob token and the regex for the rest; `None` when it matches nothing.
+    fn sbpl_parts(&self, effect: Effect) -> Option<(String, String)> {
         let hide = effect == Effect::Hide;
-        let mut out = String::from("^");
+        let (mut head, mut tail) = (String::new(), String::new());
+        let literal = |c: char, head: &mut String, tail: &mut String| match tail.is_empty() {
+            true => head.push(c),
+            false => ci_char(c, tail),
+        };
         for (i, seg) in self.segs.iter().enumerate() {
             if i > 0 {
-                out.push('/');
+                literal('/', &mut head, &mut tail);
             }
             for t in seg {
                 match t {
-                    Tok::Lit(c) => ci_char(*c, &mut out),
-                    Tok::One => out.push_str(if hide { ONE_WIDE } else { "[^/]" }),
-                    Tok::Any => out.push_str("[^/]*"),
-                    Tok::Cls { neg, ranges } => match class_regex(*neg, ranges, hide) {
-                        Some(r) => out.push_str(&r),
-                        None => return "^$".into(),
-                    },
+                    Tok::Lit(c) => literal(*c, &mut head, &mut tail),
+                    Tok::One => tail.push_str(if hide { ONE_WIDE } else { "[^/]" }),
+                    Tok::Any => tail.push_str("[^/]*"),
+                    Tok::Cls { neg, ranges } => tail.push_str(&class_regex(*neg, ranges, hide)?),
                 }
             }
         }
-        out.push_str(if hide { "(/|$)" } else { "$" });
-        out
+        tail.push_str(if hide { "(/|$)" } else { "$" });
+        Some((head, tail))
     }
 
     /// How many leading segments hold no glob token (the empty segment before the leading `/` counts).
@@ -340,21 +353,6 @@ pub fn decide<'a>(list: &'a [Entry], path: &str) -> Option<&'a Entry> {
         Effect::Hide => e.pattern.holds(path),
         Effect::Show => e.pattern.matches(path),
     })
-}
-
-/// One literal character as a regex fragment, case-insensitive for an ASCII letter (the convention of `sandbox::ci`).
-fn ci_char(c: char, out: &mut String) {
-    if c.is_ascii_alphabetic() {
-        out.push('[');
-        out.push(c.to_ascii_lowercase());
-        out.push(c.to_ascii_uppercase());
-        out.push(']');
-    } else if "\\.^$|()[]{}*+?".contains(c) {
-        out.push('\\');
-        out.push(c);
-    } else {
-        out.push(c);
-    }
 }
 
 /// One character of a segment in any UTF-8 length, as bytes: what a `hide` writes for `?`.

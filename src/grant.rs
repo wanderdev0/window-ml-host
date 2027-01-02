@@ -668,8 +668,9 @@ impl Run {
                 (Some(folder), new.iter().find(|e| leads_to(e, folder)).or(Some(entry).filter(|e| !given.contains(e))))
             }
         };
+        let left = self.left();
         let named = |p: Option<&PathBuf>| {
-            let p = p.filter(|p| p.symlink_metadata().is_ok())?;
+            let p = p.filter(|p| left == Some(p.as_path()) || p.symlink_metadata().is_ok())?;
             let root = put::root_of(p, &self.roots)?;
             Some(json!({ "root": root.to_string_lossy(), "name": p.strip_prefix(root).ok()?.to_string_lossy() }))
         };

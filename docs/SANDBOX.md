@@ -145,6 +145,7 @@ sandbox that does not start fails the job instead of taking the fail-closed path
 | `an_envelope_on_an_unsandboxed_call_is_refused_not_misreported` | `start` with an envelope and `sandbox: false` (`SandboxFailed`) | the same call without one; `done.envelope` is `{ write: "today", … }` |
 | `a_confined_call_that_runs_wmlhost_or_a_sandbox_tool_reaches_no_withheld_path` | from inside a sandboxed call: `sandbox-exec` with `(allow default)`, `wmlhost exec-under` granting the outside, a second `wmlhost` configured with the outside as a root and `sandbox: false`, `bwrap --bind / /`, `bwrap --bind / / --bind <outside> <outside>` (bwrap keeps the new bind read-only) and a nested `mount -o remount,bind,rw <outside>` under `--cap-add ALL` (on the Linux CI job the nested bwrap and its re-bind are asserted to start, so the bwrap vectors are refused at the write), `wmlhost install` with `HOME` outside (nothing appears outside; the second host's call ends `ok: false`). On macOS only the second host and `install` reach their write (`sandbox-exec` dies in `sandbox_apply`, `exec-under` is Linux-only, no `bwrap`); on Linux all but the absent `sandbox-exec` | `touch inside` (the control) |
 | `a_credentialed_gh_reaches_only_its_proxy_and_the_proxy_only_the_listed_hosts` (macOS, and Linux with Landlock; skips when github.com is unreachable unconfined, the control) | the same fake `gh` under the ordinary profile reaches nothing; under the credentialed one, a direct connect to github.com's address on 443, a listener on another port of 127.0.0.1, and `CONNECT example.com:443` through the proxy (`403`) | `CONNECT github.com:443` through the proxy (`200`); `GH_TOKEN` is the provider's, `GH_CONFIG_DIR` is under the call's `$TMPDIR`, which is gone after; `NO_PROXY` is empty; `done.envelope` names the profile and the hosts; on Linux the call's proxy port is the forwarder's |
+| `a_credentialed_call_finds_the_git_behind_the_launcher_first_and_the_launcher_does_not_start` (macOS) | `/usr/bin/git --version` under a credentialed `gh` | `git --version`, and `git ls-remote https://…`, which starts git's https helper |
 | `no_token_is_secret_unavailable_and_the_program_never_runs` | a provider whose token fetch exits 1: `start` is `SecretUnavailable` and the program left no marker | |
 | `a_credential_is_refused_for_another_program_an_unpinned_manifest_a_bad_shape_or_no_sandbox` | an unknown provider, an unpinned manifest hash, another program (`curl`), a `gh` inside a root first on PATH, a malformed `credential` (`BadRequest`) and `sandbox: false` (`SandboxFailed`) | |
 | `a_worktree_is_added_pruned_and_removed_with_the_grant_and_not_without` | macOS: `git worktree add` with no grant | the three commands, each with the grant |
@@ -220,6 +221,17 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
 - **SBPL regexes are `(regex "…")`, a quoted string,** not a bare `#"…"` literal: the latter is an "illegal argument",
   and the first version of the profile failed every call. It failed CLOSED (`SandboxFailed`, nothing ran, the write
   outside the roots did not happen), which is the property worth having.
+- **A string in a profile holds at most 1023 bytes,** counted after its escapes are undone, and a letter that matches in
+  either case takes four of them. A path past that is held by several regexes that must all match (`src/sbpl.rs`): each
+  checks a run of its characters and skips what the ones before it check. Two still do not fit: a path within a few
+  bytes of the longest one macOS takes (1023) whose names all have five letters or less, and a hide pattern whose part
+  from its first `*`, `?` or class on is too long for one string: about 250 letters, or about 60 `?`. Then
+  `sandbox-exec` refuses the profile, the call ends with exit code 65 and nothing has run. No rule is left out. The
+  whole profile is an argument of `sandbox-exec`, so the system's limit on arguments (1 MiB with the environment) holds
+  for it: past that the call does not start (`SandboxFailed`). Under a long root that limit comes before the one of 256
+  repositories.
+- **`.` in a Seatbelt regex matches no non-ASCII character,** and `[^/]+` matches a name of any characters, a newline
+  included.
 - **Rule order is not the whole precedence story in Seatbelt.** A later `(allow file-read* (literal p))` does override an
   earlier `(deny file-read* (regex …))`, but a later unfiltered `(allow file-write*)` did NOT override an earlier
   `(deny file-write* (regex …))`. The profile relies only on the first behaviour, and the tests cover both. A later
@@ -394,8 +406,17 @@ Cost is the envelope's own. A manifest claiming `write(fs(p))` at the top level 
     `git-receive-pack`, `git-shell` and `git-upload-archive` are expected to fail under `program-only`, being the same
     file (not measured).
   - A script or a hook that starts `/usr/bin/git` itself starts the launcher, which reads `DEVELOPER_DIR`.
-  - A credentialed `gh` finds git on PATH and starts the launcher itself, so the launcher stays in that call's exec set
-    beside the git behind it. The host does not start it.
+  - A credentialed `gh` finds git on PATH itself. Where that is the launcher, the host keeps a directory for the
+    developer folder in its own state directory (the one that holds the owner table), checks its links at each such
+    start, and puts its `bin` first on the call's PATH. `bin` holds one name, a link `git` to the git behind the
+    launcher. Apple's git looks for its helpers and templates beside the `bin` it was started from, so `libexec` and
+    `share` of the developer folder have a link there too, not on PATH. The exec set holds real paths: that git and its
+    https helpers, and not the launcher, which does not start. With no git behind the launcher, one inside a root, or a
+    state directory that cannot be used, the call may exec no git.
+  - No call reads or writes the host's state directory, one with a root around it included, and no mount may be at,
+    under or above it. A credentialed call reads the five names of its git's directory and writes none. The links make
+    nothing readable that was not: a read is judged at the file a link leads to, and the developer folder is readable to
+    every call, except what a hiding rule holds.
   - The host's own git queries (ignored files, undoability, the work tree's snapshot) run the git behind the launcher
     too. With none there, each answers as it does where no git is installed.
   - Measured with the CommandLineTools only; Xcode's own git is unmeasured.

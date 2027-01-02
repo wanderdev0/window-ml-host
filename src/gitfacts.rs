@@ -28,19 +28,27 @@ pub struct Git {
     found: Option<PathBuf>,
     /// The file that runs, looked up at the first query: a caller that asks git nothing starts nothing.
     runs: OnceLock<Option<PathBuf>>,
+    /// [`GIT_TIMEOUT`]; only a test has another.
+    limit: Duration,
 }
 
 impl Git {
     /// Finds `git` on `path` the way `spawn` finds a program.
     pub fn on(path: &[PathBuf]) -> Git {
         let found = path.iter().map(|d| d.join("git")).find(|p| p.is_file());
-        Git { found, runs: OnceLock::new() }
+        Git { found, runs: OnceLock::new(), limit: GIT_TIMEOUT }
     }
 
     /// The git that runs: the one found or, where that is macOS's launcher, the git behind it. `None` when there is no
     /// git; the launcher is never started.
     pub fn program(&self) -> Option<&Path> {
         self.runs.get_or_init(|| runs(self.found.as_deref()?, &launcher::behind)).as_deref()
+    }
+
+    /// The same git with another limit for each query.
+    #[cfg(test)]
+    pub(crate) fn with_limit(self, limit: Duration) -> Git {
+        Git { limit, ..self }
     }
 
     /// Runs one query in the repository: `(exit code, stdout)`, `None` when git is missing, failed to start, or ran past
@@ -109,7 +117,7 @@ impl Git {
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(s)) => break s,
-                    Ok(None) if started.elapsed() < GIT_TIMEOUT => std::thread::sleep(Duration::from_millis(2)),
+                    Ok(None) if started.elapsed() < self.limit => std::thread::sleep(Duration::from_millis(2)),
                     _ => {
                         // Killing git closes both pipes, so the writer and the reader return and the scope ends.
                         let _ = child.kill();
@@ -296,6 +304,7 @@ mod tests {
         let git = |behind: Option<Result<PathBuf, String>>| Git {
             runs: OnceLock::from(runs(&found, &|_| behind.clone())),
             found: Some(found.clone()),
+            limit: GIT_TIMEOUT,
         };
         let answers = |git: Git| {
             let (ignored, undoable) = (git.ignored(&repo, "a"), git.undoable(&repo, "a", 1, &mut &b"x"[..]));

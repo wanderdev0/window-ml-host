@@ -1571,6 +1571,8 @@ impl Session {
             Err(_) => return failed(Fail("SecretUnavailable", "a secret went away between spawn and start".into())),
         };
         let mut call_proxy: Option<crate::proxy::Proxy> = None;
+        let mut calls_git = credential::CallsGit::default();
+        let mut git_names: Vec<PathBuf> = vec![];
         if let Some(g) = &p.credential {
             // The token is read now, after the verdict, from the call's own resolved binary run unconfined; the fetch
             // sees the host's identity and PATH, nothing the call set. No token: the call never starts.
@@ -1607,6 +1609,23 @@ impl Session {
             envmap.extend(credential::PROXY_ENV.iter().map(|k| (k.to_string(), url.clone())));
             envmap.extend(credential::NO_PROXY_ENV.iter().map(|k| (k.to_string(), String::new())));
             call_proxy = Some(px);
+            // A credentialed gh may run git. Where that is macOS's launcher, the git behind it is the first on the PATH.
+            let in_root = |x: &Path| facts::in_roots(x, &p.config.roots);
+            calls_git = credential::git_set(Some(&path.to_string_lossy()), &in_root);
+            if let Some(git) = &calls_git.behind {
+                let state = self.host.owners_dir.as_deref();
+                match state.and_then(|d| crate::launcher::place(d, git)) {
+                    Some(place) => {
+                        match std::env::join_paths(std::iter::once(&place.bin).chain(&p.config.path)) {
+                            Ok(first) => envmap.insert("PATH".into(), first.to_string_lossy().into_owned()),
+                            Err(e) => return failed(Fail("SpawnFailed", e.to_string())),
+                        };
+                        git_names = place.names;
+                    }
+                    // With no place for it the call execs no git, as with none behind the launcher.
+                    None => calls_git = credential::CallsGit::default(),
+                }
+            }
         }
         let mut unapplied = p.hides.unapplied_json();
         let mut recall = Recall::default();
@@ -1639,14 +1658,11 @@ impl Session {
                 let host_path = (self.host.host_env)("PATH");
                 match sandbox::exec_set(&p.program, &hashed, host_path.as_deref()) {
                     Ok(mut set) => {
-                        // A credentialed gh may run git (and git its https helpers), each with its own chain.
-                        if p.credential.is_some() {
-                            let in_root = |x: &Path| facts::in_roots(x, &p.config.roots);
-                            for g in credential::git_set(Some(&path.to_string_lossy()), &in_root) {
-                                for x in sandbox::exec_set(&g, &[], host_path.as_deref()).unwrap_or_default() {
-                                    if !set.contains(&x) {
-                                        set.push(x);
-                                    }
+                        // Git and its https helpers under a credentialed gh, each with its own chain.
+                        for g in &calls_git.set {
+                            for x in sandbox::exec_set(g, &[], host_path.as_deref()).unwrap_or_default() {
+                                if !set.contains(&x) {
+                                    set.push(x);
                                 }
                             }
                         }
@@ -1693,7 +1709,7 @@ impl Session {
                             .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())),
                     )
                     .collect(),
-                allow_read: p.named_secrets.clone(),
+                allow_read: [p.named_secrets.clone(), git_names].concat(),
                 home: (self.host.host_env)("HOME").map(PathBuf::from),
                 outlives_host: matches!(p.owner_loss, OwnerLoss::Orphan(_)),
                 write: env.write,

@@ -6169,6 +6169,79 @@ fn git_under_a_credentialed_gh_runs_and_yields_no_credential() {
     h.close();
 }
 
+/// What a credentialed call's git is on macOS. The call finds it first on its PATH in a directory of the host, which
+/// holds `git` and nothing else, and it starts its https helper; the launcher at `/usr/bin/git` does not start.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_credentialed_call_finds_the_git_behind_the_launcher_first_and_the_launcher_does_not_start() {
+    let (_d, r) = root();
+    let folder = std::process::Command::new("/usr/bin/xcode-select").arg("-p").output().unwrap();
+    let real = Path::new(text(&folder.stdout).trim()).join("usr/bin/git").canonicalize().unwrap();
+    std::fs::create_dir(r.join("bare")).unwrap();
+    std::os::unix::fs::symlink(&real, r.join("bare/git")).unwrap();
+    // Nothing listens on port 9: the helper says so once it has started, and git says so when it finds no helper.
+    let body = "echo \"found=$(command -v git)\"\n\
+                echo \"path=$PATH\"\n\
+                echo \"names=$(cd \"${PATH%%:*}\" && echo *)\"\n\
+                git --version; echo \"git=$?\"\n\
+                echo \"helper=$(git ls-remote https://127.0.0.1:9/x 2>&1)\"\n\
+                echo \"bare-exec=$(./bare/git --exec-path)\"\n\
+                echo \"bare-helper=$(./bare/git ls-remote https://127.0.0.1:9/x 2>&1)\"\n\
+                echo \"said=$( (/usr/bin/git --version) 2>&1)\"\n\
+                (/usr/bin/git --version) 2>/dev/null; echo \"launcher=$?\"";
+    let (_b, bin) = fake_program("gh", body);
+    let mut h = Host::start();
+    if !holds_credentials(&mut h) {
+        return h.close();
+    }
+    configure_with(&mut h, &r, &bin, true);
+    let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+    let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred }));
+    let all = format!("{}{}", text(&h.read_all(&d["stdout"])), text(&h.read_all(&d["stderr"])));
+    let of = |k: &str| all.lines().find_map(|l| l.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {all}"));
+    let (first, rest) = of("path=").split_once(':').unwrap();
+    assert_eq!(rest, format!("{}:/usr/bin:/bin", bin.display()), "the session's own PATH follows: {all}");
+    assert_eq!(of("found="), format!("{first}/git"), "{all}");
+    assert_eq!(of("names="), "git", "{all}");
+    assert_eq!(of("git="), "0", "{all}");
+    assert!(of("helper=").contains("unable to access 'https://127.0.0.1:9/x/'"), "{all}");
+    // Control: by a link with no `libexec` beside its `bin`, git looks in a folder built into it, which is another one.
+    let built_in = Path::new(of("bare-exec="));
+    assert!(!built_in.starts_with(r.join("bare")), "{all}");
+    if !built_in.exists() {
+        assert!(of("bare-helper=").contains("'remote-https' is not a git command"), "{all}");
+    }
+    assert_ne!(of("launcher="), "0", "{all}");
+    assert!(of("said=").contains("Operation not permitted"), "{all}");
+    h.close();
+}
+
+/// guards: the call is refused git, and not started with the launcher, where the host has no place for the link.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_credentialed_call_of_a_host_with_no_usable_state_directory_runs_and_may_exec_no_git() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_d, r) = root();
+    let state = tempfile::tempdir().unwrap();
+    let body = "echo started\n(git --version) 2>&1; echo \"git=$?\"";
+    let (_b, bin) = fake_program("gh", body);
+    for (mode, runs) in [(0o700, true), (0o755, false)] {
+        std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut h = Host::start_with_env(&[("WMLHOST_STATE_DIR", state.path().to_str().unwrap())]);
+        if !holds_credentials(&mut h) {
+            return h.close();
+        }
+        configure_with(&mut h, &r, &bin, true);
+        let cred = json!({ "provider": "github", "manifest": gh_manifest_hash() });
+        let (_, d) = h.run(json!({ "argv": ["gh", "api", "/x"], "cwd": r, "credential": cred }));
+        let out = text(&h.read_all(&d["stdout"]));
+        assert!(out.starts_with("started\n"), "{mode:o}: {out}");
+        assert_eq!(out.contains("git=0"), runs, "{mode:o}: {out}");
+        assert_eq!(out.contains("Operation not permitted"), !runs, "{mode:o}: {out}");
+        h.close();
+    }
+}
+
 // --- red team: the credentialed call's network, through the proxy the host runs for it (PR 2a, rows 1 to 10) ---
 //
 // The bound is one outbound address, the call's own `127.0.0.1:<P>`, and behind it a proxy that admits only

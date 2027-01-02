@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::facts::executable;
+use crate::owners::private_dir;
 
 /// The one launcher the host looks behind, by its real path.
 const GIT: &str = "/usr/bin/git";
@@ -55,6 +56,51 @@ fn loads_selector(p: &Path) -> bool {
 /// The git of a developer folder, checked as any program is.
 fn git_in(folder: Option<PathBuf>) -> Result<PathBuf, String> {
     folder.and_then(|d| executable(&d.join("usr/bin/git"))).filter(|g| !is_launcher(g)).ok_or_else(|| NO_GIT.into())
+}
+
+/// The directory a credentialed call finds git in ([`place`]).
+pub struct Place {
+    /// First on the call's `PATH`. It holds one name, `git`.
+    pub bin: PathBuf,
+    /// Every name in the directory and the directory itself: what the call may read there.
+    pub names: Vec<PathBuf>,
+}
+
+/// A directory in `state`, the host's own state directory, in which a call finds `git`, a realpath `<folder>/bin/git`, by
+/// a link of that name. Apple's git looks for its helpers and templates beside the `bin` it was started from, so the
+/// folder's `libexec` and `share` have a link there too. There is one for each folder, for every call of every host; each
+/// link is checked here and made where it is not as it should be. `None` when the directory cannot be used, or `bin`
+/// holds another name.
+pub fn place(state: &Path, git: &Path) -> Option<Place> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let folder = git.parent().filter(|b| b.ends_with("bin"))?.parent()?;
+    if !private_dir(state) {
+        return None;
+    }
+    let which = hex::encode(Sha256::digest(folder.as_os_str().as_bytes()));
+    let dir = state.canonicalize().ok()?.join(format!("git-{}", &which[..16]));
+    let bin = dir.join("bin");
+    if !private_dir(&dir) || !private_dir(&bin) {
+        return None;
+    }
+    let links = [(bin.join("git"), git.into()), (dir.join("libexec"), folder.join("libexec"))];
+    let links = links.into_iter().chain([(dir.join("share"), folder.join("share"))]);
+    let mut names = vec![dir.clone(), bin.clone()];
+    for (at, to) in links {
+        if std::fs::read_link(&at).ok().as_ref() != Some(&to) {
+            // Renamed into place, so a call that runs now finds one link or the other.
+            let new = dir.join(format!("new-{}", crate::store::random_hex(8)));
+            std::os::unix::fs::symlink(&to, &new).ok()?;
+            if std::fs::rename(&new, &at).is_err() {
+                let _ = std::fs::remove_file(&new);
+                return None;
+            }
+        }
+        names.push(at);
+    }
+    let alone = std::fs::read_dir(&bin).ok()?.all(|e| e.is_ok_and(|e| e.file_name() == "git"));
+    alone.then_some(Place { bin, names })
 }
 
 /// The developer folder this Mac has selected. The environment is empty: `DEVELOPER_DIR` there would be printed back
@@ -112,6 +158,66 @@ pub(crate) mod tests {
         let write = "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"";
         let s = Command::new("/bin/sh").args(["-c", write, "sh"]).arg(p).arg(body).status().unwrap();
         assert!(s.success(), "{p:?} was not written");
+    }
+
+    // --- the directory a call finds git in ---
+
+    #[test]
+    fn a_folders_git_has_one_directory_that_is_checked_and_mended_at_each_use() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let state = base.path().canonicalize().unwrap().join("state");
+        let git = Path::new("/folder/usr/bin/git");
+        let p = place(&state, git).unwrap();
+        let dir = p.bin.parent().unwrap().to_path_buf();
+        assert_eq!((dir.parent(), p.bin.file_name()), (Some(state.as_path()), Some("bin".as_ref())));
+        let held = |d: &Path| {
+            let mut n: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            n.sort();
+            n
+        };
+        let as_made = || {
+            assert_eq!(
+                (held(&dir), held(&p.bin)),
+                (["bin", "libexec", "share"].map(Into::into).to_vec(), vec!["git".into()])
+            );
+            for (at, to) in [("bin/git", "bin/git"), ("libexec", "libexec"), ("share", "share")] {
+                assert_eq!(std::fs::read_link(dir.join(at)).unwrap(), Path::new("/folder/usr").join(to));
+            }
+        };
+        as_made();
+        let all =
+            ["", "bin", "bin/git", "libexec", "share"].map(|n| if n.is_empty() { dir.clone() } else { dir.join(n) });
+        assert_eq!(p.names, all);
+        // A link that leads elsewhere, one that is gone, and a file in its place.
+        for at in ["bin/git", "libexec", "share"] {
+            std::fs::remove_file(dir.join(at)).unwrap();
+            assert_eq!(place(&state, git).unwrap().bin, p.bin);
+            as_made();
+            std::fs::remove_file(dir.join(at)).unwrap();
+            symlink("/elsewhere", dir.join(at)).unwrap();
+            place(&state, git).unwrap();
+            as_made();
+            std::fs::remove_file(dir.join(at)).unwrap();
+            std::fs::write(dir.join(at), "x").unwrap();
+            place(&state, git).unwrap();
+            as_made();
+        }
+        assert_ne!(place(&state, Path::new("/other/usr/bin/git")).unwrap().bin, p.bin, "another folder has its own");
+        // What is refused: another name on the PATH, a directory others may write, and one that is a link.
+        std::fs::write(p.bin.join("gh"), "x").unwrap();
+        assert!(place(&state, git).is_none(), "another name in bin");
+        std::fs::remove_file(p.bin.join("gh")).unwrap();
+        std::fs::set_permissions(&p.bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(place(&state, git).is_none(), "bin is writable by others");
+        std::fs::set_permissions(&p.bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(place(&state, git).is_some());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(place(&state, git).is_none(), "others may look into the state directory");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&dir, state.join("moved")).unwrap();
+        symlink(state.join("moved"), &dir).unwrap();
+        assert!(place(&state, git).is_none(), "the directory is a link");
     }
 
     // --- which folder is selected ---

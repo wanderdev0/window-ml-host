@@ -175,7 +175,8 @@ pub fn default_dir(state_dir: Option<String>) -> PathBuf {
     }
 }
 
-fn private_dir(dir: &Path) -> bool {
+/// Whether `dir`, made if it is not there, is a directory of this user that no other may look into.
+pub(crate) fn private_dir(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
     match std::fs::symlink_metadata(dir) {

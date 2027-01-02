@@ -389,7 +389,9 @@ IP literal, userinfo, an escape, another method) gets `403` and no outbound conn
 host's resolver and splices bytes; it never terminates TLS. The profile is the ordinary one plus outbound TCP to that
 proxy's port on localhost alone (no other address, no DNS resolver socket) and the certificate trust daemon, with exec always program-only
 whatever the envelope said: the program's own chain, plus `git` resolved on the call's `PATH` and, from `git
---exec-path`, `git` and `git-remote-http(s)`, each with its chain. The envelope's `write` applies as sent. `done`
+--exec-path`, `git` and `git-remote-http(s)`, each with its chain. Where that `git` is macOS's launcher, the git behind
+it stands in its place: a directory of the host with a link to it is first on the call's `PATH`, and the launcher is not
+in the set (SANDBOX.md). The envelope's `write` applies as sent. `done`
 reports `"envelope": { "write": …, "exec": "program-only", "profile": "credentialed:github", "hosts": [<names>] }`.
 
 ### `start`: run it

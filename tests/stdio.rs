@@ -7783,6 +7783,7 @@ fn a_remove_that_leaves_its_folder_is_not_ok_whatever_git_ends_with() {
     let d = h.done(&id);
     std::fs::rename(r.join("aside"), r.join("sub")).unwrap();
     assert_eq!((&d["code"], &d["grant"]["entry"]), (&json!(0), &Value::Null), "{d}");
+    assert_eq!(d["grant"]["folder"], json!({ "root": r, "name": "sub/wt" }), "{d}");
     assert_eq!(std::fs::read_to_string(r.join("sub/wt/a.txt")).unwrap(), "a\n");
     assert_eq!(d["ok"], false, "{d}");
     let why = format!(
